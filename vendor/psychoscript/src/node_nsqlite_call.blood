@@ -201,6 +201,14 @@ priv fn nsqlite_call(mut vm: Vm, op: u64, receiver: Slot, args: Vec<Slot>, ctor:
         let sql = bi_core_arg(args,0u64)
         return nssql_statement(mut vm,receiver,sql)
     }
+    if op == NS_DB_CREATE_SESSION { return nssql_session_create(mut vm,receiver,args) }
+    if op == NS_SESSION_CTOR {
+        vm_throw_type(mut vm,"Session cannot be constructed directly")
+        return SLOT_UNDEF
+    }
+    if op == NS_SESSION_CHANGESET { return nssql_session_changeset(mut vm,receiver,false) }
+    if op == NS_SESSION_PATCHSET { return nssql_session_changeset(mut vm,receiver,true) }
+    if op == NS_SESSION_CLOSE { return nssql_session_close(mut vm,receiver) }
 
     let parts = nssql_stmt_open(mut vm,receiver)
     if vm.has_exception { return SLOT_UNDEF }

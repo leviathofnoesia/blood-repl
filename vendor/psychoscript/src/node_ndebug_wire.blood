@@ -1,0 +1,101 @@
+namespace ps
+
+priv fn ndebug_http(mut vm: Vm, state: Slot, socket: Slot, text: str) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    let lines = text.split("\r\n")
+    let id = nd_text(mut vm,nd_get(mut vm,state,"id"))
+    let url = nd_text(mut vm,nd_get(mut vm,state,"url"))
+    let key = ""
+    let local = false
+    let upgrade = false
+    for line in lines {
+        let lower = std_ascii_lower(line)
+        if lower.starts_with("origin:") { return nd_invoke(mut vm,socket,"destroy",[]) }
+        if lower.starts_with("host: ") {
+            let host = lower[6u64..lower.len()].clone()
+            local = host.starts_with("127.0.0.1:") || host.starts_with("localhost:")
+        }
+        if lower == "upgrade: websocket" { upgrade = true }
+        if lower.starts_with("sec-websocket-key: ") { key = line[19u64..line.len()].clone().trim() }
+    }
+    if !local { return nd_invoke(mut vm,socket,"destroy",[]) }
+    if lines[0] == "GET /$id HTTP/1.1" && upgrade && key.len() == 24 {
+        key.push("258EAFA5-E914-47DA-95CA-C5AB0DC85B11")
+        let input = bi_typed_buf_from(mut vm,[nd_str(mut vm,key)])
+        let hash = ncrypto_bytes(mut vm,val_num(0.0),input,SLOT_UNDEF)
+        let digest = bi_typed_buf_from(mut vm,[hash])
+        let accept = nd_text(mut vm,bi_typed_buf_to_string(mut vm,digest,[nd_str(mut vm,"base64")]))
+        nd_set(mut vm,state,"upgraded",SLOT_TRUE)
+        let response = "HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\nUpgrade: websocket\r\nSec-WebSocket-Accept: $accept\r\n\r\n"
+        return nd_invoke(mut vm,socket,"write",[nd_str(mut vm,response)])
+    }
+    let body = if lines[0] == "GET /json/version HTTP/1.1" {
+        "{\"Browser\":\"Blood REPL\",\"Protocol-Version\":\"1.3\"}"
+    } else if lines[0] == "GET /json/list HTTP/1.1" || lines[0] == "GET /json HTTP/1.1" {
+        "[{\"id\":\"$id\",\"title\":\"Blood REPL\",\"type\":\"node\",\"webSocketDebuggerUrl\":\"$url\"}]"
+    } else { return nd_invoke(mut vm,socket,"destroy",[]) }
+    let size = body.len()
+    let reply = "HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Type: application/json\r\nContent-Length: $size\r\n\r\n$body"
+    nd_set(mut vm,state,"client",SLOT_UNDEF)
+    nd_invoke(mut vm,socket,"end",[nd_str(mut vm,reply)])
+}
+
+priv fn ndebug_message(mut vm: Vm, state: Slot, socket: Slot, text: str) needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    let json = nd_global(mut vm,"JSON")
+    let command = nd_invoke(mut vm,json,"parse",[nd_str(mut vm,text)])
+    if vm.has_exception { vm.has_exception = false; return }
+    if !val_is_obj(command) { return }
+    let result = nd_obj(mut vm)
+    nd_set(mut vm,result,"id",nd_get(mut vm,command,"id"))
+    let method = nd_get(mut vm,command,"method")
+    let name = nd_text(mut vm,method)
+    let response = nd_obj(mut vm)
+    if name == "Runtime.runIfWaitingForDebugger" { nd_set(mut vm,state,"ready",SLOT_TRUE) }
+    else if name == "Runtime.getIsolateId" { nd_set(mut vm,response,"id",nd_get(mut vm,state,"id")) }
+    else if name == "Runtime.getHeapUsage" {
+        response = nx_inspect(mut vm,nd_get(mut vm,state,"session"),method,nd_get(mut vm,command,"params"))
+    } else if name != "Runtime.enable" && name != "Runtime.disable" {
+        let err = nd_obj(mut vm)
+        nd_set(mut vm,err,"code",val_num(-32601.0))
+        nd_set(mut vm,err,"message",nd_str(mut vm,"Unsupported inspector method"))
+        nd_set(mut vm,result,"error",err)
+        response = SLOT_UNDEF
+    }
+    if !val_is_undef(response) { nd_set(mut vm,result,"result",response) }
+    let wire = nd_text(mut vm,nd_invoke(mut vm,json,"stringify",[result]))
+    let bytes: Vec<u8> = [129u8]
+    if wire.len() < 126 { bytes.push(wire.len().to_u8()) }
+    else { bytes.push(126u8); bytes.push((wire.len() >> 8u64).to_u8()); bytes.push((wire.len() & 255u64).to_u8()) }
+    for b in std.bytes.of_str(wire) { bytes.push(b) }
+    let _ = nd_invoke(mut vm,socket,"write",[ncrypto_buffer(mut vm,move bytes)])
+}
+
+priv fn ndebug_data(mut vm: Vm, state: Slot, socket: Slot, chunk: Slot) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    let joined = bi_typed_buf_concat(mut vm,[nl_list(mut vm,[nd_get(mut vm,state,"pending"),chunk])])
+    let .Some(raw) = bi_typed_input_bytes(vm,joined) else { return SLOT_UNDEF }
+    if raw.len() > 65536 { return nd_invoke(mut vm,socket,"destroy",[]) }
+    if !nn_truth(mut vm,state,"upgraded") {
+        let text = std.text.from_utf8_lossy(raw)
+        if !text.contains("\r\n\r\n") { nd_set(mut vm,state,"pending",joined); return SLOT_UNDEF }
+        nd_set(mut vm,state,"pending",ncrypto_buffer(mut vm,[]))
+        return ndebug_http(mut vm,state,socket,text)
+    }
+    let at = 0u64
+    while at+2u64 <= raw.len() {
+        let length = raw[at+1u64].to_u64()
+        if raw[at] != 129u8 || length < 128 || length == 255 { return nd_invoke(mut vm,socket,"destroy",[]) }
+        length -= 128u64
+        let start = at+2u64
+        if length == 126 {
+            if start+2u64 > raw.len() { break }
+            length = raw[start].to_u64()*256u64 + raw[start+1u64].to_u64()
+            start += 2u64
+        }
+        if start+4u64+length > raw.len() { break }
+        let body: Vec<u8> = []
+        for i in 0u64..length { body.push(raw[start+4u64+i] ^ raw[start+i%4u64]) }
+        ndebug_message(mut vm,state,socket,std.text.from_utf8_lossy(body))
+        at = start+4u64+length
+    }
+    nd_set(mut vm,state,"pending",nd_invoke(mut vm,joined,"subarray",[val_num(at.to_f64())]))
+    SLOT_UNDEF
+}

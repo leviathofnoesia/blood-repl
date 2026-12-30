@@ -94,6 +94,11 @@ priv struct GcState {
     collections: u64
     profiling: bool
     samples: Vec<(u64,u64)>
+    /// Heap-profiler samples are the live object count observed at collection boundaries.
+    /// Keeping these beside the collector counters means the profile describes the real VM heap,
+    /// rather than a synthetic allocation stream.
+    heap_profiling: bool
+    heap_samples: Vec<(u64,u64)>
     trigger: u64
 }
 
@@ -129,6 +134,8 @@ priv fn gc_new() -> GcState {
         collections: 0u64
         profiling: false
         samples: []
+        heap_profiling: false
+        heap_samples: []
         trigger: GC_INITIAL_TRIGGER
     }
 }
@@ -162,6 +169,7 @@ priv fn gc_collect(mut gc: GcState, mut heap: Heap, mut strs: StrTable, cells: V
     if live > gc.peak_objs { gc.peak_objs = live }
     gc.collections += 1u64
     if gc.profiling && gc.samples.len() < 4096 { gc.samples.push((live,freed)) }
+    if gc.heap_profiling && gc.heap_samples.len() < 4096 { gc.heap_samples.push((live,freed)) }
     let growth: u64 = if live > GC_FLOOR { live } else { GC_FLOOR }
     gc.trigger = live + growth
     freed
@@ -326,6 +334,8 @@ priv fn gc_marks_for(heap: Heap, strs: StrTable, cells: Vec<Slot>) -> GcState {
         collections: 0u64
         profiling: false
         samples: []
+        heap_profiling: false
+        heap_samples: []
         trigger: GC_INITIAL_TRIGGER
     }
 }

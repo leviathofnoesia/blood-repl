@@ -1,0 +1,233 @@
+namespace ps
+
+// PsychoScript has no V8 engine to sample. Its dispatch loop does have exact instruction
+// counters, source positions and a collector with live-object samples, so the v8 profile exports
+// below use those real VM observations. CPU samples are deterministic instruction-time samples;
+// coverage counts every instruction that actually executes.
+priv const NVPROFILE_CPU_INTERVAL: u64 = 1024u64
+
+priv fn nvprofile_tick(mut vm: Vm, pid: u32, pc: u64) {
+    if vm.coverage_active && pid.to_u64() < vm.proto_code_off.len() {
+        let at: u64 = vm.proto_code_off[pid.to_u64()] + pc
+        if at < vm.coverage_hits.len() { vm.coverage_hits[at] += 1u64 }
+    }
+    if !vm.cpu_profile_active { return }
+    if vm.cpu_profile_samples.len() == 0u64 || vm.steps >= vm.cpu_profile_next_step {
+        vm.cpu_profile_samples.push((pid,pc.to_u32()))
+        vm.cpu_profile_next_step = vm.steps + NVPROFILE_CPU_INTERVAL
+    }
+}
+
+priv fn nvprofile_handle(mut vm: Vm, kind: u8) -> Slot
+    needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    let out = nd_obj(mut vm)
+    nd_hide(mut vm,out,"_kind",val_u32(kind.to_u32()))
+    nd_hide(mut vm,out,"_started",val_num(vm_now_ms().to_f64()))
+    let stop = if kind == 1u8 { 9873u64 } else { 9874u64 }
+    nd_method(mut vm,out,"stop",stop,0u8)
+    out
+}
+
+priv fn nvprofile_start_cpu(mut vm: Vm) -> Slot
+    needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    if vm.cpu_profile_active {
+        return nl_error(mut vm,"ERR_INVALID_STATE","A CPU profiler is already active")
+    }
+    vm.cpu_profile_active = true
+    vm.cpu_profile_start_ms = vm_now_ms()
+    vm.cpu_profile_next_step = 0u64
+    vm.cpu_profile_samples = []
+    nvprofile_handle(mut vm,1u8)
+}
+
+priv fn nvprofile_start_heap(mut vm: Vm) -> Slot
+    needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    if vm.gc.heap_profiling {
+        return nl_error(mut vm,"ERR_INVALID_STATE","A heap profiler is already active")
+    }
+    vm.gc.heap_profiling = true
+    vm.gc.heap_samples = []
+    nvprofile_handle(mut vm,2u8)
+}
+
+priv fn nvprofile_script_name(mut vm: Vm, pid: u32, offset: u32) -> str
+    needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    if pid.to_u64() >= vm.program.protos.len() { return "<program>" }
+    let info: (u32,u32,str,u32,bool) = vm_proto_line_col(mut vm,pid,offset)
+    if info.2.len() > 0u64 { info.2 } else { "<program>" }
+}
+
+priv fn nvprofile_function_name(mut vm: Vm, pid: u32) -> str {
+    if pid.to_u64() >= vm.program.protos.len() { return "(unknown)" }
+    let name: str = str_get_utf8(vm.strs,vm.program.protos[pid.to_u64()].name)
+    if name.len() > 0u64 { name } else { "(anonymous)" }
+}
+
+priv fn nvprofile_call_frame(mut vm: Vm, pid: u32, pc: u32) -> Slot
+    needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    let frame = nd_obj(mut vm)
+    let offset: u32 = if pid.to_u64() < vm.program.protos.len() {
+        let n: u64 = vm.program.protos[pid.to_u64()].pos.len()
+        if pc.to_u64() < n { vm.program.protos[pid.to_u64()].pos[pc.to_u64()] }
+        else { vm.program.protos[pid.to_u64()].source_start }
+    } else { 0u32 }
+    let info: (u32,u32,str,u32,bool) = vm_proto_line_col(mut vm,pid,offset)
+    nd_set(mut vm,frame,"functionName",nd_str(mut vm,nvprofile_function_name(mut vm,pid)))
+    nd_set(mut vm,frame,"scriptId",nd_str(mut vm,"${pid.to_u64()+1u64}"))
+    nd_set(mut vm,frame,"url",nd_str(mut vm,if info.2.len() > 0u64 { info.2 } else { "<program>" }))
+    nd_set(mut vm,frame,"lineNumber",val_num(if info.0 > 0u32 { (info.0-1u32).to_f64() } else { 0.0 }))
+    nd_set(mut vm,frame,"columnNumber",val_num(if info.1 > 0u32 { (info.1-1u32).to_f64() } else { 0.0 }))
+    frame
+}
+
+priv fn nvprofile_cpu_node(mut vm: Vm, id: u64, key: (u32,u32), count: u64) -> Slot
+    needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    let node = nd_obj(mut vm)
+    nd_set(mut vm,node,"id",val_num(id.to_f64()))
+    nd_set(mut vm,node,"callFrame",nvprofile_call_frame(mut vm,key.0,key.1))
+    nd_set(mut vm,node,"hitCount",val_num(count.to_f64()))
+    nd_set(mut vm,node,"children",nl_list(mut vm,[]))
+    node
+}
+
+priv fn nvprofile_key_index(keys: Vec<(u32,u32)>, key: (u32,u32)) -> u64 {
+    for i in 0u64..keys.len() {
+        if keys[i].0 == key.0 && keys[i].1 == key.1 { return i }
+    }
+    keys.len()
+}
+
+priv fn nvprofile_cpu(mut vm: Vm, start_ms: i64) -> Slot
+    needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    let samples: Vec<(u32,u32)> = vm.cpu_profile_samples.clone()
+    let keys: Vec<(u32,u32)> = []
+    let counts: Vec<u64> = []
+    for key in samples.clone() {
+        let at: u64 = nvprofile_key_index(keys,key)
+        if at == keys.len() {
+            keys.push(key)
+            counts.push(1u64)
+        } else { counts[at] += 1u64 }
+    }
+    let nodes: Vec<Slot> = []
+    for i in 0u64..keys.len() {
+        nodes.push(nvprofile_cpu_node(mut vm,i+1u64,keys[i],counts[i]))
+    }
+    let out_samples: Vec<Slot> = []
+    let deltas: Vec<Slot> = []
+    for key in samples {
+        out_samples.push(val_num((nvprofile_key_index(keys,key)+1u64).to_f64()))
+        deltas.push(val_num(NVPROFILE_CPU_INTERVAL.to_f64()))
+    }
+    let out = nd_obj(mut vm)
+    nd_set(mut vm,out,"nodes",nl_list(mut vm,move nodes))
+    nd_set(mut vm,out,"samples",nl_list(mut vm,move out_samples))
+    nd_set(mut vm,out,"timeDeltas",nl_list(mut vm,move deltas))
+    nd_set(mut vm,out,"startTime",val_num(start_ms.to_f64()*1000.0))
+    nd_set(mut vm,out,"endTime",val_num(vm_now_ms().to_f64()*1000.0))
+    nd_set(mut vm,out,"title",nd_str(mut vm,"PsychoScript CPU profile"))
+    out
+}
+
+priv fn nvprofile_stop_cpu(mut vm: Vm, receiver: Slot) -> Slot
+    needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    if !vm.cpu_profile_active { return SLOT_UNDEF }
+    vm.cpu_profile_active = false
+    let started = nd_get(mut vm,receiver,"_started")
+    let start_ms: i64 = if val_is_num(started) { val_as_num(started).to_i64() } else { vm.cpu_profile_start_ms }
+    nvprofile_cpu(mut vm,start_ms)
+}
+
+priv fn nvprofile_coverage(mut vm: Vm) -> Slot
+    needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    let scripts: Vec<Slot> = []
+    for pid in 0u64..vm.program.protos.len() {
+        let proto = vm.program.protos[pid].clone()
+        let cbase: u64 = if pid < vm.proto_code_off.len() { vm.proto_code_off[pid] } else { 0u64 }
+        let count: u64 = 0u64
+        for pc in 0u64..proto.code.len() {
+            if cbase + pc < vm.coverage_hits.len() { count += vm.coverage_hits[cbase+pc] }
+        }
+        let start: u32 = proto.source_start
+        let end: u32 = if proto.source_end > start { proto.source_end } else { start + 1u32 }
+        let range = nd_obj(mut vm)
+        nd_set(mut vm,range,"startOffset",val_num(start.to_f64()))
+        nd_set(mut vm,range,"endOffset",val_num(end.to_f64()))
+        nd_set(mut vm,range,"count",val_num(count.to_f64()))
+        let ranges: Vec<Slot> = [range]
+        let function = nd_obj(mut vm)
+        nd_set(mut vm,function,"functionName",nd_str(mut vm,nvprofile_function_name(mut vm,pid.to_u32())))
+        nd_set(mut vm,function,"ranges",nl_list(mut vm,move ranges))
+        nd_set(mut vm,function,"isBlockCoverage",SLOT_TRUE)
+        let functions: Vec<Slot> = [function]
+        let script = nd_obj(mut vm)
+        nd_set(mut vm,script,"scriptId",nd_str(mut vm,"${pid+1u64}"))
+        nd_set(mut vm,script,"url",nd_str(mut vm,nvprofile_script_name(mut vm,pid.to_u32(),start)))
+        nd_set(mut vm,script,"functions",nl_list(mut vm,move functions))
+        scripts.push(script)
+    }
+    let out = nd_obj(mut vm)
+    nd_set(mut vm,out,"result",nl_list(mut vm,move scripts))
+    out
+}
+
+priv fn nvprofile_take_coverage(mut vm: Vm) -> Slot
+    needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    if !vm.coverage_active { vm.coverage_hits = Vec.filled(vm.code_flat.len(),0u64) }
+    vm.coverage_active = true
+    nvprofile_coverage(mut vm)
+}
+
+priv fn nvprofile_stop_coverage(mut vm: Vm) -> Slot
+    needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    let out = nvprofile_coverage(mut vm)
+    vm.coverage_active = false
+    vm.coverage_hits = []
+    out
+}
+
+priv fn nvprofile_heap(mut vm: Vm, start_ms: i64) -> Slot
+    needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    let history: Vec<(u64,u64)> = std.mem.take(mut vm.gc.heap_samples)
+    let roots: Vec<Slot> = vm_collect_roots(vm)
+    let bytes: u64 = gc_measure_bytes(vm.heap,vm.strs,vm.cells,roots,vm.log_bytes)
+    let call = nd_obj(mut vm)
+    nd_set(mut vm,call,"functionName",nd_str(mut vm,"<heap>"))
+    nd_set(mut vm,call,"scriptId",nd_str(mut vm,"0"))
+    nd_set(mut vm,call,"url",nd_str(mut vm,""))
+    let head = nd_obj(mut vm)
+    nd_set(mut vm,head,"callFrame",call)
+    nd_set(mut vm,head,"selfSize",val_num(bytes.to_f64()))
+    nd_set(mut vm,head,"id",val_u32(1u32))
+    nd_set(mut vm,head,"children",nl_list(mut vm,[]))
+    let samples: Vec<Slot> = []
+    let ordinal: u64 = 0u64
+    for sample in history {
+        let item = nd_obj(mut vm)
+        nd_set(mut vm,item,"size",val_num((sample.0*64u64).to_f64()))
+        nd_set(mut vm,item,"nodeId",val_u32(1u32))
+        nd_set(mut vm,item,"ordinal",val_num(ordinal.to_f64()))
+        samples.push(item)
+        ordinal += 1u64
+    }
+    let final_sample = nd_obj(mut vm)
+    nd_set(mut vm,final_sample,"size",val_num(bytes.to_f64()))
+    nd_set(mut vm,final_sample,"nodeId",val_u32(1u32))
+    nd_set(mut vm,final_sample,"ordinal",val_num(ordinal.to_f64()))
+    samples.push(final_sample)
+    let out = nd_obj(mut vm)
+    nd_set(mut vm,out,"head",head)
+    nd_set(mut vm,out,"samples",nl_list(mut vm,move samples))
+    nd_set(mut vm,out,"startTime",val_num(start_ms.to_f64()*1000.0))
+    nd_set(mut vm,out,"endTime",val_num(vm_now_ms().to_f64()*1000.0))
+    out
+}
+
+priv fn nvprofile_stop_heap(mut vm: Vm, receiver: Slot) -> Slot
+    needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    if !vm.gc.heap_profiling { return SLOT_UNDEF }
+    vm.gc.heap_profiling = false
+    let started = nd_get(mut vm,receiver,"_started")
+    let start_ms: i64 = if val_is_num(started) { val_as_num(started).to_i64() } else { vm_now_ms() }
+    nvprofile_heap(mut vm,start_ms)
+}

@@ -2,7 +2,7 @@ namespace ps
 
 priv fn nd_module(mut vm: Vm, name: str) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
     match name {
-        "http2" => nh2_module(mut vm),
+        "http2" => nhttp2_module(mut vm),
         "ffi" => nffi_module(mut vm),
         "wasi" => nwasi_module(mut vm),
         "sea" => nx_module(mut vm,name),
@@ -109,6 +109,7 @@ priv fn nd_run(mut vm: Vm, op: u64, receiver: Slot, args: Vec<Slot>, ctor: bool)
     if op >= 2000 && op < 2100 { return nloop_call(mut vm,op,receiver,args,ctor) }
     if op >= 2100 && op < 2200 { return nmime_call(mut vm,op,receiver,args,ctor) }
     if op >= 2200 && op < 2400 { return nfs_call(mut vm,op,receiver,args,ctor) }
+    if op >= 2414 && op <= 2419 { return np_fork_call(mut vm,op,receiver,args,ctor) }
     if op >= 2400 && op < 2500 { return nproc_call(mut vm,op,receiver,args,ctor) }
     if op >= 2500 && op < 2600 { return nws_call(mut vm,op,receiver,args,ctor) }
     if op >= 2600 && op < 2700 { return ntls_call(mut vm,op,receiver,args,ctor) }
@@ -154,6 +155,7 @@ priv fn nd_run(mut vm: Vm, op: u64, receiver: Slot, args: Vec<Slot>, ctor: bool)
     if op >= 9000 && op < 9200 { return nvm_call(mut vm,op,receiver,args,ctor) }
     if op >= 9200 && op < 9300 { return ndomain_call(mut vm,op,receiver,args,ctor) }
     if op >= 9300 && op < 9400 { return nrepl_call(mut vm,op,receiver,args,ctor) }
+    if op >= 9560 && op <= 9572 { return ncluster_call(mut vm,op,receiver,args,ctor) }
     if op >= 9400 && op < 9500 { return ntrace_call(mut vm,op,receiver,args,ctor) }
     if op >= 9500 && op < 9700 { return nx_call(mut vm,op,receiver,args) }
     if op >= 9700 && op < 9800 { return nvwire_call(mut vm,op,receiver,args,ctor) }
@@ -161,6 +163,16 @@ priv fn nd_run(mut vm: Vm, op: u64, receiver: Slot, args: Vec<Slot>, ctor: bool)
     if op >= 9810 && op < 9850 { return ninspect_protocol_call(mut vm,op,receiver,args) }
     if op >= 9850 && op < 9860 { return ndll_call(mut vm,op,receiver,args) }
     if op >= 9860 && op < 9900 { return nvstats_call(mut vm,op,receiver,args) }
+    if op >= 9950 && op <= 9961 { return nrsa_call(mut vm,op,receiver,args) }
+    if op >= 9964 && op <= 9969 { return nkey_call(mut vm,op,args) }
+    if op == 9962 || op == 9963 { return nx509_call(mut vm,op,receiver,args) }
+    if op >= 10100 && op < 10200 { return nhttp2_call(mut vm,op,receiver,args,ctor) }
+    if op >= 9900 && op < 9950 { return necdh_call(mut vm,op,receiver,args,ctor) }
+    if op >= 10270 && op < 10280 { return ndebug_call(mut vm,op,args) }
+    if op >= 10220 && op < 10250 { return ndh_call(mut vm,op,receiver,args,ctor) }
+    if op >= 10210 && op < 10220 { return nprime_call(mut vm,op,args) }
+    if op >= 10200 && op < 10210 { return nargon_call(mut vm,op,args) }
+    if op >= 10250 && op < 10270 { return ncert_call(mut vm,op,receiver,args,ctor) }
     vm_throw_type(mut vm,"Unknown native operation")
     SLOT_UNDEF
 }

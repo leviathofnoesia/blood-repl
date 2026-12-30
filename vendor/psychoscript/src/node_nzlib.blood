@@ -53,6 +53,7 @@ priv fn nzlib_module(mut vm: Vm, name: str) -> Slot needs { ps.Host, ps.Secrets,
         nd_method(mut vm,api,"create${cls}",1840u64+i,1u8)
     }
     nzzip_module(mut vm,api)
+    nbrotli_module(mut vm,api)
     api
 }
 
@@ -156,6 +157,7 @@ priv fn nzlib_callback(mut vm: Vm, cb: Slot, value: Slot) -> Slot needs { ps.Hos
 }
 
 priv fn nzlib_call(mut vm: Vm, op: u64, receiver: Slot, args: Vec<Slot>, ctor: bool) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    if op >= 8400u64 { return nbrotli_call(mut vm,op,receiver,args,ctor) }
     if op >= 8300u64 { return nzzip_call(mut vm,op,receiver,args,ctor) }
     let first = bi_core_arg(args,0u64)
     let second = bi_core_arg(args,1u64)

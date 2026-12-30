@@ -1,0 +1,168 @@
+namespace ps
+
+// `fork` uses the same guarded launcher as spawn. The child receives the
+// requested module through the REPL's file entry point, while the stdin pipe
+// acts as the small message channel exposed by ChildProcess.send().
+priv fn np_fork_options(mut vm: Vm, source: Slot) -> Slot
+    needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    let target = nd_obj(mut vm)
+    if val_is_obj(source) {
+        let object = nd_global(mut vm,"Object")
+        target = nd_invoke(mut vm,object,"assign",[target,source])
+    }
+    let stdio = nd_get(mut vm,target,"stdio")
+    if val_is_undef(stdio) {
+        nd_set(mut vm,target,"stdio",np_array(mut vm,[nd_str(mut vm,"pipe"),nd_str(mut vm,"pipe"),nd_str(mut vm,"pipe")]))
+    } else if bi_arr_is_array(vm,stdio) {
+        let copied = np_array(mut vm,[])
+        for i in 0u64..bi_core_array_len(vm,val_as_id(stdio)) {
+            let value = np_at(vm,stdio,i)
+            bi_core_array_push(mut vm,val_as_id(copied),if val_is_str(value) && nd_text(mut vm,value) == "ipc" { nd_str(mut vm,"pipe") } else { value })
+        }
+        nd_set(mut vm,target,"stdio",copied)
+    } else if val_is_str(stdio) && nd_text(mut vm,stdio) == "ipc" {
+        nd_set(mut vm,target,"stdio",nd_str(mut vm,"pipe"))
+    }
+    target
+}
+
+priv fn np_fork_arguments(mut vm: Vm, module: Slot, options: Slot, args: Slot) -> Slot
+    needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    let out = np_array(mut vm,[])
+    let exec_argv = nd_get(mut vm,options,"execArgv")
+    if !val_is_undef(exec_argv) && !bi_arr_is_array(vm,exec_argv) {
+        vm_throw_type(mut vm,"options.execArgv must be an array")
+        return SLOT_UNDEF
+    }
+    if bi_arr_is_array(vm,exec_argv) {
+        for i in 0u64..bi_core_array_len(vm,val_as_id(exec_argv)) {
+            let value = np_at(vm,exec_argv,i)
+            if !val_is_str(value) { vm_throw_type(mut vm,"options.execArgv must contain strings"); return SLOT_UNDEF }
+            bi_core_array_push(mut vm,val_as_id(out),value)
+        }
+    }
+    bi_core_array_push(mut vm,val_as_id(out),nd_str(mut vm,"--file"))
+    bi_core_array_push(mut vm,val_as_id(out),module)
+    if !val_is_undef(args) && !val_is_null(args) && !bi_arr_is_array(vm,args) {
+        vm_throw_type(mut vm,"args must be an array")
+        return SLOT_UNDEF
+    }
+    if bi_arr_is_array(vm,args) {
+        for i in 0u64..bi_core_array_len(vm,val_as_id(args)) {
+            let value = np_at(vm,args,i)
+            if !val_is_str(value) { vm_throw_type(mut vm,"args must contain strings"); return SLOT_UNDEF }
+            bi_core_array_push(mut vm,val_as_id(out),value)
+        }
+    }
+    out
+}
+
+priv fn np_fork(mut vm: Vm, module: Slot, args: Slot, options: Slot) -> Slot
+    needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    if !val_is_str(module) || nd_text(mut vm,module).len() == 0 {
+        return nl_error(mut vm,"ERR_INVALID_ARG_VALUE","The modulePath argument must be a non-empty string")
+    }
+    let opts = np_fork_options(mut vm,options)
+    if vm.has_exception || vm.has_fatal { return SLOT_UNDEF }
+    let process = nd_load(mut vm,"process")
+    let executable = nd_get(mut vm,opts,"execPath")
+    if val_is_undef(executable) { executable = nd_get(mut vm,process,"execPath") }
+    if !val_is_str(executable) || nd_text(mut vm,executable).len() == 0 {
+        return nl_error(mut vm,"ERR_INVALID_ARG_VALUE","Unable to resolve the child executable")
+    }
+    let argv = np_fork_arguments(mut vm,module,opts,args)
+    if vm.has_exception || vm.has_fatal { return SLOT_UNDEF }
+    let child = np_spawn(mut vm,executable,argv,opts)
+    if vm.has_exception || vm.has_fatal { return SLOT_UNDEF }
+    np_fork_attach(mut vm,child)
+    child
+}
+
+priv fn np_fork_attach(mut vm: Vm, child: Slot)
+    needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    nd_set(mut vm,child,"connected",SLOT_TRUE)
+    nd_set(mut vm,child,"channel",nd_get(mut vm,child,"stdin"))
+    nd_set(mut vm,child,"send",nd_closure(mut vm,"send",2414u64,4u8,child))
+    nd_set(mut vm,child,"disconnect",nd_closure(mut vm,"disconnect",2415u64,0u8,child))
+}
+
+priv fn np_fork_send(mut vm: Vm, child: Slot, args: Vec<Slot>) -> Slot
+    needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    if !ops_truthy(vm,nd_get(mut vm,child,"connected")) { return SLOT_FALSE }
+    let value = bi_core_arg(args,0u64)
+    let json = nd_global(mut vm,"JSON")
+    let text = nd_invoke(mut vm,json,"stringify",[value])
+    if vm.has_exception || vm.has_fatal { return SLOT_UNDEF }
+    let wire = nd_text(mut vm,text)
+    wire.push("\n")
+    let buffer = nd_global(mut vm,"Buffer")
+    let bytes = nd_invoke(mut vm,buffer,"from",[nd_str(mut vm,wire)])
+    let stdin = nd_get(mut vm,child,"stdin")
+    let wrote = nd_invoke(mut vm,stdin,"write",[bytes])
+    if vm.has_exception || vm.has_fatal { return SLOT_UNDEF }
+    let callback = if args.len() <= 1u64 { SLOT_UNDEF } else { args[args.len()-1u64] }
+    if ops_is_callable(vm,callback) { let _ = nd_call(mut vm,callback,SLOT_UNDEF,[SLOT_NULL]) }
+    if val_is_bool(wrote) { wrote } else { SLOT_TRUE }
+}
+
+priv fn np_fork_disconnect(mut vm: Vm, child: Slot) -> Slot
+    needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    if !ops_truthy(vm,nd_get(mut vm,child,"connected")) { return child }
+    nd_set(mut vm,child,"connected",SLOT_FALSE)
+    let stdin = nd_get(mut vm,child,"stdin")
+    if val_is_obj(stdin) { let _ = nd_invoke(mut vm,stdin,"end",[]) }
+    np_emit(mut vm,child,"disconnect",[])
+    child
+}
+
+// Node calls this internal entry point in the child side of a fork. Blood does
+// not expose inherited descriptor numbers, so it binds the local stdio stream
+// as the channel instead of leaking a raw host handle into the guest.
+priv fn np_fork_child(mut vm: Vm, _args: Vec<Slot>) -> Slot
+    needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    let process = nd_load(mut vm,"process")
+    let stdin = nd_get(mut vm,process,"stdin")
+    nd_set(mut vm,process,"connected",SLOT_TRUE)
+    nd_set(mut vm,process,"channel",stdin)
+    nd_set(mut vm,process,"send",nd_closure(mut vm,"send",2416u64,4u8,process))
+    nd_set(mut vm,process,"disconnect",nd_closure(mut vm,"disconnect",2417u64,0u8,process))
+    process
+}
+
+priv fn np_fork_child_send(mut vm: Vm, process: Slot, args: Vec<Slot>) -> Slot
+    needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    if !ops_truthy(vm,nd_get(mut vm,process,"connected")) { return SLOT_FALSE }
+    let value = bi_core_arg(args,0u64)
+    let json = nd_global(mut vm,"JSON")
+    let text = nd_invoke(mut vm,json,"stringify",[value])
+    if vm.has_exception || vm.has_fatal { return SLOT_UNDEF }
+    let wire = nd_text(mut vm,text)
+    wire.push("\n")
+    let buffer = nd_global(mut vm,"Buffer")
+    let bytes = nd_invoke(mut vm,buffer,"from",[nd_str(mut vm,wire)])
+    let stdout = nd_get(mut vm,process,"stdout")
+    let wrote = nd_invoke(mut vm,stdout,"write",[bytes])
+    if vm.has_exception || vm.has_fatal { return SLOT_UNDEF }
+    let callback = if args.len() <= 1u64 { SLOT_UNDEF } else { args[args.len()-1u64] }
+    if ops_is_callable(vm,callback) { let _ = nd_call(mut vm,callback,SLOT_UNDEF,[SLOT_NULL]) }
+    if val_is_bool(wrote) { wrote } else { SLOT_TRUE }
+}
+
+priv fn np_fork_child_disconnect(mut vm: Vm, process: Slot) -> Slot
+    needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    if !ops_truthy(vm,nd_get(mut vm,process,"connected")) { return process }
+    nd_set(mut vm,process,"connected",SLOT_FALSE)
+    np_emit(mut vm,process,"disconnect",[])
+    process
+}
+
+priv fn np_fork_call(mut vm: Vm, op: u64, receiver: Slot, args: Vec<Slot>, _ctor: bool) -> Slot
+    needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    if op == 2414u64 { return np_fork_send(mut vm,nd_env(vm),args) }
+    if op == 2415u64 { return np_fork_disconnect(mut vm,nd_env(vm)) }
+    if op == 2416u64 { return np_fork_child_send(mut vm,nd_env(vm),args) }
+    if op == 2417u64 { return np_fork_child_disconnect(mut vm,nd_env(vm)) }
+    if op == 2418u64 { return np_fork_child(mut vm,args) }
+    if op == 2419u64 { return np_fork(mut vm,bi_core_arg(args,0u64),bi_core_arg(args,1u64),bi_core_arg(args,2u64)) }
+    receiver
+}

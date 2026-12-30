@@ -246,6 +246,17 @@ priv struct Vm {
     jit_iters: u64
     fused_iters: u64
     kernel_items: u64
+    /// Deterministic CPU samples taken from the active frame at VM instruction boundaries.
+    cpu_profile_active: bool
+    cpu_profile_start_ms: i64
+    cpu_profile_next_step: u64
+    cpu_profile_samples: Vec<(u32,u32)>
+    /// Per-instruction execution counts used by `v8.takeCoverage()`.
+    in_promise_hook: bool
+    coverage_active: bool
+    coverage_hits: Vec<u64>
+    /// PsychoScript equivalents for the V8 flag/version and near-heap-limit controls.
+    v8_limits: NvLimitState
     /// `steps` at the last budget check. A nested `vm_exec_loop` that never runs a whole batch of
     /// its own compares its exit against this, so a global step, clock or heap limit still catches
     /// up instead of being reset by every short loop entered from a native.
@@ -571,6 +582,14 @@ priv fn vm_new(limits: VmLimits, translate: TranslateCfg) -> Vm needs { std.sys.
         jit_iters: 0u64
         fused_iters: 0u64
         kernel_items: 0u64
+        cpu_profile_active: false
+        cpu_profile_start_ms: 0i64
+        cpu_profile_next_step: 0u64
+        cpu_profile_samples: []
+        in_promise_hook: false
+        coverage_active: false
+        coverage_hits: []
+        v8_limits: nvlimit_new()
         last_limit_steps: 0u64
         start_ns: 0u64
         slice_start_ns: 0u64
@@ -875,6 +894,7 @@ priv fn vm_load_program(mut vm: Vm, move prog: ProgramData) {
     // Every property site gets its own inline-cache slot, empty until the site resolves one.
     let ic_count: u64 = bc_assign_ic_slots(mut vm.program)
     vm_rebuild_code_flat(mut vm)
+    if vm.coverage_active { vm.coverage_hits = Vec.filled(vm.code_flat.len(),0u64) }
     vm.ic.clear()
     let ic_i: u64 = 0u64
     while ic_i < ic_count {
@@ -2182,6 +2202,7 @@ priv fn vm_exec_fast_cb(mut vm: Vm, stop: u64, at: u64, base: u64) -> bool {
             break
         }
         let ins: Inst = vm.program.protos[at].code[pc]
+        if vm.coverage_active || vm.cpu_profile_active { nvprofile_tick(mut vm, at.to_u32(), pc) }
         let op: u8 = ins.op
         let a: u32 = ins.a
         let b: u32 = ins.b
@@ -3820,9 +3841,16 @@ priv fn vm_live_strs(vm: Vm) -> u64 {
 }
 
 /// Forces one full mark-sweep collection, recalibrating pending promises and namespace cache.
+priv fn vm_gc_trace(mut vm: Vm, freed: u64) {
+    if !vm.v8_limits.trace_gc { return }
+    let line: str = "[trace_gc] collection=${vm.gc.collections} live=${vm.gc.live_objs} freed=${freed}"
+    vm_push_log(mut vm,line)
+}
+
 priv fn vm_gc_force(mut vm: Vm) {
     let roots: Vec<Slot> = vm_collect_roots(vm)
-    let _ = gc_collect(mut vm.gc, mut vm.heap, mut vm.strs, vm.cells, roots)
+    let freed: u64 = gc_collect(mut vm.gc, mut vm.heap, mut vm.strs, vm.cells, roots)
+    vm_gc_trace(mut vm,freed)
     weak_sweep(mut vm)
     vm.ns_last_oid = 0xffff_ffffu32
     bi_re_cache_clear(mut vm)
@@ -4012,7 +4040,8 @@ priv fn vm_gc_if_needed(mut vm: Vm) {
         return
     }
     let roots: Vec<Slot> = vm_collect_roots(vm)
-    gc_collect(mut vm.gc, mut vm.heap, mut vm.strs, vm.cells, roots)
+    let freed: u64 = gc_collect(mut vm.gc, mut vm.heap, mut vm.strs, vm.cells, roots)
+    vm_gc_trace(mut vm,freed)
     weak_sweep(mut vm)
     vm.ns_last_oid = 0xffff_ffffu32
     bi_re_cache_clear(mut vm)
@@ -4033,6 +4062,7 @@ priv fn vm_gc_if_needed(mut vm: Vm) {
     let lbytes: u64 = if vm.labels.live { vm.labels.table.bytes } else { 0u64 }
     let measured: u64 = gc_measure_bytes(vm.heap, vm.strs, vm.cells, again, vm.log_bytes + queued + lbytes)
     let over: bool = gc_meter_record(mut vm.meter, measured, vm.heap.objs.len(), vm.strs.entries.len())
+    nvlimit_near_heap(mut vm,measured)
     if over {
         vm_set_heap_fatal(mut vm)
     }
@@ -4099,6 +4129,7 @@ priv fn vm_check_heap_limit(mut vm: Vm) -> bool {
     // Nothing was collected here, so the growth baseline stays: moving it would hide the garbage
     // from `vm_gc_if_needed` for as long as the program runs.
     let over: bool = gc_meter_record(mut vm.meter, measured, vm.meter.heap_len, vm.meter.str_len)
+    nvlimit_near_heap(mut vm,measured)
     if over || measured > vm.limits.max_heap_bytes {
         vm_set_heap_fatal(mut vm)
         return false
@@ -5105,6 +5136,7 @@ priv fn vm_exec_loop(mut vm: Vm, stop: u64) needs { ps.Host, ps.Secrets, ps.OsAb
             continue
         }
         let ins: Inst = vm.code_flat[cbase + pc]
+        if vm.coverage_active || vm.cpu_profile_active { nvprofile_tick(mut vm, at.to_u32(), pc) }
         pc += 1u64
         fuel -= 1u32
         if fuel == 0u32 {
@@ -5120,6 +5152,7 @@ priv fn vm_exec_loop(mut vm: Vm, stop: u64) needs { ps.Host, ps.Secrets, ps.OsAb
                 break
             }
             vm_gc_if_needed(mut vm)
+            if vm.v8_limits.pending { nvlimit_flush(mut vm) }
             if vm.has_fatal {
                 fuel = fuel_batch
                 break
@@ -8354,6 +8387,7 @@ priv fn vm_exec_loop(mut vm: Vm, stop: u64) needs { ps.Host, ps.Secrets, ps.OsAb
         let _: bool = vm_check_limits(mut vm, 0u64)
         if !vm.has_fatal {
             vm_gc_if_needed(mut vm)
+            if vm.v8_limits.pending { nvlimit_flush(mut vm) }
         }
         if !vm.has_fatal && !vm.repl_active && (vm.steps >> 16u64) != heap_round {
             let _: bool = vm_check_heap_limit(mut vm)

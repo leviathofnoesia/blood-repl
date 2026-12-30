@@ -1,0 +1,60 @@
+namespace ps
+
+priv fn nn_bound_call(mut vm: Vm, op: u64, s: Slot, args: Vec<Slot>) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    let a = bi_core_arg(args,0)
+    if op == 3076 {
+        if args.len() == 0 { nn_event(mut vm,s,"emit","listening",[]) }
+        else {
+            let server = nd_get(mut vm,s,"owner")
+            if val_is_obj(server) { nn_accept(mut vm,server,s,nd_get(mut vm,s,"pipe"),a,bi_core_arg(args,1)) }
+        }
+        return SLOT_UNDEF
+    }
+    if op == 3071 || op == 3072 || op == 3073 {
+        let ctx = nd_get(mut vm,s,"_boundContext")
+        let id = nd_get(mut vm,ctx,"id")
+        if !ops_truthy(vm,id) || nn_truth(mut vm,ctx,"owner") { return SLOT_NULL }
+        if op == 3072 {
+            nd_set(mut vm,ctx,"id",SLOT_NULL)
+            let _ = nn_loop(mut vm,"close",[id])
+            return SLOT_UNDEF
+        }
+        if op == 3073 { return nn_op(mut vm,"fd",id,[]) }
+        let text = nn_op(mut vm,"name",id,[val_num(0.0)])
+        if nn_truth(mut vm,ctx,"pipe") { return text }
+        return nn_socket(mut vm,"address",[text])
+    }
+    let module = nd_load(mut vm,"net")
+    let obj = vm_new_instance(mut vm,nd_get(mut vm,module,"BoundSocket"))
+    vm.stack.push(obj)
+    if op == 3074 {
+        if !val_is_obj(a) || !nn_truth(mut vm,a,"_boundContext") { return nn_throw(mut vm,"ERR_INVALID_ARG_TYPE","Expected BoundSocket") }
+        nd_hide(mut vm,obj,"_boundContext",nd_get(mut vm,a,"_boundContext"))
+        nd_set(mut vm,obj,"isPipe",nd_get(mut vm,a,"isPipe"))
+        nd_set(mut vm,a,"_boundContext",SLOT_NULL)
+        return obj
+    }
+    let opts = if val_is_obj(a) { a } else { nd_obj(mut vm) }
+    if op == 3075 {
+        nd_set(mut vm,opts,"host",a)
+        nd_set(mut vm,opts,"port",bi_core_arg(args,1))
+    }
+    let path = nd_get(mut vm,opts,"path")
+    let pipe = !val_is_nullish(path)
+    let host = if pipe { path } else { nn_or(vm,nd_get(mut vm,opts,"host"),nd_str(mut vm,"0.0.0.0")) }
+    let port = nn_or(vm,nd_get(mut vm,opts,"port"),val_num(0.0))
+    if !pipe && (!val_is_num(port) || val_as_num(port) < 0.0 || val_as_num(port) > 65535.0) { return nn_throw(mut vm,"ERR_SOCKET_BAD_PORT","Invalid port") }
+    let ctx = nd_obj(mut vm)
+    nd_set(mut vm,ctx,"pipe",val_bool(pipe))
+    let handler = nn_bind(mut vm,ctx,3076,[])
+    let opened = nn_loop(mut vm,"open",[val_num(if pipe { 2.0 } else { 1.0 }),val_num(0.0),handler])
+    if vm.has_exception { return SLOT_UNDEF }
+    let id = nn_checked(mut vm,opened,"socket")
+    if vm.has_exception { return SLOT_UNDEF }
+    let status = nn_op(mut vm,"bind",id,[host,port,val_num(if nn_truth(mut vm,opts,"ipv6Only") { 1.0 } else { 0.0 })])
+    if val_is_obj(status) { let _ = nn_loop(mut vm,"close",[id]); return nn_checked(mut vm,status,"bind") }
+    nd_set(mut vm,ctx,"id",id)
+    nd_hide(mut vm,obj,"_boundContext",ctx)
+    nd_set(mut vm,obj,"isPipe",val_bool(pipe))
+    obj
+}

@@ -22,6 +22,8 @@ priv fn nproc_module(mut vm: Vm, name: str) -> Slot needs { ps.Host, ps.Secrets,
         nd_hide(mut vm,proto,key,f)
     }
     nd_set(mut vm,exports,"ChildProcess",cls)
+    nd_method(mut vm,exports,"fork",2419,3)
+    nd_method(mut vm,exports,"_forkChild",2418,2)
     let symbol = nd_global(mut vm,"Symbol")
     let key = nd_str(mut vm,"nodejs.util.promisify.custom")
     let custom = nd_invoke(mut vm,symbol,"for",[key])

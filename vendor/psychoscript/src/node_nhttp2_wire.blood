@@ -1,0 +1,246 @@
+namespace ps
+
+// A dependency-free HTTP/2 transport.  This intentionally keeps the wire
+// implementation here instead of teaching the socket host about HTTP/2: the
+// net/tls permission boundary remains the same as the other Node transports.
+// The implementation supports the connection preface, SETTINGS, HEADERS,
+// CONTINUATION, DATA, PING, RST_STREAM, WINDOW_UPDATE and GOAWAY frames.
+
+priv const N2_PREFACE: str = "PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n"
+
+priv fn n2_obj(mut vm: Vm) -> Slot { nd_obj(mut vm) }
+priv fn n2_arr(mut vm: Vm, move values: Vec<Slot>) -> Slot { as_array(mut vm,move values) }
+
+priv fn n2_buf_empty(mut vm: Vm) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    let buffer = nd_global(mut vm,"Buffer")
+    nd_invoke(mut vm,buffer,"alloc",[val_num(0.0)])
+}
+
+priv fn n2_u24(mut out: Vec<u8>, n: u64) {
+    out.push(((n >> 16u64) & 255u64).to_u8())
+    out.push(((n >> 8u64) & 255u64).to_u8())
+    out.push((n & 255u64).to_u8())
+}
+
+priv fn n2_u32(mut out: Vec<u8>, n: u64) {
+    out.push(((n >> 24u64) & 255u64).to_u8())
+    out.push(((n >> 16u64) & 255u64).to_u8())
+    out.push(((n >> 8u64) & 255u64).to_u8())
+    out.push((n & 255u64).to_u8())
+}
+
+priv fn n2_u31(mut out: Vec<u8>, n: u64) { n2_u32(mut out,n & 2147483647u64) }
+
+priv fn n2_get24(bytes: [u8], at: u64) -> u64 {
+    bytes[at].to_u64() * 65536u64 + bytes[at+1u64].to_u64() * 256u64 + bytes[at+2u64].to_u64()
+}
+
+priv fn n2_get31(bytes: [u8], at: u64) -> u64 {
+    ((bytes[at].to_u64() & 127u64) << 24u64) + (bytes[at+1u64].to_u64() << 16u64) +
+        (bytes[at+2u64].to_u64() << 8u64) + bytes[at+3u64].to_u64()
+}
+
+priv fn n2_text_bytes(mut vm: Vm, bytes: [u8]) -> str needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    let copy: Vec<u8> = []
+    for b in bytes { copy.push(b) }
+    let buf = nzzip_buf(mut vm,move copy)
+    let text = nd_invoke(mut vm,buf,"toString",[nd_str(mut vm,"utf8")])
+    nd_text(mut vm,text)
+}
+
+priv fn n2_write_frame(mut vm: Vm, session: Slot, typ: u64, flags: u64, sid: u64, move payload: Vec<u8>)
+    needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    let raw: Vec<u8> = []
+    n2_u24(mut raw,payload.len())
+    raw.push(typ.to_u8())
+    raw.push(flags.to_u8())
+    n2_u31(mut raw,sid)
+    for b in payload { raw.push(b) }
+    let socket = nd_get(mut vm,session,"socket")
+    if val_is_obj(socket) {
+        let buf = nzzip_buf(mut vm,move raw)
+        let _ = nd_invoke(mut vm,socket,"write",[buf])
+    }
+}
+
+priv fn n2_send_preface(mut vm: Vm, session: Slot) needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    let raw: Vec<u8> = []
+    for b in std.bytes.of_str(N2_PREFACE) { raw.push(b) }
+    n2_u24(mut raw,12u64)
+    raw.push(4u8)
+    raw.push(0u8)
+    n2_u31(mut raw,0u64)
+    // SETTINGS_HEADER_TABLE_SIZE = 4096, INITIAL_WINDOW_SIZE = 65535.
+    raw.push(0u8); raw.push(1u8); n2_u32(mut raw,4096u64)
+    raw.push(0u8); raw.push(4u8); n2_u32(mut raw,65535u64)
+    let socket = nd_get(mut vm,session,"socket")
+    if val_is_obj(socket) { let _ = nd_invoke(mut vm,socket,"write",[nzzip_buf(mut vm,move raw)]) }
+}
+
+priv fn n2_static(index: u64) -> (str,str) {
+    match index {
+        1 => (":authority", ""), 2 => (":method", "GET"), 3 => (":method", "POST"),
+        4 => (":path", "/"), 5 => (":path", "/index.html"), 6 => (":scheme", "http"),
+        7 => (":scheme", "https"), 8 => (":status", "200"), 9 => (":status", "204"),
+        10 => (":status", "206"), 11 => (":status", "304"), 12 => (":status", "400"),
+        13 => (":status", "404"), 14 => (":status", "500"), 15 => ("accept-charset", ""),
+        16 => ("accept-encoding", "gzip, deflate"), 17 => ("accept-language", ""),
+        18 => ("accept-ranges", ""), 19 => ("accept", ""), 20 => ("access-control-allow-origin", ""),
+        21 => ("age", ""), 22 => ("allow", ""), 23 => ("authorization", ""),
+        24 => ("cache-control", ""), 25 => ("content-disposition", ""),
+        26 => ("content-encoding", ""), 27 => ("content-language", ""),
+        28 => ("content-length", ""), 29 => ("content-location", ""),
+        30 => ("content-range", ""), 31 => ("content-type", ""), 32 => ("cookie", ""),
+        33 => ("date", ""), 34 => ("etag", ""), 35 => ("expect", ""),
+        36 => ("expires", ""), 37 => ("from", ""), 38 => ("host", ""),
+        39 => ("if-match", ""), 40 => ("if-modified-since", ""),
+        41 => ("if-none-match", ""), 42 => ("if-range", ""), 43 => ("if-unmodified-since", ""),
+        44 => ("last-modified", ""), 45 => ("link", ""), 46 => ("location", ""),
+        47 => ("max-forwards", ""), 48 => ("proxy-authenticate", ""),
+        49 => ("proxy-authorization", ""), 50 => ("range", ""), 51 => ("referer", ""),
+        52 => ("refresh", ""), 53 => ("retry-after", ""), 54 => ("server", ""),
+        55 => ("set-cookie", ""), 56 => ("strict-transport-security", ""),
+        57 => ("transfer-encoding", ""), 58 => ("user-agent", ""),
+        59 => ("vary", ""), 60 => ("via", ""), 61 => ("www-authenticate", ""),
+        _ => ("", "")
+    }
+}
+
+priv fn n2_static_index(name: str, value: str) -> u64 {
+    if name == ":method" && value == "GET" { return 2 }
+    if name == ":method" && value == "POST" { return 3 }
+    if name == ":path" && value == "/" { return 4 }
+    if name == ":path" && value == "/index.html" { return 5 }
+    if name == ":scheme" && value == "http" { return 6 }
+    if name == ":scheme" && value == "https" { return 7 }
+    if name == ":status" && value == "200" { return 8 }
+    if name == ":status" && value == "204" { return 9 }
+    if name == ":status" && value == "206" { return 10 }
+    if name == ":status" && value == "304" { return 11 }
+    if name == ":status" && value == "400" { return 12 }
+    if name == ":status" && value == "404" { return 13 }
+    if name == ":status" && value == "500" { return 14 }
+    if name == "accept-encoding" && value == "gzip, deflate" { return 16 }
+    return 0
+}
+
+priv fn n2_name_index(name: str) -> u64 {
+    for i in 1u64..62u64 { if n2_static(i).0 == name { return i } }
+    0
+}
+
+priv fn n2_hpack_int(mut out: Vec<u8>, value: u64, prefix: u8, mask: u8) {
+    let limit = (1u64 << prefix.to_u64()) - 1u64
+    if value < limit { out.push(mask | value.to_u8()); return }
+    out.push(mask | limit.to_u8())
+    let n = value - limit
+    while n >= 128u64 { out.push(((n & 127u64) | 128u64).to_u8()); n >>= 7u64 }
+    out.push(n.to_u8())
+}
+
+priv fn n2_hpack_string(mut out: Vec<u8>, text: str) {
+    let bytes = std.bytes.of_str(text)
+    n2_hpack_int(mut out,bytes.len(),7u8,0u8)
+    for b in bytes { out.push(b) }
+}
+
+priv fn n2_hpack_encode(mut vm: Vm, headers: Slot) -> Vec<u8> needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    let out: Vec<u8> = []
+    if !val_is_obj(headers) { return out }
+    let object = nd_global(mut vm,"Object")
+    let pairs = nd_invoke(mut vm,object,"entries",[headers])
+    let items = bi_core_array_like(mut vm,pairs) ?? []
+    for pair in items {
+        let key = std_ascii_lower(nd_text(mut vm,bi_arr_get(mut vm,pair,0u64)))
+        let raw = bi_arr_get(mut vm,pair,1u64)
+        let value = nd_text(mut vm,raw)
+        if key == "connection" || key == "transfer-encoding" { continue }
+        let exact = n2_static_index(key,value)
+        if exact != 0 { n2_hpack_int(mut out,exact,7u8,128u8); continue }
+        // Literal without indexing.  This avoids an unbounded dynamic table.
+        let name = n2_name_index(key)
+        if name != 0 { n2_hpack_int(mut out,name,4u8,0u8) } else { out.push(0u8); n2_hpack_string(mut out,key) }
+        n2_hpack_string(mut out,value)
+    }
+    out
+}
+
+priv fn n2_hpack_read_int(bytes: [u8], at: u64, prefix: u8) -> (u64,u64,bool) {
+    if at >= bytes.len() { return (0,0,false) }
+    let mask = (1u64 << prefix.to_u64()) - 1u64
+    let first = bytes[at].to_u64() & mask
+    if first < mask { return (first,1,true) }
+    let value = mask
+    let shift = 0u64
+    let pos = at + 1u64
+    while pos < bytes.len() {
+        let b = bytes[pos].to_u64()
+        value += (b & 127u64) << shift
+        if b < 128u64 { return (value,pos-at+1u64,true) }
+        shift += 7u64
+        if shift > 56u64 { return (0,0,false) }
+    }
+    (0,0,false)
+}
+
+priv fn n2_hpack_read_string(mut vm: Vm, bytes: [u8], at: u64) -> (str,u64,bool)
+    needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    if at >= bytes.len() || (bytes[at].to_u64() & 128u64) != 0 { return ("",0,false) }
+    let parsed = n2_hpack_read_int(bytes,at,7u8)
+    if !parsed.2 || at + parsed.1 + parsed.0 > bytes.len() { return ("",0,false) }
+    let start = at + parsed.1
+    (n2_text_bytes(mut vm,bytes[start..start+parsed.0]),parsed.1+parsed.0,true)
+}
+
+priv fn n2_hpack_decode(mut vm: Vm, input: Slot) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    let out = n2_obj(mut vm)
+    let .Some(bytes) = bi_typed_input_bytes(vm,input) else { return out }
+    let at = 0u64
+    while at < bytes.len() && !vm.has_exception {
+        let first = bytes[at].to_u64()
+        let indexed = (first & 128u64) != 0
+        if indexed {
+            let p = n2_hpack_read_int(bytes,at,7u8)
+            if !p.2 || p.0 == 0 { return nl_error(mut vm,"ERR_HTTP2_COMPRESSION_ERROR","Unsupported or invalid HPACK field") }
+            let item = n2_static(p.0)
+            if item.0 == "" { return nl_error(mut vm,"ERR_HTTP2_COMPRESSION_ERROR","Unsupported or invalid HPACK field") }
+            nd_set(mut vm,out,item.0,nd_str(mut vm,item.1))
+            at += p.1
+            continue
+        }
+        let prefix = if (first & 64u64) != 0 { 6u8 } else { 4u8 }
+        let p = n2_hpack_read_int(bytes,at,prefix)
+        if !p.2 { return nl_error(mut vm,"ERR_HTTP2_COMPRESSION_ERROR","Unsupported or invalid HPACK field") }
+        at += p.1
+        let name = if p.0 == 0 {
+            let parsed = n2_hpack_read_string(mut vm,bytes,at)
+            if !parsed.2 { return nl_error(mut vm,"ERR_HTTP2_COMPRESSION_ERROR","Unsupported or invalid HPACK field") }
+            at += parsed.1
+            parsed.0
+        } else { n2_static(p.0).0 }
+        let parsed = n2_hpack_read_string(mut vm,bytes,at)
+        if !parsed.2 || name == "" { return nl_error(mut vm,"ERR_HTTP2_COMPRESSION_ERROR","Unsupported or invalid HPACK field") }
+        at += parsed.1
+        nd_set(mut vm,out,name,nd_str(mut vm,parsed.0))
+    }
+    out
+}
+
+priv fn n2_headers_with_defaults(mut vm: Vm, session: Slot, input: Slot) -> Slot
+    needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    let out = n2_obj(mut vm)
+    let object = nd_global(mut vm,"Object")
+    if val_is_obj(input) { let _ = nd_invoke(mut vm,object,"assign",[out,input]) }
+    let has = nd_get(mut vm,out,":method")
+    if val_is_undef(has) { nd_set(mut vm,out,":method",nd_str(mut vm,"GET")) }
+    has = nd_get(mut vm,out,":path")
+    if val_is_undef(has) { nd_set(mut vm,out,":path",nd_str(mut vm,"/")) }
+    has = nd_get(mut vm,out,":scheme")
+    if val_is_undef(has) { nd_set(mut vm,out,":scheme",nd_str(mut vm,if ops_truthy(vm,nd_get(mut vm,session,"secure")) { "https" } else { "http" })) }
+    has = nd_get(mut vm,out,":authority")
+    if val_is_undef(has) {
+        let host = nd_get(mut vm,session,"authority")
+        if ops_truthy(vm,host) { nd_set(mut vm,out,":authority",host) }
+    }
+    out
+}

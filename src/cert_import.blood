@@ -1,0 +1,213 @@
+namespace blood_repl
+
+// Windows Crypt32-backed certificate helpers used by node:crypto. The PFX path
+// always asks Crypt32 for a non-persistent key; only public bytes and opaque references
+// leave this host function.
+
+priv const CERT_ENCODING: u32 = 65537u32 // X509_ASN_ENCODING | PKCS_7_ASN_ENCODING
+priv const CRYPT_ALLOC: u32 = 32768u32
+priv const PKCS12_NO_PERSIST_KEY: u32 = 32768u32
+priv const PKCS12_IMPORT_SILENT: u32 = 64u32
+priv const CERT_KEY_PROV_INFO_PROP_ID: u32 = 2u32
+
+priv fn cert_copy(data: [u8]) -> u64 needs { std.Unsafe, Win } {
+    let p = alloc(data.len() + 1u64)
+    if p != 0u64 && data.len() > 0u64 { let _ = Win.copy_in(p,data,data.len()) }
+    p
+}
+
+priv fn cert_decode_spkac(data: [u8]) -> Option<u64> needs { std.Unsafe, Win } {
+    if data.len() == 0u64 || data.len() > 16777216u64 { return .None }
+    let encoded = cert_copy(data)
+    if encoded == 0u64 { return .None }
+    let signed = 0u64
+    let signed_size: u32 = 0u32
+    let ok = Win.cert_decode(CERT_ENCODING,1u64,encoded,data.len().to_u32(),CRYPT_ALLOC,0u64,mut signed,mut signed_size) != 0
+    free_mem(encoded)
+    if !ok || signed == 0u64 { return .None }
+    let body = load64(signed + 8u64)
+    let body_size = load32(signed)
+    let key_info = 0u64
+    let key_size: u32 = 0u32
+    let decoded = body != 0u64 && body_size > 0u32 &&
+        Win.cert_decode(CERT_ENCODING,21u64,body,body_size,CRYPT_ALLOC,0u64,mut key_info,mut key_size) != 0
+    let _ = Win.local_free(signed)
+    if !decoded || key_info == 0u64 { return .None }
+    .Some(key_info)
+}
+
+priv fn cert_spkac(data: Vec<u8>, action: u32) -> ps.Return needs { std.Unsafe, Win } {
+    let .Some(key_info) = cert_decode_spkac(data.clone()) else {
+        if action == 0u32 { return .Value { value: .Bool { value: false } } }
+        return .Value { value: string_value("") }
+    }
+    defer { let _ = Win.local_free(key_info) }
+    if action == 1u32 {
+        let challenge = load64(key_info + 56u64)
+        if challenge == 0u64 { return .Value { value: .Bytes { data: [] } } }
+        let (text,units) = from_wide(challenge,wide_len(challenge))
+        let out = if text == 0u64 { "" } else { text_at(text,units) }
+        free_mem(text)
+        return .Value { value: string_value(out) }
+    }
+    if action == 2u32 {
+        let public = 0u64
+        let size: u32 = 0u32
+        if Win.cert_encode(CERT_ENCODING,8u64,key_info + 8u64,CRYPT_ALLOC,0u64,mut public,mut size) == 0 || public == 0u64 {
+            return fault("Cannot encode SPKAC public key")
+        }
+        defer { let _ = Win.local_free(public) }
+        let length = 0u32
+        if Win.pem_text(public,size,0x80000001u32,0,mut length) == 0 { return fault("Cannot size public key") }
+        let buf = alloc(length.to_u64())
+        if buf == 0 { return fault("Cannot allocate public key") }
+        defer { free_mem(buf) }
+        if Win.pem_text(public,size,0x80000001u32,buf,mut length) == 0 { return fault("Cannot encode public key") }
+        let body = text_at(buf,length.to_u64())
+        return .Value { value: string_value("-----BEGIN PUBLIC KEY-----\n$body-----END PUBLIC KEY-----\n") }
+    }
+    if action == 0u32 {
+        let encoded = cert_copy(data)
+        if encoded == 0u64 { return .Value { value: .Bool { value: false } } }
+        let subject = alloc(16u64)
+        if subject == 0u64 {
+            free_mem(encoded)
+            return .Value { value: .Bool { value: false } }
+        }
+        store32(subject,data.len().to_u32())
+        store64(subject + 8u64,encoded)
+        let valid = Win.cert_verify_ex(0u64,CERT_ENCODING,1u32,subject,1u32,key_info + 8u64,0u32,0u64) != 0
+        free_mem(subject)
+        free_mem(encoded)
+        return .Value { value: .Bool { value: valid } }
+    }
+    fault("Unknown certificate import operation")
+}
+
+// Keep provider-managed RSA keys in their certificate contexts until session reset.
+// Only a random reference and the public blob leave the host.
+priv const G_PFX_KEYS: u64 = 376u64
+
+priv fn cert_reset_keys() needs { std.Unsafe, Win } {
+    let slot = process_state() + G_PFX_KEYS
+    let p = load64(slot)
+    store64(slot,0u64)
+    while p != 0 {
+        let next = load64(p)
+        let _ = Win.sch_free_cert(load64(p+8))
+        free_mem(p)
+        p = next
+    }
+}
+
+priv fn cert_lookup_key(blob: [u8]) -> u64 needs { std.Unsafe, Win } {
+    if blob.len() < 60 { return 0 }
+    let p = load64(process_state() + G_PFX_KEYS)
+    while p != 0 {
+        let diff = 0u8
+        for i in 0u64..32u64 { diff = diff | (blob[4+i] ^ load8(p+24+i)) }
+        if diff == 0 { return load64(p+16) }
+        p = load64(p)
+    }
+    0
+}
+
+priv fn cert_keep_key(cert: u64) -> Vec<u8> needs { std.Unsafe, Win } {
+    let slot = process_state() + G_PFX_KEYS
+    let p = load64(slot)
+    for _ in 0u64..64u64 {
+        if p == 0 { break }
+        p = load64(p)
+    }
+    if p != 0 { return [] }
+    let ctx = alloc(24u64)
+    if ctx == 0 { return [] }
+    defer { free_mem(ctx) }
+    let size = 24u32
+    if Win.cert_property(cert,5u32,ctx,mut size) == 0 || size < 20 || load32(ctx+16) != 4294967295u32 { return [] }
+    let key = load64(ctx+8)
+    let public = alloc(8192u64)
+    if public == 0 { return [] }
+    defer { free_mem(public) }
+    let kind = std.sys.utf8_to_utf16_nul("RSAPUBLICBLOB")
+    let n = 0u32
+    if Win.ncrypt_export(key,0,kind,0,public,8192,mut n,64) != 0 || n < 24 || n > 8192 { return [] }
+    let token = Vec.filled<u8>(32u64,0u8)
+    if Win.random_bytes(0,mut token,32,2) < 0 { return [] }
+    let entry = alloc(56u64)
+    if entry == 0 { return [] }
+    let retained = Win.cert_retain(cert)
+    if retained == 0 { free_mem(entry); return [] }
+    store64(entry,load64(slot))
+    store64(entry+8,retained)
+    store64(entry+16,key)
+    let _ = Win.copy_in(entry+24,token,32)
+    store64(slot,entry)
+    let out: Vec<u8> = [80,70,88,49]
+    for b in token { out.push(b) }
+    for i in 0u64..n.to_u64() { out.push(load8(public+i)) }
+    out
+}
+
+priv fn cert_pfx(data: Vec<u8>, password: str) -> ps.Return needs { std.Unsafe, Win } {
+    if data.len() == 0u64 || data.len() > 16777216u64 { return fault("Invalid PKCS#12 bundle") }
+    let copy = cert_copy(data)
+    let blob = alloc(16u64)
+    if copy == 0u64 || blob == 0u64 {
+        free_mem(copy)
+        free_mem(blob)
+        return fault("Certificate allocation failed")
+    }
+    store32(blob,data.len().to_u32())
+    store64(blob + 8u64,copy)
+    let pass = std.sys.utf8_to_utf16_nul(password)
+    let store = Win.pfx_import(blob,pass,PKCS12_NO_PERSIST_KEY | 0x200u32 | PKCS12_IMPORT_SILENT )
+    free_mem(copy)
+    free_mem(blob)
+    if store == 0u64 { return fault("Invalid PKCS#12 bundle or passphrase") }
+
+    let certs: Vec<ps.Value> = []
+    let private_key: Vec<u8> = []
+    let key_index: i64 = -1i64
+    let current = 0u64
+    while true {
+        current = Win.next_certificate(store,current)
+        if current == 0u64 { break }
+        let der = bytes_at(load64(current + 8u64),load32(current + 16u64).to_u64())
+        let index = certs.len().to_i64()
+        certs.push(.Bytes { data: move der })
+        let prop_size: u32 = 0u32
+        let has_key = Win.cert_property(current,78u32,0u64,mut prop_size) != 0 || Win.cert_property(current,5u32,0u64,mut prop_size) != 0 ||
+            Win.cert_property(current,CERT_KEY_PROV_INFO_PROP_ID,0u64,mut prop_size) != 0
+        if has_key && key_index < 0i64 {
+            key_index = index
+            private_key = cert_keep_key(current)
+        }
+    }
+    let _ = Win.close_store(store,0u32)
+    if key_index >= 0 && private_key.len() == 0 { return fault("Expected a temporary RSA key and an available PKCS#12 session slot") }
+    let main_index = if key_index >= 0i64 { key_index } else if certs.len() > 0u64 { 0i64 } else { -1i64 }
+    let key_value: ps.Value = if private_key.len() > 0u64 { .Bytes { data: move private_key } } else { .Null }
+    let cert_value: ps.Value = if main_index >= 0i64 { certs[main_index.to_u64()].clone() } else { .Null }
+    let additional: Vec<ps.Value> = []
+    for i in 0u64..certs.len() {
+        if i.to_i64() != main_index { additional.push(certs[i].clone()) }
+    }
+    .Value { value: .Array { items: [key_value,cert_value,.Array { items: move additional }] } }
+}
+
+/// `cert.import` uses action 0/1/2 for SPKAC verify/challenge/public-key and
+/// action 3 for a PKCS#12 bundle. The native layer owns all Crypt32 handles.
+pub fn cert_import_host(args: Vec<ps.Value>) -> ps.Return needs { std.Unsafe, Win } {
+    let action = number_arg(args,0).to_u32()
+    if action <= 2u32 {
+        let .Bytes { data } = args[1u64] else { return fault("Expected SPKAC bytes") }
+        return cert_spkac(data,action)
+    }
+    if action == 3u32 {
+        let .Bytes { data } = args[1u64] else { return fault("Expected PKCS#12 bytes") }
+        let password = if args.len() > 2u64 { match args[2u64] { .Str { value, .. } => value, _ => "" } } else { "" }
+        return cert_pfx(data,password)
+    }
+    fault("Unknown certificate import operation")
+}

@@ -20,6 +20,10 @@ priv fn fault(msg: str) -> ps.Return { .Fail { failure: ps.failure("Error",msg) 
 priv layer Access(grants: Grants, addons: bool, thread: u64, worker_data: str, cwd: str, dirs: Vec<str>, timeout: u64): ps.Host needs { std.sys.Fs, Http, Icu, WorkerBus, Connections, std.sys.Clock, std.Unsafe, Win, Library } {
     fn call(name: str, args: Vec<ps.Value>) -> ps.Return {
         if Library.library(name,args,grants) is .Some(out) { return out }
+        if thread != 0 && (name == "tls.defaults" || name == "tls.set-default-ca" || (name == "cert.import" && number_arg(args,0) == 3.0)) {
+            return fault("Certificate configuration requires the main thread")
+        }
+        if name == "tls.defaults" { return sch_default_roots() }
         if name == "tls.roots" { return sch_roots() }
         if name == "tls.ciphers" { return sch_ciphers() }
         if name.starts_with("ffi.") {
@@ -38,6 +42,11 @@ priv layer Access(grants: Grants, addons: bool, thread: u64, worker_data: str, c
             if n != 0 && Win.random_bytes(0u64,mut out,n.to_u32(),2u32) < 0 { return fault("Random byte generation failed") }
             return .Value { value: .Bytes { data: move out } }
         }
+        if name == "x509" && args.len() == 1 { return x509_parse(args[0]) }
+        if name == "cert.import" { return cert_import_host(args) }
+        if name == "dh" { return dh_host(args) }
+        if name == "ecdh" { return ecdh_host(args) }
+        if name == "rsa" && args.len() >= 1 { return rsa_host(args,thread == 0) }
         if name == "aes.cbc" && args.len() == 5 { return aes_cbc(args) }
         if name == "digest" && args.len() == 4 {
             let .Bytes { data } = args[1u64] else { return fault("Expected binary data") }
@@ -51,7 +60,7 @@ priv layer Access(grants: Grants, addons: bool, thread: u64, worker_data: str, c
         }
         if name == "intl" { return international(args) }
         if name.starts_with("worker.") {
-            if !WorkerBus.workers() { return number_return(-1.0) }
+            if !WorkerBus.workers() && !name.starts_with("worker.lock.") { return number_return(-1.0) }
             return worker_request(name,args,thread,worker_data,cwd,grants)
         }
         if name.starts_with("child.") {
@@ -59,7 +68,7 @@ priv layer Access(grants: Grants, addons: bool, thread: u64, worker_data: str, c
             return child_process(name,args,timeout)
         }
         if name.starts_with("tls.") {
-            if !grants.net { return fault("TLS requires --allow-net") }
+            if name != "tls.set-default-ca" && !grants.net { return fault("TLS requires --allow-net") }
             return tls(name,args)
         }
         if name == "module.dirs" {

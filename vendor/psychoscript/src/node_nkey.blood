@@ -1,0 +1,47 @@
+namespace ps
+
+priv fn nkey_call(mut vm: Vm, op: u64, args: Vec<Slot>) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    let key = bi_core_arg(args,0)
+    let input = bi_core_arg(args,1)
+    if op == 9968 {
+        let actual = nd_host(mut vm,"rsa",[val_num(0.0)])
+        if ops_truthy(vm,key) != ops_truthy(vm,actual) { return nl_error(mut vm,"ERR_CRYPTO_FIPS_FORCED","Windows controls the provider FIPS policy") }
+        return SLOT_UNDEF
+    }
+    if op == 9969 {
+        if !val_is_str(key) { vm_throw_type(mut vm,"Expected engine name"); return SLOT_UNDEF }
+        let engine = std_ascii_lower(nd_text(mut vm,key))
+        if engine != "cng" && engine != "microsoft primitive provider" { return nl_error(mut vm,"ERR_CRYPTO_ENGINE_UNKNOWN","Unknown Windows engine") }
+        vm.modules_loaded.insert("!rsa.provider",val_num(1.0))
+        return SLOT_UNDEF
+    }
+    if val_is_obj(key) && !ncrypto_is_key(mut vm,key) {
+        let pad = nd_get(mut vm,key,"padding")
+        if !val_is_undef(pad) && (!val_is_num(pad) || val_as_num(pad) != 1.0) { return nl_error(mut vm,"ERR_INVALID_ARG_VALUE","Expected PKCS1 padding") }
+        key = nd_get(mut vm,key,"key")
+    }
+    if !val_is_obj(key) || !ncrypto_is_key(mut vm,key) || (nd_text(mut vm,nd_get(mut vm,key,"_format")) != "cng" && nd_text(mut vm,nd_get(mut vm,key,"_format")) != "pfx") {
+        return nl_error(mut vm,"ERR_INVALID_ARG_TYPE","Expected an RSA KeyObject")
+    }
+    let data = if op == 9966 { ncrypto_buffer(mut vm,[]) } else { bi_typed_buf_from(mut vm,[input]) }
+    if vm.has_exception { return SLOT_UNDEF }
+    vm.stack.push(data)
+    let raw = nd_get(mut vm,key,"_bytes")
+    let value = nd_host(mut vm,"rsa",[val_num((op-9958u64).to_f64()),raw,data,val_num(0.0),val_num(0.0),vm.modules_loaded.lookup_str("!rsa.provider") ?? val_num(0.0)])
+    let cb = if op == 9966 { input } else if op == 9967 { bi_core_arg(args,2) } else { SLOT_UNDEF }
+    if vm.has_exception && ops_is_callable(vm,cb) {
+        let err = vm.exception
+        vm.has_exception = false
+        ns_tick(mut vm,cb,[err])
+        return SLOT_UNDEF
+    }
+    if vm.has_exception || vm.has_fatal { return SLOT_UNDEF }
+    let result = SLOT_UNDEF
+    if op == 9966 {
+        result = nd_obj(mut vm)
+        nd_set(mut vm,result,"sharedKey",bi_typed_buf_from(mut vm,[nd_get(mut vm,value,"0")]))
+        nd_set(mut vm,result,"ciphertext",bi_typed_buf_from(mut vm,[nd_get(mut vm,value,"1")]))
+    } else { result = bi_typed_buf_from(mut vm,[value]) }
+    if ops_is_callable(vm,cb) { ns_tick(mut vm,cb,[SLOT_NULL,result]); return SLOT_UNDEF }
+    result
+}

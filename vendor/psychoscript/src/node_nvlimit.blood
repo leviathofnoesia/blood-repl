@@ -1,0 +1,197 @@
+namespace ps
+
+// V8's near-limit controls map to the VM's measured, reachable heap.  The VM has no separate
+// native C++ heap, so CppHeap statistics use the same managed-byte accounting that enforces the
+// configured heap limit.
+priv struct NvLimitState {
+    flags: str
+    trace_gc: bool
+    snapshot_set: bool
+    snapshot_left: u64
+    snapshot_seq: u64
+    profile_set: bool
+    profile_left: u64
+    profile_seq: u64
+    pending: bool
+    running: bool
+}
+
+priv fn nvlimit_new() -> NvLimitState {
+    NvLimitState {
+        flags: ""
+        trace_gc: false
+        snapshot_set: false
+        snapshot_left: 0u64
+        snapshot_seq: 0u64
+        profile_set: false
+        profile_left: 0u64
+        profile_seq: 0u64
+        pending: false
+        running: false
+    }
+}
+
+@overflow(wrap)
+priv fn nvlimit_hash(text: str) -> u32 {
+    let hash: u32 = 2166136261u32
+    for byte in std.bytes.of_str(text) {
+        hash ^= byte.to_u32()
+        hash *= 16777619u32
+    }
+    hash
+}
+
+priv fn nvlimit_cached_tag(vm: Vm) -> u32 {
+    let seed: str = "blood-repl-psychoscript-v8:"
+    nvlimit_hash("$seed${vm.v8_limits.flags}")
+}
+
+priv fn nvlimit_count(mut vm: Vm, value: Slot) -> Option<u64> {
+    if !val_is_num(value) {
+        vm_throw_type(mut vm,"limit must be a positive integer")
+        return .None
+    }
+    let n: f64 = val_as_num(value)
+    if !std.f64.is_finite(n) || n < 1.0f64 || n > 9007199254740991.0f64 || n.floor() != n {
+        vm_throw_range(mut vm,"limit must be a positive integer")
+        return .None
+    }
+    .Some(n.to_u64())
+}
+
+priv fn nvlimit_set_flags(mut vm: Vm, value: Slot) -> Slot
+    needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    if !val_is_str(value) {
+        vm_throw_type(mut vm,"flags must be a string")
+        return SLOT_UNDEF
+    }
+    let flags: str = nd_text(mut vm,value)
+    let max_old_space: str = "--max-old-space-size="
+    for raw in flags.split(" ") {
+        let flag: str = raw.trim()
+        if flag.len() == 0u64 { continue }
+        if flag == "--trace-gc" {
+            vm.v8_limits.trace_gc = true
+            continue
+        }
+        if flag == "--no-trace-gc" {
+            vm.v8_limits.trace_gc = false
+            continue
+        }
+        if flag.starts_with(max_old_space) {
+            let text: str = flag[max_old_space.len()..flag.len()]
+            let .Some(megabytes) = std_parse_u64_strict(std.bytes.of_str(text)) else {
+                vm_throw_range(mut vm,"max-old-space-size must be a positive integer in megabytes")
+                return SLOT_UNDEF
+            }
+            if megabytes == 0u64 || megabytes > std.u64.MAX / 1048576u64 {
+                vm_throw_range(mut vm,"max-old-space-size must be a positive integer in megabytes")
+                return SLOT_UNDEF
+            }
+            let bytes: u64 = megabytes * 1048576u64
+            if vm.limits.has_max_heap_bytes && bytes > vm.limits.max_heap_bytes {
+                vm_throw_range(mut vm,"Cannot raise the session heap limit")
+                return SLOT_UNDEF
+            }
+            vm.limits.has_max_heap_bytes = true
+            vm.limits.max_heap_bytes = bytes
+            vm.meter.has_limit = true
+            vm.meter.limit = bytes
+            vm.meter.spent = bytes
+            continue
+        }
+    }
+    // Preserve the exact V8 flag string for cachedDataVersionTag. Recognized flags above also
+    // update the corresponding VM controls, so this is observable beyond the version tag.
+    vm.v8_limits.flags = flags
+    SLOT_UNDEF
+}
+
+priv fn nvlimit_cpp_stats(mut vm: Vm, detail: Slot) -> Slot
+    needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    let level: str = if val_is_undef(detail) { "detailed" } else {
+        if !val_is_str(detail) {
+            vm_throw_type(mut vm,"detailLevel must be 'brief' or 'detailed'")
+            return SLOT_UNDEF
+        }
+        nd_text(mut vm,detail)
+    }
+    if level != "brief" && level != "detailed" {
+        vm_throw_range(mut vm,"detailLevel must be 'brief' or 'detailed'")
+        return SLOT_UNDEF
+    }
+    let roots: Vec<Slot> = vm_collect_roots(vm)
+    let bytes: u64 = gc_measure_bytes(vm.heap,vm.strs,vm.cells,roots,vm.log_bytes)
+    let size = val_num(bytes.to_f64())
+    let out = nd_obj(mut vm)
+    // PsychoScript does not reserve or lazily commit a second native heap. Every byte in this
+    // accounting model is a committed, resident managed-heap byte.
+    nd_set(mut vm,out,"committed_size_bytes",size)
+    nd_set(mut vm,out,"resident_size_bytes",size)
+    nd_set(mut vm,out,"used_size_bytes",size)
+    let spaces: Vec<Slot> = []
+    if level == "detailed" {
+        let space = nd_obj(mut vm)
+        nd_set(mut vm,space,"name",nd_str(mut vm,"PsychoScriptHeap"))
+        nd_set(mut vm,space,"committed_size_bytes",size)
+        nd_set(mut vm,space,"resident_size_bytes",size)
+        nd_set(mut vm,space,"used_size_bytes",size)
+        nd_set(mut vm,space,"page_stats",nl_list(mut vm,[]))
+        nd_set(mut vm,space,"free_list_stats",nd_obj(mut vm))
+        spaces.push(space)
+    }
+    nd_set(mut vm,out,"space_statistics",nl_list(mut vm,move spaces))
+    nd_set(mut vm,out,"type_names",nl_list(mut vm,[]))
+    nd_set(mut vm,out,"detail_level",nd_str(mut vm,level))
+    out
+}
+
+priv fn nvlimit_near_heap(mut vm: Vm, measured: u64) {
+    if vm.v8_limits.running || !vm.limits.has_max_heap_bytes { return }
+    if !vm.v8_limits.snapshot_set && !vm.v8_limits.profile_set { return }
+    let limit: u64 = vm.limits.max_heap_bytes
+    let threshold: u64 = limit - limit / 10u64
+    if measured < threshold { return }
+    vm.v8_limits.pending = vm.v8_limits.snapshot_left > 0 || vm.v8_limits.profile_left > 0
+}
+
+// Serialize outside the collector. Request exclusive creation via the normal filesystem gate.
+priv fn nvlimit_write(path: str, text: str) needs { ps.Host } {
+    let args: Vec<ps.Value> = [
+        .Number { value: 101.0 }, .Str { value: path.clone(), utf16: [] }, .Str { value: "", utf16: [] },
+        .Number { value: -1.0 }, .Number { value: 1281.0 }, .Number { value: 384.0 },
+        .Bytes { data: std.bytes.of_str(text) }
+    ]
+    let _ = ps.Host.call("fs",args)
+}
+
+priv fn nvlimit_flush(mut vm: Vm) needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    if !vm.v8_limits.pending || vm.v8_limits.running || vm.has_exception || vm.has_fatal { return }
+    vm.v8_limits.pending = false
+    vm.v8_limits.running = true
+    let mark = vm.stack.len()
+    let now = vm_now_ms()
+    if vm.v8_limits.snapshot_left > 0 {
+        vm.v8_limits.snapshot_seq += 1
+        vm.v8_limits.snapshot_left -= 1
+        let seq = vm.v8_limits.snapshot_seq
+        let snapshot = nvstats_snapshot_live(mut vm)
+        if val_is_str(snapshot) {
+            nvlimit_write("Heap.$now.$seq.heapsnapshot",nd_text(mut vm,snapshot))
+        }
+    }
+    if vm.v8_limits.profile_left > 0 && !vm.has_exception && !vm.has_fatal {
+        vm.v8_limits.profile_seq += 1
+        vm.v8_limits.profile_left -= 1
+        let seq = vm.v8_limits.profile_seq
+        let saved = std.mem.take(mut vm.gc.heap_samples)
+        let profile = nvprofile_heap(mut vm,now)
+        vm.gc.heap_samples = move saved
+        vm.stack.push(profile)
+        if bi_json_stringify_slot(mut vm,profile,64u32) is .Some(text) {
+            nvlimit_write("Heap.$now.$seq.heapprofile",text)
+        }
+    }
+    vm.stack.truncate(mark)
+    vm.v8_limits.running = false
+}

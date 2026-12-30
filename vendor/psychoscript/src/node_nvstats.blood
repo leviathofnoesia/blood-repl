@@ -1,10 +1,20 @@
 namespace ps
 
 priv fn nvstats_install(mut vm: Vm, api: Slot) {
+    nvh_install(mut vm,api)
+    nd_method(mut vm,api,"cachedDataVersionTag",9881,0)
+    nd_method(mut vm,api,"getCppHeapStatistics",9882,1)
+    nd_method(mut vm,api,"setFlagsFromString",9883,1)
+    nd_method(mut vm,api,"setHeapSnapshotNearHeapLimit",9884,1)
+    nd_method(mut vm,api,"setHeapProfileNearHeapLimit",9885,1)
     nd_method(mut vm,api,"getHeapCodeStatistics",9860,0)
     nd_method(mut vm,api,"queryObjects",9861,1)
     nd_method(mut vm,api,"getHeapSnapshot",9862,0)
     nd_method(mut vm,api,"writeHeapSnapshot",9863,1)
+    nd_method(mut vm,api,"takeCoverage",9869,0)
+    nd_method(mut vm,api,"stopCoverage",9870,0)
+    nd_method(mut vm,api,"startCpuProfile",9871,1)
+    nd_method(mut vm,api,"startHeapProfile",9872,1)
     let profiler = ncrypto_class(mut vm,api,"GCProfiler",9866,0)
     nd_method(mut vm,profiler,"start",9867,0)
     nd_method(mut vm,profiler,"stop",9868,0)
@@ -46,8 +56,7 @@ priv fn nvstats_query(mut vm: Vm, cls: Slot, opts: Slot) -> Slot needs { ps.Host
 
 // Chrome heap snapshot records use node-array offsets for every edge.
 // Only object properties and prototype links are represented.
-priv fn nvstats_snapshot(mut vm: Vm) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
-    vm_gc_force(mut vm)
+priv fn nvstats_snapshot_live(mut vm: Vm) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
     let indexes = Vec.filled<u64>(vm.heap.objs.len(),0u64)
     let count = 1u64
     for i in 0u64..vm.heap.objs.len() {
@@ -85,8 +94,31 @@ priv fn nvstats_snapshot(mut vm: Vm) -> Slot needs { ps.Host, ps.Secrets, ps.OsA
     nd_str(mut vm,"$header$nodes],\"edges\":[$edges$end")
 }
 
+priv fn nvstats_snapshot(mut vm: Vm) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    vm_gc_force(mut vm)
+    nvstats_snapshot_live(mut vm)
+}
+
 priv fn nvstats_call(mut vm: Vm, op: u64, receiver: Slot, args: Vec<Slot>) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
     let a = bi_core_arg(args,0)
+    if op >= 9875 && op <= 9880 { return nvh_call(mut vm,op,a) }
+    if op == 9881 { return val_u32(nvlimit_cached_tag(vm)) }
+    if op == 9882 { return nvlimit_cpp_stats(mut vm,a) }
+    if op == 9883 { return nvlimit_set_flags(mut vm,a) }
+    if op == 9884 {
+        if vm.v8_limits.snapshot_set { return SLOT_UNDEF }
+        let .Some(count) = nvlimit_count(mut vm,a) else { return SLOT_UNDEF }
+        vm.v8_limits.snapshot_set = true
+        vm.v8_limits.snapshot_left = count
+        return SLOT_UNDEF
+    }
+    if op == 9885 {
+        if vm.v8_limits.profile_set { return SLOT_UNDEF }
+        let .Some(count) = nvlimit_count(mut vm,a) else { return SLOT_UNDEF }
+        vm.v8_limits.profile_set = true
+        vm.v8_limits.profile_left = count
+        return SLOT_UNDEF
+    }
     if op == 9866 {
         let cls = nd_get(mut vm,nd_load(mut vm,"v8"),"GCProfiler")
         return vm_new_instance(mut vm,cls)
@@ -129,6 +161,12 @@ priv fn nvstats_call(mut vm: Vm, op: u64, receiver: Slot, args: Vec<Slot>) -> Sl
         return info
     }
     if op == 9861 { return nvstats_query(mut vm,a,bi_core_arg(args,1)) }
+    if op == 9869 { return nvprofile_take_coverage(mut vm) }
+    if op == 9870 { return nvprofile_stop_coverage(mut vm) }
+    if op == 9871 { return nvprofile_start_cpu(mut vm) }
+    if op == 9872 { return nvprofile_start_heap(mut vm) }
+    if op == 9873 { return nvprofile_stop_cpu(mut vm,receiver) }
+    if op == 9874 { return nvprofile_stop_heap(mut vm,receiver) }
     if op == 9864 { return val_u32(0) }
     if op == 9865 { return nl_error(mut vm,"ERR_NOT_BUILDING_SNAPSHOT","Not building a startup snapshot") }
     let snapshot = nvstats_snapshot(mut vm)

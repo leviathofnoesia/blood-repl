@@ -83,7 +83,7 @@ The compiler reads both bundled packages from this checkout. The build uses clan
 
 ## Compatibility
 
-Blood REPL uses PsychoScript and native Blood modules. Version fields identify the compatibility target. Against Node.js 26.13.1, all 59 public modules load and 1,321 of 1,401 enumerable exports are present. Some features are partial. See [the compatibility notes and 80 missing exports](COMPATIBILITY.md) before using Node packages. Timers advance during submissions. Native extensions must use the supported Node-API surface. V8-bound add-ons cannot run.
+Blood REPL uses PsychoScript and native Blood modules. Version fields identify the compatibility target. The preview.3 download includes 1,321 of Node.js 26.13.1’s 1,401 enumerable exports. The development build loads all 59 public modules and includes all 1,401 reference exports. Some features are partial. See [the compatibility notes](COMPATIBILITY.md) before using Node packages. Timers advance during submissions. Native extensions must use the supported Node-API surface. V8-bound add-ons cannot run.
 
 ## License
 

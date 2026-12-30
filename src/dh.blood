@@ -1,0 +1,218 @@
+namespace blood_repl
+
+priv const DH_GENERATE: u64 = 1u64
+priv const DH_SECRET: u64 = 2u64
+priv const DH_PUBLIC_FROM_PRIVATE: u64 = 3u64
+priv const DH_GENERATE_PRIME: u64 = 4u64
+
+priv fn dh_read_u32(bytes: [u8], at: u64) -> u32 {
+    bytes[at].to_u32() | (bytes[at+1u64].to_u32() << 8u32) | (bytes[at+2u64].to_u32() << 16u32) | (bytes[at+3u64].to_u32() << 24u32)
+}
+
+priv fn dh_put_u32(mut bytes: Vec<u8>, at: u64, value: u32) {
+    bytes[at] = (value & 255u32).to_u8()
+    bytes[at + 1u64] = ((value >> 8u32) & 255u32).to_u8()
+    bytes[at + 2u64] = ((value >> 16u32) & 255u32).to_u8()
+    bytes[at + 3u64] = ((value >> 24u32) & 255u32).to_u8()
+}
+
+priv fn dh_public_type() -> Vec<u16> { std.sys.utf8_to_utf16_nul("DHPUBLICBLOB") }
+priv fn dh_private_type() -> Vec<u16> { std.sys.utf8_to_utf16_nul("DHPRIVATEBLOB") }
+priv fn dh_raw_kdf() -> Vec<u16> { std.sys.utf8_to_utf16_nul("TRUNCATE") }
+
+priv fn dh_pad(value: [u8], width: u64) -> Option<Vec<u8>> {
+    if value.len() > width { return .None }
+    let out: Vec<u8> = Vec.filled(width,0u8)
+    let start = width - value.len()
+    for i in 0u64..value.len() { out[start + i] = value[i] }
+    .Some(move out)
+}
+
+priv fn dh_parameters(prime: [u8], generator: [u8]) -> Option<Vec<u8>> {
+    let width = prime.len()
+    let .Some(g) = dh_pad(generator,width) else { return .None }
+    // BCRYPT_DH_PARAMETER_HEADER followed by P and G, all big endian.
+    let out: Vec<u8> = Vec.filled(12u64 + 2u64*width,0u8)
+    let total = out.len().to_u32()
+    dh_put_u32(mut out,0u64,total)
+    dh_put_u32(mut out,4u64,0x4D504844u32)
+    dh_put_u32(mut out,8u64,width.to_u32())
+    for i in 0u64..width { out[12u64+i] = prime[i]; out[12u64+width+i] = g[i] }
+    .Some(move out)
+}
+
+priv fn dh_public_blob(prime: [u8], generator: [u8], public: [u8]) -> Option<Vec<u8>> {
+    let width = prime.len()
+    let .Some(g) = dh_pad(generator,width) else { return .None }
+    let .Some(y) = dh_pad(public,width) else { return .None }
+    let blob: Vec<u8> = Vec.filled(8u64 + 3u64 * width,0u8)
+    dh_put_u32(mut blob,0u64,0x42504844u32)
+    dh_put_u32(mut blob,4u64,width.to_u32())
+    for i in 0u64..width { blob[8u64+i] = prime[i] }
+    for i in 0u64..width { blob[8u64+width+i] = g[i] }
+    for i in 0u64..width { blob[8u64+2u64*width+i] = y[i] }
+    .Some(move blob)
+}
+
+priv fn dh_private_blob(prime: [u8], generator: [u8], public: [u8], private: [u8]) -> Option<Vec<u8>> {
+    let width = prime.len()
+    let .Some(g) = dh_pad(generator,width) else { return .None }
+    let .Some(y) = dh_pad(public,width) else { return .None }
+    let .Some(x) = dh_pad(private,width) else { return .None }
+    let blob: Vec<u8> = Vec.filled(8u64 + 4u64 * width,0u8)
+    dh_put_u32(mut blob,0u64,0x56504844u32)
+    dh_put_u32(mut blob,4u64,width.to_u32())
+    for i in 0u64..width { blob[8u64+i] = prime[i] }
+    for i in 0u64..width { blob[8u64+width+i] = g[i] }
+    for i in 0u64..width { blob[8u64+2u64*width+i] = y[i] }
+    for i in 0u64..width { blob[8u64+3u64*width+i] = x[i] }
+    .Some(move blob)
+}
+
+priv fn dh_slice(blob: [u8], at: u64, size: u64) -> Option<Vec<u8>> {
+    if at + size > blob.len() { return .None }
+    let out: Vec<u8> = Vec.filled(size,0u8)
+    for i in 0u64..size { out[i] = blob[at+i] }
+    .Some(move out)
+}
+
+priv fn dh_trim(value: [u8]) -> Vec<u8> {
+    let at = 0u64
+    while at + 1u64 < value.len() && value[at] == 0u8 { at += 1u64 }
+    let out: Vec<u8> = []
+    for i in at..value.len() { out.push(value[i]) }
+    out
+}
+
+priv fn dh_open(mut provider: u64) -> bool needs { Win } {
+    Win.open_hash(mut provider,std.sys.utf8_to_utf16_nul("DH"),0u64,0u32) >= 0
+}
+
+priv fn dh_import(provider: u64, kind: Vec<u16>, blob: [u8], mut key: u64) -> bool needs { Win } {
+    Win.rsa_import(provider,0u64,kind,mut key,blob,blob.len().to_u32(),0u32) >= 0
+}
+
+priv fn dh_export(key: u64, kind: Vec<u16>, size: u64) -> Option<Vec<u8>> needs { Win } {
+    let out: Vec<u8> = Vec.filled(size,0u8)
+    let written = 0u32
+    if Win.rsa_export(key,0u64,kind,mut out,size.to_u32(),mut written,0u32) < 0 || written == 0u32 { return .None }
+    out.truncate(written.to_u64())
+    .Some(move out)
+}
+
+priv fn dh_generate(prime: [u8], generator: [u8]) -> Option<Vec<ps.Value>> needs { std.Unsafe, Win } {
+    if prime.len() < 64u64 || generator.len() == 0u64 || generator.len() > prime.len() { return .None }
+    let provider = 0u64
+    if !dh_open(mut provider) { return .None }
+    defer { let _ = Win.close_hash(provider,0u32) }
+    let key = 0u64
+    if Win.rsa_generate(provider,mut key,prime.len().to_u32()*8u32,0u32) < 0 { return .None }
+    defer { let _ = Win.aes_close(key) }
+    let .Some(parameters) = dh_parameters(prime,generator) else { return .None }
+    let parameter_size = parameters.len().to_u32()
+    if Win.dh_set_property(key,std.sys.utf8_to_utf16_nul("DHParameters"),parameters,parameter_size,0u32) < 0 ||
+       Win.rsa_finish(key,0u32) < 0 { return .None }
+    let .Some(public_blob) = dh_export(key,dh_public_type(),8u64 + 3u64 * prime.len()) else { return .None }
+    let .Some(private_blob) = dh_export(key,dh_private_type(),8u64 + 4u64 * prime.len()) else { return .None }
+    let width = prime.len()
+    if public_blob.len() < 8u64 + 3u64*width || private_blob.len() < 8u64 + 4u64*width { return .None }
+    let .Some(public) = dh_slice(public_blob,8u64+2u64*width,width) else { return .None }
+    let .Some(private) = dh_slice(private_blob,8u64+3u64*width,width) else { return .None }
+    .Some([.Bytes { data: move private },.Bytes { data: move public }])
+}
+
+priv fn dh_generate_prime(bits: u32) -> Option<Vec<ps.Value>> needs { std.Unsafe, Win } {
+    if bits < 512u32 || bits > 8192u32 || (bits & 7u32) != 0u32 { return .None }
+    let provider = 0u64
+    if !dh_open(mut provider) { return .None }
+    defer { let _ = Win.close_hash(provider,0u32) }
+    let key = 0u64
+    if Win.rsa_generate(provider,mut key,bits,0u32) < 0 { return .None }
+    defer { let _ = Win.aes_close(key) }
+    if Win.rsa_finish(key,0u32) < 0 { return .None }
+    let .Some(blob) = dh_export(key,dh_private_type(),8u64 + 4u64*(bits.to_u64()/8u64)) else { return .None }
+    if blob.len() < 8u64 { return .None }
+    let width = dh_read_u32(blob,4u64).to_u64()
+    if width == 0u64 || blob.len() < 8u64 + 4u64*width { return .None }
+    let .Some(prime) = dh_slice(blob,8u64,width) else { return .None }
+    let .Some(generator_raw) = dh_slice(blob,8u64+width,width) else { return .None }
+    let generator = dh_trim(generator_raw)
+    .Some([.Bytes { data: move prime },.Bytes { data: move generator }])
+}
+
+priv fn dh_secret(prime: [u8], generator: [u8], private: [u8], own_public: [u8], peer_public: [u8]) -> Option<Vec<u8>> needs { std.Unsafe, Win } {
+    let .Some(private_blob) = dh_private_blob(prime,generator,own_public,private) else { return .None }
+    let .Some(public_blob) = dh_public_blob(prime,generator,peer_public) else { return .None }
+    let provider = 0u64
+    if !dh_open(mut provider) { return .None }
+    defer { let _ = Win.close_hash(provider,0u32) }
+    let private_key = 0u64
+    if !dh_import(provider,dh_private_type(),private_blob,mut private_key) { return .None }
+    defer { let _ = Win.aes_close(private_key) }
+    let public_key = 0u64
+    if !dh_import(provider,dh_public_type(),public_blob,mut public_key) { return .None }
+    defer { let _ = Win.aes_close(public_key) }
+    let secret = 0u64
+    if Win.secret_agreement(private_key,public_key,mut secret,0u32) < 0 { return .None }
+    defer { let _ = Win.destroy_secret(secret) }
+    let output: Vec<u8> = Vec.filled(prime.len(),0u8)
+    let written = 0u32
+    let cap = output.len().to_u32()
+    if Win.derive_key(secret,dh_raw_kdf(),0u64,mut output,cap,mut written,0u32) < 0 || written.to_u64() > output.len() { return .None }
+    for i in 0u64..(output.len()/2u64) { let j = output.len()-1u64-i; let a = output[i]; output[i] = output[j]; output[j] = a }
+    .Some(move output)
+}
+
+priv fn dh_public_from_private(prime: [u8], generator: [u8], private: [u8]) -> Option<Vec<u8>> needs { std.Unsafe, Win } {
+    // The DH private blob carries Y.  CNG accepts G as the temporary Y and
+    // returns G^X through the raw secret KDF, which avoids a second bigint.
+    let .Some(private_blob) = dh_private_blob(prime,generator,generator,private) else { return .None }
+    let .Some(public_blob) = dh_public_blob(prime,generator,generator) else { return .None }
+    let provider = 0u64
+    if !dh_open(mut provider) { return .None }
+    defer { let _ = Win.close_hash(provider,0u32) }
+    let private_key = 0u64
+    if !dh_import(provider,dh_private_type(),private_blob,mut private_key) { return .None }
+    defer { let _ = Win.aes_close(private_key) }
+    let public_key = 0u64
+    if !dh_import(provider,dh_public_type(),public_blob,mut public_key) { return .None }
+    defer { let _ = Win.aes_close(public_key) }
+    let secret = 0u64
+    if Win.secret_agreement(private_key,public_key,mut secret,0u32) < 0 { return .None }
+    defer { let _ = Win.destroy_secret(secret) }
+    let output: Vec<u8> = Vec.filled(prime.len(),0u8)
+    let written = 0u32
+    let cap = output.len().to_u32()
+    if Win.derive_key(secret,dh_raw_kdf(),0u64,mut output,cap,mut written,0u32) < 0 || written.to_u64() > output.len() { return .None }
+    for i in 0u64..(output.len()/2u64) { let j = output.len()-1u64-i; let a = output[i]; output[i] = output[j]; output[j] = a }
+    .Some(move output)
+}
+
+priv fn dh_arg_bytes(args: Vec<ps.Value>, index: u64) -> Option<Vec<u8>> {
+    if index >= args.len() { return .None }
+    match args[index] { .Bytes { data } => .Some(data.clone()), _ => .None }
+}
+
+priv fn dh_host(args: Vec<ps.Value>) -> ps.Return needs { std.Unsafe, Win } {
+    let op = number_arg(args,0u64).to_u64()
+    if op == DH_GENERATE_PRIME {
+        let bits = number_arg(args,1u64).to_u32()
+        let .Some(values) = dh_generate_prime(bits) else { return fault("DH prime generation failed") }
+        return .Value { value: .Array { items: move values } }
+    }
+    let .Some(prime) = dh_arg_bytes(args,1u64) else { return fault("Expected DH prime bytes") }
+    let .Some(generator) = dh_arg_bytes(args,2u64) else { return fault("Expected DH generator bytes") }
+    if op == DH_GENERATE {
+        let .Some(values) = dh_generate(prime,generator) else { return fault("DH key generation failed") }
+        return .Value { value: .Array { items: move values } }
+    }
+    let .Some(private) = dh_arg_bytes(args,3u64) else { return fault("Expected DH private key bytes") }
+    if op == DH_PUBLIC_FROM_PRIVATE {
+        let .Some(public) = dh_public_from_private(prime,generator,private) else { return fault("DH private key import failed") }
+        return .Value { value: .Bytes { data: move public } }
+    }
+    let .Some(own_public) = dh_arg_bytes(args,4u64) else { return fault("Expected DH public key bytes") }
+    let .Some(peer_public) = dh_arg_bytes(args,5u64) else { return fault("Expected peer DH public key bytes") }
+    let .Some(secret) = dh_secret(prime,generator,private,own_public,peer_public) else { return fault("DH secret agreement failed") }
+    .Value { value: .Bytes { data: move secret } }
+}

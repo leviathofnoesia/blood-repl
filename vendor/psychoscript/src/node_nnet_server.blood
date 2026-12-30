@@ -76,6 +76,22 @@ priv fn nn_resolved(mut vm: Vm, done: Slot, err: Slot, items: Slot) -> Slot need
 
 priv fn nn_listen(mut vm: Vm, s: Slot, args: Vec<Slot>) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
     if nn_truth(mut vm,s,"_id") { return nn_throw(mut vm,"ERR_SERVER_ALREADY_LISTEN","Already listening") }
+    let first = bi_core_arg(args,0)
+    if val_is_obj(first) && nn_truth(mut vm,first,"_boundContext") {
+        let ctx = nd_get(mut vm,first,"_boundContext")
+        let id = nd_get(mut vm,ctx,"id")
+        if !ops_truthy(vm,id) || nn_truth(mut vm,ctx,"owner") { return nn_throw(mut vm,"ERR_INVALID_STATE","Socket already consumed") }
+        let status = nn_op(mut vm,"listen",id,[val_num(511.0)])
+        let _ = nn_checked(mut vm,status,"listen")
+        if vm.has_exception { return SLOT_UNDEF }
+        nd_set(mut vm,ctx,"owner",s)
+        nd_set(mut vm,s,"_id",id)
+        nd_set(mut vm,s,"listening",SLOT_TRUE)
+        let callback = args[args.len()-1u64]
+        if ops_is_callable(vm,callback) { nn_event(mut vm,s,"once","listening",[callback]) }
+        nn_tick(mut vm,[nn_bind(mut vm,s,3076,[])])
+        return s
+    }
     let opts = nn_options(mut vm,args)
     if vm.has_exception { return SLOT_UNDEF }
     let cb = nd_get(mut vm,opts,"cb")
