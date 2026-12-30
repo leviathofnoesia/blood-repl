@@ -1,0 +1,80 @@
+namespace ps
+
+// One loopback inspector per VM. Both inspector module names share it.
+priv fn ndebug_call(mut vm: Vm, op: u64, args: Vec<Slot>) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    let state = vm.modules_loaded.lookup_str("!debug.listener") ?? SLOT_UNDEF
+    if val_is_undef(state) {
+        state = nd_obj(mut vm)
+        vm.modules_loaded.insert("!debug.listener",state)
+        vm.module_roots.push(state)
+    }
+    let a = bi_core_arg(args,0)
+    let server = nd_get(mut vm,state,"server")
+    if op == 9532 { return nd_get(mut vm,state,"url") }
+    if op == 10273 {
+        if val_is_obj(nd_get(mut vm,state,"client")) { return nd_invoke(mut vm,a,"destroy",[]) }
+        nd_set(mut vm,state,"client",a)
+        nd_set(mut vm,state,"upgraded",SLOT_FALSE)
+        nd_set(mut vm,state,"pending",ncrypto_buffer(mut vm,[]))
+        for item in [("data",10274u64),("close",10275u64),("error",10275u64)] {
+            let cb = nd_closure(mut vm,"",item.1,1,a)
+            let _ = nd_invoke(mut vm,a,"on",[nd_str(mut vm,item.0),cb])
+        }
+        return SLOT_UNDEF
+    }
+    if op == 10274 || op == 10275 {
+        let socket = nd_env(vm)
+        if socket.raw != nd_get(mut vm,state,"client").raw { return SLOT_UNDEF }
+        if op == 10274 { return ndebug_data(mut vm,state,socket,a) }
+        nd_set(mut vm,state,"client",SLOT_UNDEF)
+        return SLOT_UNDEF
+    }
+    if op == 10271 || op == 10276 {
+        if !val_is_obj(server) || (op == 10276 && nd_env(vm).raw != server.raw) { return SLOT_UNDEF }
+        let client = nd_get(mut vm,state,"client")
+        if val_is_obj(client) { let _ = nd_invoke(mut vm,client,"destroy",[]) }
+        let _ = nd_invoke(mut vm,server,"close",[])
+        for k in ["client","server","url","pending","session","ready"] { nd_set(mut vm,state,k,SLOT_UNDEF) }
+        return SLOT_UNDEF
+    }
+    if op == 10270 {
+        if val_is_obj(server) { return nl_error(mut vm,"ERR_INSPECTOR_ALREADY_ACTIVATED","Inspector already open") }
+        let host = bi_core_arg(args,1)
+        if !val_is_undef(host) && nd_text(mut vm,host) != "127.0.0.1" && nd_text(mut vm,host) != "localhost" {
+            return nl_error(mut vm,"ERR_INVALID_ARG_VALUE","Inspector supports IPv4 loopback only")
+        }
+        let opts = nd_obj(mut vm)
+        nd_set(mut vm,opts,"host",nd_str(mut vm,"127.0.0.1"))
+        nd_set(mut vm,opts,"port",if val_is_undef(a) { val_num(9229.0) } else { a })
+        let bound = nn_new(mut vm,"net","BoundSocket",[opts])
+        if vm.has_exception { return SLOT_UNDEF }
+        let addr = nd_invoke(mut vm,bound,"address",[])
+        let port = nd_text(mut vm,nd_get(mut vm,addr,"port"))
+        let token = bi_typed_buf_from(mut vm,[nd_host(mut vm,"random",[val_num(16.0)])])
+        let id = nd_text(mut vm,bi_typed_buf_to_string(mut vm,token,[nd_str(mut vm,"hex")]))
+        server = nn_new(mut vm,"net","Server",[nd_func(mut vm,"",10273,1)])
+        let _ = nd_invoke(mut vm,server,"listen",[bound])
+        if vm.has_exception { return SLOT_UNDEF }
+        nd_set(mut vm,state,"server",server)
+        nd_set(mut vm,state,"id",nd_str(mut vm,id))
+        nd_set(mut vm,state,"url",nd_str(mut vm,"ws://127.0.0.1:$port/$id"))
+        let session = nd_new(mut vm,nd_get(mut vm,nd_load(mut vm,"inspector"),"Session"),[])
+        let _ = nd_invoke(mut vm,session,"connect",[])
+        nd_set(mut vm,state,"session",session)
+    }
+    if !val_is_obj(server) { return nl_error(mut vm,"ERR_INSPECTOR_NOT_ACTIVE","Inspector is not active") }
+    if op == 10272 || ops_truthy(vm,bi_core_arg(args,2)) {
+        if nn_truth(mut vm,vm.hooks[2u64],"pumping") { return nl_error(mut vm,"ERR_INVALID_STATE","Cannot wait inside a socket callback") }
+        for _ in 0u64..500u64 {
+            nloop_pump(mut vm)
+            if vm.has_exception || vm.has_fatal { return SLOT_UNDEF }
+            if nn_truth(mut vm,state,"ready") { break }
+            let _ = nd_host(mut vm,"loop.wait",[val_num(10.0)])
+        }
+        if !nn_truth(mut vm,state,"ready") { return nl_error(mut vm,"ERR_INSPECTOR_NOT_CONNECTED","Debugger wait timed out") }
+    }
+    if op == 10272 { return SLOT_UNDEF }
+    let handle = nd_obj(mut vm)
+    bi_core_def_sym(mut vm,val_as_id(handle),val_as_id(nd_get(mut vm,nd_global(mut vm,"Symbol"),"dispose")),nd_closure(mut vm,"dispose",10276,0,server),PROP_HIDDEN)
+    handle
+}

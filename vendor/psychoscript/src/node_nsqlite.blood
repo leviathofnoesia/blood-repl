@@ -7,6 +7,7 @@ priv const NS_DB_CLOSE: u64 = 8803u64
 priv const NS_DB_OPEN: u64 = 8804u64
 priv const NS_DB_LOCATION: u64 = 8805u64
 priv const NS_DB_LOAD_EXTENSION: u64 = 8806u64
+priv const NS_DB_CREATE_SESSION: u64 = 8807u64
 priv const NS_STMT_CTOR: u64 = 8810u64
 priv const NS_STMT_RUN: u64 = 8811u64
 priv const NS_STMT_GET: u64 = 8812u64
@@ -20,6 +21,10 @@ priv const NS_STMT_ARRAYS: u64 = 8819u64
 priv const NS_STMT_BARE: u64 = 8820u64
 priv const NS_STMT_UNKNOWN: u64 = 8821u64
 priv const NS_STMT_FINALIZE: u64 = 8822u64
+priv const NS_SESSION_CTOR: u64 = 8830u64
+priv const NS_SESSION_CHANGESET: u64 = 8831u64
+priv const NS_SESSION_PATCHSET: u64 = 8832u64
+priv const NS_SESSION_CLOSE: u64 = 8833u64
 
 priv fn nssql_method(mut vm: Vm, proto: Slot, name: str, op: u64, length: u8) {
     nd_hide(mut vm,proto,name,nd_func(mut vm,name,op,length))
@@ -52,6 +57,7 @@ priv fn nsqlite_module(mut vm: Vm, _name: str) -> Slot {
     nssql_method(mut vm,db,"close",NS_DB_CLOSE,0u8)
     nssql_method(mut vm,db,"loadExtension",NS_DB_LOAD_EXTENSION,1u8)
     nssql_method(mut vm,db,"enableLoadExtension",NS_DB_LOAD_EXTENSION,1u8)
+    nssql_method(mut vm,db,"createSession",NS_DB_CREATE_SESSION,1u8)
     bi_core_def_sym(mut vm,val_as_id(db),14u32,nd_func(mut vm,"[Symbol.dispose]",NS_DB_CLOSE,0u8),PROP_HIDDEN)
 
     let stmt = nssql_class(mut vm,exports,"StatementSync",NS_STMT_CTOR,1u8)
@@ -68,6 +74,12 @@ priv fn nsqlite_module(mut vm: Vm, _name: str) -> Slot {
     nssql_getter(mut vm,stmt,"expandedSQL",NS_STMT_EXPANDED)
     nssql_method(mut vm,stmt,"finalize",NS_STMT_FINALIZE,0u8)
     bi_core_def_sym(mut vm,val_as_id(stmt),14u32,nd_func(mut vm,"[Symbol.dispose]",NS_STMT_FINALIZE,0u8),PROP_HIDDEN)
+
+    let session = nssql_class(mut vm,exports,"Session",NS_SESSION_CTOR,0u8)
+    nssql_method(mut vm,session,"changeset",NS_SESSION_CHANGESET,0u8)
+    nssql_method(mut vm,session,"patchset",NS_SESSION_PATCHSET,0u8)
+    nssql_method(mut vm,session,"close",NS_SESSION_CLOSE,0u8)
+    bi_core_def_sym(mut vm,val_as_id(session),14u32,nd_func(mut vm,"[Symbol.dispose]",NS_SESSION_CLOSE,0u8),PROP_HIDDEN)
     exports
 }
 

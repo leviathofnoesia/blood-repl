@@ -1,0 +1,102 @@
+namespace ps
+
+priv fn nssql_size(mut out: Vec<u8>, n: u64) {
+    if n >= 128u64 {
+        nssql_size(mut out,n >> 7u64)
+        let last = out.len()-1u64
+        out[last] = out[last] | 128u8
+    }
+    out.push((n & 127u64).to_u8())
+}
+
+priv fn nssql_field(mut vm: Vm, mut out: Vec<u8>, value: Slot, kind: Slot) needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    if val_is_nullish(value) { out.push(5u8); return }
+    if val_is_num(value) {
+        let x = val_as_num(value)
+        let real = val_is_num(kind) && val_as_num(kind) == 2.0
+        out.push(if real { 2u8 } else { 1u8 })
+        let bits = if real { x.to_bits() } else { x.to_i64().to_u64() }
+        for i in 0u64..8u64 { out.push((bits >> ((7u64-i)*8u64)).to_u8()) }
+    } else if val_is_str(value) {
+        let s = nd_text(mut vm,value)
+        out.push(3u8)
+        nssql_size(mut out,s.len())
+        for b in std.bytes.of_str(s) { out.push(b) }
+    } else {
+        let bytes = bi_typed_input_bytes(vm,value) ?? []
+        out.push(4u8)
+        nssql_size(mut out,bytes.len())
+        for b in bytes { out.push(b) }
+    }
+}
+
+priv fn nssql_record(mut vm: Vm, mut out: Vec<u8>, pk: Vec<u8>, old: Slot, fresh: Slot, patch: bool) needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    let insert = val_is_undef(old)
+    let delete_row = val_is_undef(fresh)
+    let update = !insert && !delete_row
+    out.push(if insert { 18u8 } else if delete_row { 9u8 } else { 23u8 })
+    out.push(0u8)
+    for pass in 0u64..2u64 {
+        let row = if pass == 0 { old } else { fresh }
+        if val_is_undef(row) || (patch && update && pass == 0) { continue }
+        let types = nd_get(mut vm,row,"_sqlTypes")
+        for i in 0u64..pk.len() {
+            let primary = pk[i] != 0
+            if patch && delete_row && !primary { continue }
+            let j = i+1u64
+            let field = bi_core_array_get(vm,val_as_id(row),j)
+            if update {
+                if primary && pass == 1 && !patch { out.push(0u8); continue }
+                if !primary && nssql_value_equal(mut vm,bi_core_array_get(vm,val_as_id(old),j),bi_core_array_get(vm,val_as_id(fresh),j)) { out.push(0u8); continue }
+            }
+            nssql_field(mut vm,mut out,field,bi_core_array_get(vm,val_as_id(types),j))
+        }
+    }
+}
+
+priv fn nssql_diff_table(mut vm: Vm, table: str, snapshot: str, db_id: Slot, mut output: Vec<u8>, patch: bool)
+    needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    let qname = nssql_sql_ident(table)
+    let columns = nssql_raw_rows(mut vm,db_id,"PRAGMA main.table_info($qname)")
+    if vm.has_exception || !val_is_obj(columns) { return }
+    let pk: Vec<u8> = []
+    let has_key = false
+    for i in 0u64..bi_core_array_len(vm,val_as_id(columns)) {
+        let column = bi_core_array_get(vm,val_as_id(columns),i)
+        let rank = val_as_num(bi_core_array_get(vm,val_as_id(column),5u64)).to_u8()
+        pk.push(rank)
+        if rank > 0 { has_key = true }
+    }
+    if !has_key { return }
+    let old_rows = nssql_raw_rows(mut vm,db_id,"SELECT * FROM ${nssql_sql_ident(snapshot)}")
+    let new_rows = nssql_raw_rows(mut vm,db_id,"SELECT rowid, * FROM main.${nssql_sql_ident(table)}")
+    if vm.has_exception || !val_is_obj(old_rows) || !val_is_obj(new_rows) { return }
+    let start = output.len()
+    output.push(if patch { 80u8 } else { 84u8 })
+    nssql_size(mut output,pk.len())
+    for byte in pk { output.push(byte) }
+    for byte in std.bytes.of_str(table) { output.push(byte) }
+    output.push(0u8)
+    let header = output.len()
+    let old_count = bi_core_array_len(vm,val_as_id(old_rows))
+    for i in 0u64..old_count {
+        let old_row = bi_core_array_get(vm,val_as_id(old_rows),i)
+        let found = nssql_row_index(mut vm,new_rows,old_row)
+        if found < 0i64 {
+            nssql_record(mut vm,mut output,pk,old_row,SLOT_UNDEF,patch)
+        } else {
+            let new_row = bi_core_array_get(vm,val_as_id(new_rows),found.to_u64())
+            if !nssql_rows_equal(mut vm,old_row,new_row) {
+                nssql_record(mut vm,mut output,pk,old_row,new_row,patch)
+            }
+        }
+    }
+    let new_count = bi_core_array_len(vm,val_as_id(new_rows))
+    for i in 0u64..new_count {
+        let new_row = bi_core_array_get(vm,val_as_id(new_rows),i)
+        if nssql_row_index(mut vm,old_rows,new_row) < 0i64 {
+            nssql_record(mut vm,mut output,pk,SLOT_UNDEF,new_row,patch)
+        }
+    }
+    if output.len() == header { output.truncate(start) }
+}

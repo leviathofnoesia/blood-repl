@@ -1,0 +1,183 @@
+namespace ps
+
+// Cluster workers are ChildProcess wrappers. Keeping this layer on top of the
+// guarded child launcher gives fork() the same process permission boundary as
+// child_process.fork(), and keeps worker lifecycle events in one place.
+priv fn ncluster_state(vm: Vm) -> Slot { vm.modules_loaded.lookup_str("!cluster") ?? SLOT_UNDEF }
+
+priv fn ncluster_emit(mut vm: Vm, source: Slot, event: str, args: Vec<Slot>)
+    needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    let values: Vec<Slot> = [nd_str(mut vm,event)]
+    for value in args { values.push(value) }
+    let _ = nd_invoke(mut vm,source,"emit",values)
+}
+
+priv fn ncluster_worker_class(mut vm: Vm) -> Slot
+    needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    let events = nd_load(mut vm,"events")
+    let ctor = nd_ctor(mut vm,"Worker",9560u64,1u8)
+    let proto = nd_obj(mut vm)
+    let parent = nd_get(mut vm,events,"prototype")
+    if val_is_obj(parent) { vm.heap.objs[val_as_id(proto).to_u64()].proto = val_as_id(parent).to_i32() }
+    if val_is_obj(events) { vm.heap.objs[val_as_id(ctor).to_u64()].proto = val_as_id(events).to_i32() }
+    nd_hide(mut vm,ctor,"prototype",proto)
+    nd_hide(mut vm,proto,"constructor",ctor)
+    for (name,op,arity) in [("send",9561u64,4u8),("kill",9562u64,1u8),
+        ("disconnect",9563u64,0u8),("isDead",9564u64,0u8),
+        ("isConnected",9565u64,0u8),("ref",9566u64,0u8),
+        ("unref",9567u64,0u8)] {
+        nd_hide(mut vm,proto,name,nd_func(mut vm,name,op,arity))
+    }
+    ctor
+}
+
+priv fn ncluster_install(mut vm: Vm, primary: Slot)
+    needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    vm.modules_loaded.insert("!cluster",primary)
+    vm.module_roots.push(primary)
+    let worker = ncluster_worker_class(mut vm)
+    nd_set(mut vm,primary,"Worker",worker)
+    nd_set(mut vm,primary,"fork",nd_closure(mut vm,"fork",9568u64,1u8,primary))
+    nd_set(mut vm,primary,"_nextWorkerId",val_num(0.0))
+}
+
+priv fn ncluster_worker_bind(mut vm: Vm, worker: Slot, child: Slot, event: str, op: u64)
+    needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    let callback = nd_closure(mut vm,"",op,0u8,worker)
+    let _ = nd_invoke(mut vm,child,if event == "data" { "on" } else { "once" },[nd_str(mut vm,event),callback])
+}
+
+priv fn ncluster_worker_init(mut vm: Vm, receiver: Slot, child: Slot) -> Slot
+    needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    if !val_is_obj(child) {
+        return nl_error(mut vm,"ERR_INVALID_ARG_VALUE","Worker requires a ChildProcess")
+    }
+    let primary = ncluster_state(vm)
+    let next = nd_get(mut vm,primary,"_nextWorkerId")
+    let id = if val_is_num(next) { val_as_num(next) + 1.0 } else { 1.0 }
+    nd_set(mut vm,primary,"_nextWorkerId",val_num(id))
+    nd_set(mut vm,receiver,"id",val_num(id))
+    nd_set(mut vm,receiver,"process",child)
+    nd_set(mut vm,receiver,"state",nd_str(mut vm,"none"))
+    nd_set(mut vm,receiver,"exitedAfterDisconnect",SLOT_FALSE)
+    nd_set(mut vm,receiver,"_clusterChild",child)
+    ncluster_worker_bind(mut vm,receiver,child,"spawn",9569u64)
+    ncluster_worker_bind(mut vm,receiver,child,"exit",9570u64)
+    ncluster_worker_bind(mut vm,receiver,child,"error",9571u64)
+    ncluster_worker_bind(mut vm,receiver,child,"close",9572u64)
+    receiver
+}
+
+priv fn ncluster_worker_event(mut vm: Vm, op: u64, worker: Slot, args: Vec<Slot>)
+    needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    let primary = ncluster_state(vm)
+    let child = nd_get(mut vm,worker,"_clusterChild")
+    if op == 9569u64 {
+        nd_set(mut vm,worker,"state",nd_str(mut vm,"online"))
+        ncluster_emit(mut vm,worker,"online",[])
+        ncluster_emit(mut vm,primary,"online",[worker])
+        return
+    }
+    if op == 9570u64 {
+        nd_set(mut vm,worker,"state",nd_str(mut vm,"dead"))
+        ncluster_emit(mut vm,worker,"exit",args)
+        ncluster_emit(mut vm,primary,"exit",[worker,bi_core_arg(args,0u64),bi_core_arg(args,1u64)])
+        let workers = nd_get(mut vm,primary,"workers")
+        let key = nd_text(mut vm,nd_get(mut vm,worker,"id"))
+        let _ = ops_del_prop(mut vm,workers,val_as_id(nd_str(mut vm,key)),false)
+        return
+    }
+    if op == 9571u64 {
+        ncluster_emit(mut vm,worker,"error",args)
+        return
+    }
+    if op == 9572u64 {
+        ncluster_emit(mut vm,worker,"disconnect",[])
+        return
+    }
+    let _ = child
+}
+
+priv fn ncluster_worker_call(mut vm: Vm, op: u64, receiver: Slot, args: Vec<Slot>, ctor: bool) -> Slot
+    needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    if op == 9560u64 {
+        if !ctor { vm_throw_type(mut vm,"Class constructor Worker cannot be invoked without 'new'"); return SLOT_UNDEF }
+        let cls = nd_get(mut vm,ncluster_state(vm),"Worker")
+        let worker = vm_new_instance(mut vm,cls)
+        vm.stack.push(worker)
+        let init = nd_get(mut vm,nd_load(mut vm,"events"),"init")
+        let _ = nd_call(mut vm,init,worker,[])
+        return ncluster_worker_init(mut vm,worker,bi_core_arg(args,0u64))
+    }
+    let child = nd_get(mut vm,receiver,"_clusterChild")
+    if op == 9561u64 { return nd_invoke(mut vm,child,"send",args) }
+    if op == 9562u64 { return nd_invoke(mut vm,child,"kill",[bi_core_arg(args,0u64)]) }
+    if op == 9563u64 {
+        nd_set(mut vm,receiver,"exitedAfterDisconnect",SLOT_TRUE)
+        let _ = nd_invoke(mut vm,child,"disconnect",[])
+        return receiver
+    }
+    if op == 9564u64 {
+        let code = nd_get(mut vm,child,"exitCode")
+        let signal = nd_get(mut vm,child,"signalCode")
+        return val_bool(!val_is_nullish(code) || !val_is_nullish(signal))
+    }
+    if op == 9565u64 { return val_bool(ops_truthy(vm,nd_get(mut vm,child,"connected"))) }
+    if op == 9566u64 { let _ = nd_invoke(mut vm,child,"ref",[]); return receiver }
+    if op == 9567u64 { let _ = nd_invoke(mut vm,child,"unref",[]); return receiver }
+    ncluster_worker_event(mut vm,op,receiver,args)
+    SLOT_UNDEF
+}
+
+priv fn ncluster_env(mut vm: Vm, primary: Slot, env: Slot) -> Slot
+    needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    if val_is_undef(env) || val_is_null(env) { return SLOT_UNDEF }
+    if !val_is_obj(env) { vm_throw_type(mut vm,"cluster.fork() environment must be an object"); return SLOT_UNDEF }
+    let object = nd_global(mut vm,"Object")
+    let merged = nd_obj(mut vm)
+    let process = nd_load(mut vm,"process")
+    let inherited = nd_get(mut vm,process,"env")
+    let configured = nd_get(mut vm,primary,"settings")
+    let from_settings = nd_get(mut vm,configured,"env")
+    let _ = nd_invoke(mut vm,object,"assign",[merged,inherited,from_settings,env])
+    merged
+}
+
+priv fn ncluster_fork(mut vm: Vm, primary: Slot, env: Slot) -> Slot
+    needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    let settings = nd_get(mut vm,primary,"settings")
+    let module = nd_get(mut vm,settings,"exec")
+    if !val_is_str(module) || nd_text(mut vm,module).len() == 0 {
+        let process = nd_load(mut vm,"process")
+        let argv = nd_get(mut vm,process,"argv")
+        let candidate = np_at(vm,argv,1u64)
+        if val_is_str(candidate) { module = candidate }
+    }
+    if !val_is_str(module) || nd_text(mut vm,module).len() == 0 {
+        return nl_error(mut vm,"ERR_INVALID_ARG_VALUE","cluster.fork() requires an executable module path")
+    }
+    let options = nd_obj(mut vm)
+    let object = nd_global(mut vm,"Object")
+    let _ = nd_invoke(mut vm,object,"assign",[options,settings])
+    let merged_env = ncluster_env(mut vm,primary,env)
+    if !val_is_undef(merged_env) { nd_set(mut vm,options,"env",merged_env) }
+    let args = nd_get(mut vm,settings,"args")
+    let actual_args = if bi_arr_is_array(vm,args) { args } else { np_array(mut vm,[]) }
+    let child = np_fork(mut vm,module,actual_args,options)
+    if vm.has_exception || vm.has_fatal { return SLOT_UNDEF }
+    let worker = nd_new(mut vm,nd_get(mut vm,primary,"Worker"),[child])
+    if vm.has_exception || vm.has_fatal { return SLOT_UNDEF }
+    let workers = nd_get(mut vm,primary,"workers")
+    let key = nd_text(mut vm,nd_get(mut vm,worker,"id"))
+    nd_set(mut vm,workers,key,worker)
+    ncluster_emit(mut vm,primary,"fork",[worker])
+    worker
+}
+
+priv fn ncluster_call(mut vm: Vm, op: u64, receiver: Slot, args: Vec<Slot>, ctor: bool) -> Slot
+    needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    if op >= 9560u64 && op < 9568u64 { return ncluster_worker_call(mut vm,op,receiver,args,ctor) }
+    if op == 9568u64 { return ncluster_fork(mut vm,nd_env(vm),bi_core_arg(args,0u64)) }
+    if op >= 9569u64 && op <= 9572u64 { ncluster_worker_event(mut vm,op,nd_env(vm),args); return SLOT_UNDEF }
+    SLOT_UNDEF
+}

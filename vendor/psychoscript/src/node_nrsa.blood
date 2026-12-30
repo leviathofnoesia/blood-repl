@@ -1,0 +1,129 @@
+namespace ps
+
+priv fn nrsa_install(mut vm: Vm, api: Slot) {
+    nd_method(mut vm,api,"getFips",9950,0)
+    nd_method(mut vm,api,"generateKeyPairSync",9951,2)
+    nd_method(mut vm,api,"generateKeyPair",9952,3)
+    nd_method(mut vm,api,"sign",9953,3)
+    nd_method(mut vm,api,"verify",9954,4)
+    nd_method(mut vm,api,"publicEncrypt",9955,2)
+    nd_method(mut vm,api,"privateDecrypt",9956,2)
+    let cert = ncrypto_class(mut vm,api,"X509Certificate",9962,1)
+    nd_method(mut vm,cert,"toString",9963,0)
+    nd_method(mut vm,cert,"toJSON",9963,0)
+    nd_method(mut vm,api,"privateEncrypt",9964,2)
+    nd_method(mut vm,api,"publicDecrypt",9965,2)
+    nd_method(mut vm,api,"encapsulate",9966,1)
+    nd_method(mut vm,api,"decapsulate",9967,2)
+    nd_method(mut vm,api,"setFips",9968,1)
+    nd_method(mut vm,api,"setEngine",9969,2)
+    let signer = ncrypto_class(mut vm,api,"Sign",9957,1)
+    let verifier = ncrypto_class(mut vm,api,"Verify",9958,1)
+    nd_method(mut vm,api,"createSign",9957,1)
+    nd_method(mut vm,api,"createVerify",9958,1)
+    nd_method(mut vm,signer,"update",9959,2)
+    nd_method(mut vm,verifier,"update",9959,2)
+    nd_method(mut vm,signer,"sign",9960,2)
+    nd_method(mut vm,verifier,"verify",9961,3)
+}
+
+priv fn nrsa_generate(mut vm: Vm, kind: Slot, opts: Slot, cb: Slot) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    if nd_text(mut vm,kind) != "rsa" || !val_is_obj(opts) { return nl_error(mut vm,"ERR_INVALID_ARG_VALUE","Expected rsa and modulusLength") }
+    let bits = nd_get(mut vm,opts,"modulusLength")
+    let exponent = nd_get(mut vm,opts,"publicExponent")
+    if !val_is_num(bits) || (!val_is_undef(exponent) && (!val_is_num(exponent) || val_as_num(exponent) != 65537.0)) ||
+        !val_is_undef(nd_get(mut vm,opts,"publicKeyEncoding")) || !val_is_undef(nd_get(mut vm,opts,"privateKeyEncoding")) {
+        return nl_error(mut vm,"ERR_INVALID_ARG_VALUE","Expected RSA KeyObject output and exponent 65537")
+    }
+    let pair = nd_host(mut vm,"rsa",[val_num(1.0),bits,vm.modules_loaded.lookup_str("!rsa.provider") ?? val_num(0.0)])
+    if vm.has_exception || vm.has_fatal { return SLOT_UNDEF }
+    vm.stack.push(pair)
+    let .Some(pk) = bi_typed_any_bytes(mut vm,nd_get(mut vm,pair,"0")) else { return SLOT_UNDEF }
+    let .Some(sk) = bi_typed_any_bytes(mut vm,nd_get(mut vm,pair,"1")) else { return SLOT_UNDEF }
+    let public_key = ncrypto_key_object(mut vm,"public",move pk,"cng","rsa")
+    let private_key = ncrypto_key_object(mut vm,"private",move sk,"cng","rsa")
+    if ops_is_callable(vm,cb) {
+        ns_tick(mut vm,cb,[SLOT_NULL,public_key,private_key])
+        return SLOT_UNDEF
+    }
+    let obj = nd_obj(mut vm)
+    nd_set(mut vm,obj,"publicKey",public_key)
+    nd_set(mut vm,obj,"privateKey",private_key)
+    obj
+}
+
+priv fn nrsa_apply(mut vm: Vm, action: u64, alg: Slot, data: Slot, input: Slot, signature: Slot, encoding: Slot) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    let key = input
+    let digest = alg
+    if val_is_obj(input) && !ncrypto_is_key(mut vm,input) {
+        key = nd_get(mut vm,input,"key")
+        let padding = nd_get(mut vm,input,"padding")
+        let expected = if action >= 4 { 4.0 } else { 1.0 }
+        if (!val_is_undef(padding) && (!val_is_num(padding) || val_as_num(padding) != expected)) ||
+            !val_is_undef(nd_get(mut vm,input,"oaepLabel")) { return nl_error(mut vm,"ERR_INVALID_ARG_VALUE","Unsupported RSA padding or label") }
+        if action >= 4 && !val_is_undef(nd_get(mut vm,input,"oaepHash")) { digest = nd_get(mut vm,input,"oaepHash") }
+    }
+    if !val_is_obj(key) || (nd_text(mut vm,nd_get(mut vm,key,"_format")) != "cng" && nd_text(mut vm,nd_get(mut vm,key,"_format")) != "pfx") { return nl_error(mut vm,"ERR_INVALID_ARG_TYPE","Expected a generated RSA KeyObject") }
+    let name = std_ascii_lower(nd_text(mut vm,digest))
+    if name == "rsa-sha256" { name = "sha256" }
+    if name == "rsa-sha384" { name = "sha384" }
+    if name == "rsa-sha512" { name = "sha512" }
+    let index = ncrypto_algorithm(name,false)
+    if val_is_undef(index) { return nl_error(mut vm,"ERR_INVALID_ARG_VALUE","Unsupported digest") }
+    let raw = nd_get(mut vm,key,"_bytes")
+    let .Some(bytes) = ncrypto_input_bytes(mut vm,data,SLOT_UNDEF) else { return SLOT_UNDEF }
+    let msg = ncrypto_buffer(mut vm,move bytes)
+    vm.stack.push(msg)
+    let sig = val_num(0.0)
+    if action == 3 {
+        let .Some(s) = ncrypto_input_bytes(mut vm,signature,encoding) else { return SLOT_UNDEF }
+        sig = ncrypto_buffer(mut vm,move s)
+        vm.stack.push(sig)
+    }
+    let result = nd_host(mut vm,"rsa",[val_num(action.to_f64()),raw,msg,index,sig,vm.modules_loaded.lookup_str("!rsa.provider") ?? val_num(0.0)])
+    if vm.has_exception || vm.has_fatal { return SLOT_UNDEF }
+    if action == 3 { return val_bool(ops_truthy(vm,result)) }
+    let buf = bi_typed_buf_from(mut vm,[result])
+    if action == 2 && val_is_str(encoding) && nd_text(mut vm,encoding) != "buffer" { return bi_typed_buf_to_string(mut vm,buf,[encoding]) }
+    buf
+}
+
+priv fn nrsa_call(mut vm: Vm, op: u64, receiver: Slot, args: Vec<Slot>) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    let a = bi_core_arg(args,0)
+    let b = bi_core_arg(args,1)
+    let c = bi_core_arg(args,2)
+    let d = bi_core_arg(args,3)
+    if op == 9950 { return nd_host(mut vm,"rsa",[val_num(0.0)]) }
+    if op == 9951 || op == 9952 {
+        if op == 9952 && !ops_is_callable(vm,c) { vm_throw_type(mut vm,"Expected callback"); return SLOT_UNDEF }
+        return nrsa_generate(mut vm,a,b,if op == 9952 { c } else { SLOT_UNDEF })
+    }
+    if op == 9953 || op == 9954 {
+        let cb = if op == 9953 { d } else { bi_core_arg(args,4) }
+        let result = nrsa_apply(mut vm,op - 9951u64,a,b,c,d,SLOT_UNDEF)
+        if !ops_is_callable(vm,cb) { return result }
+        if vm.has_exception {
+            let error = vm.exception
+            vm.has_exception = false
+            ns_tick(mut vm,cb,[error])
+        } else if !vm.has_fatal { ns_tick(mut vm,cb,[SLOT_NULL,result]) }
+        return SLOT_UNDEF
+    }
+    if op == 9955 || op == 9956 { return nrsa_apply(mut vm,op - 9951u64,nd_str(mut vm,"sha1"),b,a,SLOT_UNDEF,SLOT_UNDEF) }
+    if op == 9957 || op == 9958 {
+        let api = nd_load(mut vm,"crypto")
+        let obj = vm_new_instance(mut vm,nd_get(mut vm,api,if op == 9957 { "Sign" } else { "Verify" }))
+        vm.stack.push(obj)
+        nd_hide(mut vm,obj,"_algorithm",a)
+        nd_hide(mut vm,obj,"_length",val_num(0.0))
+        nd_hide(mut vm,obj,"_chunks",nl_list(mut vm,[]))
+        return obj
+    }
+    let chunks = nd_get(mut vm,receiver,"_chunks")
+    if !val_is_obj(chunks) { return nl_error(mut vm,"ERR_CRYPTO_INVALID_STATE","Signature already finalized") }
+    if op == 9959 { return ncrypto_update(mut vm,receiver,chunks,a,b) }
+    let message = bi_typed_buf_concat(mut vm,[chunks])
+    vm.stack.push(message)
+    nd_set(mut vm,receiver,"_chunks",SLOT_NULL)
+    nrsa_apply(mut vm,op - 9958u64,nd_get(mut vm,receiver,"_algorithm"),message,a,b,if op == 9960 { b } else { c })
+}

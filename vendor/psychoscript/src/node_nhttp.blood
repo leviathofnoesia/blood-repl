@@ -169,6 +169,8 @@ priv fn nhttp_make(mut vm: Vm, state: Slot, tls: bool) -> Slot needs { ps.Host, 
         let f = nd_closure(mut vm,spec.0,spec.1,spec.2,config)
         nd_set(mut vm,out,spec.0,f)
     }
+    if !tls { nd_set(mut vm,out,"_connectionListener",nd_closure(mut vm,"_connectionListener",4480,1,state)) }
+    if !tls { nd_set(mut vm,out,"setGlobalProxyFromEnv",nd_closure(mut vm,"setGlobalProxyFromEnv",4481,1,config)) }
     let set_idle = nd_closure(mut vm,"setMaxIdleHTTPParsers",7411u64,1u8,config)
     nd_set(mut vm,out,"setMaxIdleHTTPParsers",set_idle)
     out
@@ -178,6 +180,26 @@ priv fn nhttp_call(mut vm: Vm, op: u64, receiver: Slot, args: Vec<Slot>, ctor: b
     let env = nd_env(vm)
     let a = bi_core_arg(args,0u64)
     let b = bi_core_arg(args,1u64)
+    if op == 4481 {
+        let vars = if val_is_undef(a) { nd_get(mut vm,nd_global(mut vm,"process"),"env") } else { a }
+        if !val_is_obj(vars) { vm_throw_type(mut vm,"Expected proxy environment"); return SLOT_UNDEF }
+        let opts = nd_get(mut vm,nd_get(mut vm,env,"globalAgent"),"options")
+        let saved = nd_obj(mut vm)
+        nd_set(mut vm,saved,"options",opts)
+        nd_set(mut vm,saved,"previous",nd_get(mut vm,opts,"proxyEnv"))
+        nd_set(mut vm,opts,"proxyEnv",vars)
+        return nd_closure(mut vm,"restore",4482,0,saved)
+    }
+    if op == 4482 {
+        nd_set(mut vm,nd_get(mut vm,env,"options"),"proxyEnv",nd_get(mut vm,env,"previous"))
+        return SLOT_UNDEF
+    }
+    if op == 4480 {
+        let owner = nd_obj(mut vm)
+        nd_set(mut vm,owner,"server",receiver)
+        nd_set(mut vm,owner,"state",env)
+        return nhttp_event(mut vm,owner,4411,a)
+    }
     if op == 7498 { return val_bool(val_is_str(a) && nhttp_name(nd_text(mut vm,a))) }
     if op == 7499 {
         if !val_is_undef(b) && !val_is_obj(b) { vm_throw_type(mut vm,"Expected an options object"); return SLOT_UNDEF }

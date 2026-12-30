@@ -1,0 +1,195 @@
+namespace ps
+
+priv fn nssql_sql_ident(name: str) -> str {
+    let escaped = std.text.replace(name,"\"","\"\"")
+    "\"$escaped\""
+}
+
+priv fn nssql_sql_string(name: str) -> str {
+    let escaped = std.text.replace(name,"'","''")
+    "'$escaped'"
+}
+
+priv fn nssql_exec_sql(mut vm: Vm, db_id: Slot, sql: str) -> bool
+    needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    let _ = nd_host(mut vm,"sqlite",[nd_str(mut vm,"exec"),db_id,nd_str(mut vm,sql)])
+    !vm.has_exception && !vm.has_fatal
+}
+
+priv fn nssql_raw_rows(mut vm: Vm, db_id: Slot, sql: str) -> Slot
+    needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    let statement = nd_host(mut vm,"sqlite",[nd_str(mut vm,"prepare"),db_id,nd_str(mut vm,sql)])
+    if vm.has_exception || !val_is_num(statement) { return SLOT_UNDEF }
+    let rows = bi_core_new_array(mut vm)
+    let result = nd_host(mut vm,"sqlite",[nd_str(mut vm,"step"),db_id,statement])
+    while !vm.has_exception && val_is_obj(result) && nssql_status(mut vm,result) == 100i64 {
+        let row = nd_get(mut vm,result,"row")
+        nd_hide(mut vm,row,"_sqlTypes",nd_get(mut vm,result,"types"))
+        bi_core_array_push(mut vm,rows,row)
+        result = nd_host(mut vm,"sqlite",[nd_str(mut vm,"step"),db_id,statement])
+    }
+    let _ = nd_host(mut vm,"sqlite",[nd_str(mut vm,"reset"),db_id,statement])
+    let _ = nd_host(mut vm,"sqlite",[nd_str(mut vm,"finalize"),db_id,statement])
+    if vm.has_exception { return SLOT_UNDEF }
+    val_obj(rows)
+}
+
+priv fn nssql_json(mut vm: Vm, value: Slot) -> str
+    needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    let json = nd_global(mut vm,"JSON")
+    let stringify = nd_get(mut vm,json,"stringify")
+    let encoded = nd_call(mut vm,stringify,json,[value])
+    if vm.has_exception || val_is_undef(encoded) { vm.has_exception = false; return "null" }
+    nd_text(mut vm,encoded)
+}
+
+priv fn nssql_value_equal(mut vm: Vm, a: Slot, b: Slot) -> bool
+    needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    if a.raw == b.raw { return true }
+    if val_is_num(a) && val_is_num(b) { return val_as_num(a) == val_as_num(b) }
+    if val_is_str(a) && val_is_str(b) { return nd_text(mut vm,a) == nd_text(mut vm,b) }
+    if val_is_nullish(a) && val_is_nullish(b) { return true }
+    nssql_json(mut vm,a) == nssql_json(mut vm,b)
+}
+
+priv fn nssql_rows_equal(mut vm: Vm, a: Slot, b: Slot) -> bool
+    needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    if !val_is_obj(a) || !val_is_obj(b) { return false }
+    let count = bi_core_array_len(vm,val_as_id(a))
+    if count != bi_core_array_len(vm,val_as_id(b)) { return false }
+    for i in 0u64..count {
+        if !nssql_value_equal(mut vm,bi_core_array_get(vm,val_as_id(a),i),bi_core_array_get(vm,val_as_id(b),i)) { return false }
+    }
+    true
+}
+
+priv fn nssql_row_index(mut vm: Vm, rows: Slot, needle: Slot) -> i64
+    needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    if !val_is_obj(rows) || !val_is_obj(needle) { return -1i64 }
+    let count = bi_core_array_len(vm,val_as_id(rows))
+    let key = bi_core_array_get(vm,val_as_id(needle),0u64)
+    for i in 0u64..count {
+        let row = bi_core_array_get(vm,val_as_id(rows),i)
+        if val_is_obj(row) && nssql_value_equal(mut vm,bi_core_array_get(vm,val_as_id(row),0u64),key) { return i.to_i64() }
+    }
+    -1i64
+}
+
+priv fn nssql_session_create(mut vm: Vm, db: Slot, args: Vec<Slot>) -> Slot
+    needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    let db_id = nssql_require_db(mut vm,db)
+    if vm.has_exception { return SLOT_UNDEF }
+    let options = bi_core_arg(args,0u64)
+    let table_filter = if val_is_obj(options) { nd_get(mut vm,options,"table") } else { SLOT_UNDEF }
+    if !val_is_undef(table_filter) && !val_is_str(table_filter) {
+        vm_throw_type(mut vm,"The session table option must be a string")
+        return SLOT_UNDEF
+    }
+    let schema = if val_is_obj(options) { nd_get(mut vm,options,"schema") } else { SLOT_UNDEF }
+    if !val_is_undef(schema) && (!val_is_str(schema) || nd_text(mut vm,schema) != "main") {
+        return nl_error(mut vm,"ERR_NOT_SUPPORTED","Only the main SQLite schema is supported")
+    }
+    let token_rows = nssql_raw_rows(mut vm,db_id,"SELECT hex(randomblob(8))")
+    if vm.has_exception || !val_is_obj(token_rows) || bi_core_array_len(vm,val_as_id(token_rows)) == 0u64 { return SLOT_UNDEF }
+    let token_row = bi_core_array_get(vm,val_as_id(token_rows),0u64)
+    let token = nd_text(mut vm,bi_core_array_get(vm,val_as_id(token_row),0u64))
+    let prefix = "__blood_session_$token"
+    let dirty = "${prefix}_dirty"
+    if !nssql_exec_sql(mut vm,db_id,"CREATE TEMP TABLE ${nssql_sql_ident(dirty)} (table_name TEXT PRIMARY KEY)") { return SLOT_UNDEF }
+    let table_rows = nssql_raw_rows(mut vm,db_id,"SELECT name, sql FROM main.sqlite_schema WHERE type = 'table' AND name NOT LIKE 'sqlite_%'")
+    if vm.has_exception || !val_is_obj(table_rows) { let _ = nssql_exec_sql(mut vm,db_id,"DROP TABLE IF EXISTS ${nssql_sql_ident(dirty)}"); return SLOT_UNDEF }
+    let tables = bi_core_new_array(mut vm)
+    let total = bi_core_array_len(vm,val_as_id(table_rows))
+    let index = 0u64
+    for i in 0u64..total {
+        let schema_row = bi_core_array_get(vm,val_as_id(table_rows),i)
+        let name_slot = bi_core_array_get(vm,val_as_id(schema_row),0u64)
+        if !val_is_str(name_slot) { continue }
+        let name = nd_text(mut vm,name_slot)
+        if !val_is_undef(table_filter) && name != nd_text(mut vm,table_filter) { continue }
+        let schema_sql = bi_core_array_get(vm,val_as_id(schema_row),1u64)
+        if val_is_str(schema_sql) && std_ascii_lower(nd_text(mut vm,schema_sql)).contains("without rowid") { continue }
+        let snapshot = "${prefix}_snap_$index"
+        let qname = nssql_sql_ident(name)
+        if !nssql_exec_sql(mut vm,db_id,"CREATE TEMP TABLE ${nssql_sql_ident(snapshot)} AS SELECT rowid AS \"__blood_rowid\", * FROM main.$qname") { continue }
+        let trigger_base = "${prefix}_$index"
+        let table_literal = nssql_sql_string(name)
+        let trigger_insert = nssql_sql_ident("${trigger_base}_i")
+        let trigger_update = nssql_sql_ident("${trigger_base}_u")
+        let trigger_delete = nssql_sql_ident("${trigger_base}_d")
+        let dirty_ident = nssql_sql_ident(dirty)
+        let trigger_sql = "CREATE TEMP TRIGGER $trigger_insert AFTER INSERT ON main.$qname BEGIN INSERT OR IGNORE INTO $dirty_ident (table_name) VALUES ($table_literal); END; CREATE TEMP TRIGGER $trigger_update AFTER UPDATE ON main.$qname BEGIN INSERT OR IGNORE INTO $dirty_ident (table_name) VALUES ($table_literal); END; CREATE TEMP TRIGGER $trigger_delete AFTER DELETE ON main.$qname BEGIN INSERT OR IGNORE INTO $dirty_ident (table_name) VALUES ($table_literal); END;"
+        if !nssql_exec_sql(mut vm,db_id,trigger_sql) { let _ = nssql_exec_sql(mut vm,db_id,"DROP TABLE IF EXISTS ${nssql_sql_ident(snapshot)}"); continue }
+        let meta = nd_obj(mut vm)
+        nd_hide(mut vm,meta,"name",nd_str(mut vm,name))
+        nd_hide(mut vm,meta,"snapshot",nd_str(mut vm,snapshot))
+        nd_hide(mut vm,meta,"trigger",nd_str(mut vm,trigger_base))
+        bi_core_array_push(mut vm,tables,meta)
+        index += 1u64
+    }
+    let module = nd_load(mut vm,"sqlite")
+    let class_fn = nd_get(mut vm,module,"Session")
+    let session = vm_new_instance(mut vm,class_fn)
+    nd_hide(mut vm,session,"_db",db)
+    nd_hide(mut vm,session,"_id",db_id)
+    nd_hide(mut vm,session,"_dirty",nd_str(mut vm,dirty))
+    nd_hide(mut vm,session,"_prefix",nd_str(mut vm,prefix))
+    nd_hide(mut vm,session,"_tables",val_obj(tables))
+    nd_hide(mut vm,session,"_closed",SLOT_FALSE)
+    session
+}
+
+priv fn nssql_session_changeset(mut vm: Vm, session: Slot, patchset: bool) -> Slot
+    needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    let db = nd_get(mut vm,session,"_db")
+    let db_id = nssql_require_db(mut vm,db)
+    if vm.has_exception { return SLOT_UNDEF }
+    let closed = nd_get(mut vm,session,"_closed")
+    if ops_truthy(vm,closed) { vm_throw_err(mut vm,"Error","The session is closed"); return SLOT_UNDEF }
+    let dirty = nd_text(mut vm,nd_get(mut vm,session,"_dirty"))
+    let changed = nssql_raw_rows(mut vm,db_id,"SELECT table_name FROM ${nssql_sql_ident(dirty)}")
+    if vm.has_exception || !val_is_obj(changed) { return SLOT_UNDEF }
+    let tables = nd_get(mut vm,session,"_tables")
+    let output: Vec<u8> = []
+    let changed_count = bi_core_array_len(vm,val_as_id(changed))
+    let table_count = if val_is_obj(tables) { bi_core_array_len(vm,val_as_id(tables)) } else { 0u64 }
+    for i in 0u64..table_count {
+        let meta = bi_core_array_get(vm,val_as_id(tables),i)
+        let name = nd_text(mut vm,nd_get(mut vm,meta,"name"))
+        let snapshot = nd_text(mut vm,nd_get(mut vm,meta,"snapshot"))
+        let selected = false
+        for j in 0u64..changed_count {
+            let row = bi_core_array_get(vm,val_as_id(changed),j)
+            if val_is_obj(row) && val_is_str(bi_core_array_get(vm,val_as_id(row),0u64)) && nd_text(mut vm,bi_core_array_get(vm,val_as_id(row),0u64)) == name { selected = true; break }
+        }
+        if selected {
+            nssql_diff_table(mut vm,name,snapshot,db_id,mut output,patchset)
+        }
+    }
+    ncrypto_buffer(mut vm,move output)
+}
+
+priv fn nssql_session_close(mut vm: Vm, session: Slot) -> Slot
+    needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    if ops_truthy(vm,nd_get(mut vm,session,"_closed")) { return SLOT_UNDEF }
+    let db = nd_get(mut vm,session,"_db")
+    let db_id = if val_is_obj(db) { nd_get(mut vm,db,"_id") } else { SLOT_UNDEF }
+    let tables = nd_get(mut vm,session,"_tables")
+    if val_is_num(db_id) && val_is_obj(tables) && !ops_truthy(vm,nd_get(mut vm,db,"_closed")) {
+        let count = bi_core_array_len(vm,val_as_id(tables))
+        for i in 0u64..count {
+            let meta = bi_core_array_get(vm,val_as_id(tables),i)
+            let base = nd_text(mut vm,nd_get(mut vm,meta,"trigger"))
+            for suffix in ["_i","_u","_d"] {
+                let trigger = nssql_sql_ident("${base}$suffix")
+                let _ = nssql_exec_sql(mut vm,db_id,"DROP TRIGGER IF EXISTS $trigger")
+            }
+            let snapshot = nd_text(mut vm,nd_get(mut vm,meta,"snapshot"))
+            let _ = nssql_exec_sql(mut vm,db_id,"DROP TABLE IF EXISTS ${nssql_sql_ident(snapshot)}")
+        }
+        let dirty = nd_text(mut vm,nd_get(mut vm,session,"_dirty"))
+        let _ = nssql_exec_sql(mut vm,db_id,"DROP TABLE IF EXISTS ${nssql_sql_ident(dirty)}")
+    }
+    nd_hide(mut vm,session,"_closed",SLOT_TRUE)
+    SLOT_UNDEF
+}

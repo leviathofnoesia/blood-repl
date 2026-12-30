@@ -1,0 +1,143 @@
+namespace blood_repl
+
+priv fn rsa_export_blob(key: u64, kind: str) -> Option<Vec<u8>> needs { Win } {
+    let data = Vec.filled<u8>(8192u64,0u8)
+    let n = 0u32
+    if Win.rsa_export(key,0,std.sys.utf8_to_utf16_nul(kind),mut data,8192,mut n,0) < 0 { return .None }
+    data.truncate(n.to_u64())
+    .Some(move data)
+}
+
+priv fn rsa_host(args: Vec<ps.Value>, main: bool) -> ps.Return needs { std.Unsafe, Win } {
+    let action = number_arg(args,0).to_u32()
+    if action == 0 {
+        let flag = 0u8
+        if Win.fips_mode(mut flag) < 0 { return fault("Cannot query CNG FIPS mode") }
+        return number_return(if flag == 0 { 0.0 } else { 1.0 })
+    }
+    let provider = 0u64
+    let algorithm = std.sys.utf8_to_utf16_nul("RSA")
+    let status_open = if (args.len() == 3 || args.len() == 6) && number_arg(args,args.len()-1u64) == 1.0 {
+        Win.open_named(mut provider,algorithm,std.sys.utf8_to_utf16_nul("Microsoft Primitive Provider"),0)
+    } else { Win.open_hash(mut provider,algorithm,0,0) }
+    if status_open < 0 { return fault("RSA unavailable") }
+    defer { let _ = Win.close_hash(provider,0) }
+    let key = 0u64
+    if action == 1 && args.len() == 3 {
+        let bits = number_arg(args,1).to_u32()
+        if bits < 1024 || bits > 8192 || bits % 64 != 0 { return fault("Invalid RSA modulus length") }
+        if Win.rsa_generate(provider,mut key,bits,0) < 0 { return fault("Cannot create RSA key") }
+        defer { let _ = Win.aes_close(key) }
+        if Win.rsa_finish(key,0) < 0 { return fault("RSA generation failed") }
+        let .Some(pk) = rsa_export_blob(key,"RSAPUBLICBLOB") else { return fault("Cannot export public key") }
+        let .Some(sk) = rsa_export_blob(key,"RSAPRIVATEBLOB") else { return fault("Cannot export private key") }
+        return array_return([.Bytes { data: move pk },.Bytes { data: move sk }])
+    }
+    if args.len() != 6 { return fault("Invalid RSA operation") }
+    let .Bytes { data: blob } = args[1] else { return fault("Expected RSA key") }
+    let .Bytes { data } = args[2] else { return fault("Expected binary input") }
+    let kind = if action == 2 || action == 5 || action == 6 || action == 9 { "RSAPRIVATEBLOB" } else { "RSAPUBLICBLOB" }
+    if blob.len() > 8192 || data.len() > 16777216 { return fault("Invalid RSA input size") }
+    let managed = blob.len() >= 60 && blob[0] == 80 && blob[1] == 70 && blob[2] == 88 && blob[3] == 49
+    if managed {
+        if !main || kind != "RSAPRIVATEBLOB" { return fault("Expected a session private key") }
+        key = cert_lookup_key(blob)
+        if key == 0 { return fault("Expired PKCS#12 key") }
+    } else if Win.rsa_import(provider,0,std.sys.utf8_to_utf16_nul(kind),mut key,blob,blob.len().to_u32(),0) < 0 { return fault("Invalid CNG RSA key") }
+    defer { if !managed { let _ = Win.aes_close(key) } }
+    if action >= 6 && action <= 9 {
+        if managed { return rsa_block(key,action,blob[36u64..blob.len()],data,true) }
+        return rsa_block(key,action,blob,data,false)
+    }
+    let index = number_arg(args,3).to_u32()
+    let alg = match index { 0 => "SHA1", 1 => "SHA256", 2 => "SHA384", 3 => "SHA512", _ => return fault("Unsupported RSA digest") }
+    // BCRYPT_PKCS1_PADDING_INFO and BCRYPT_OAEP_PADDING_INFO start with pszAlgId.
+    let pad = alloc(48)
+    if pad == 0 { return fault("RSA allocation failed") }
+    defer { free_mem(pad) }
+    store64(pad,pad + 24u64)
+    let name = std.sys.utf8_to_utf16_nul(alg)
+    let i = 0u64
+    while i < name.len() { store16(pad + 24u64 + i * 2u64,name[i]); i += 1u64 }
+    let out = Vec.filled<u8>(1024u64,0u8)
+    let n = 0u32
+    if action == 2 || action == 3 {
+        let digest = Vec.filled<u8>(64u64,0u8)
+        let size = provider_hash(index,0,[],data,mut digest)
+        if size == 0 { return fault("RSA digest failed") }
+        if action == 3 {
+            let .Bytes { data: sig } = args[4] else { return fault("Expected signature") }
+            let ok = sig.len() <= 1024 && Win.rsa_verify(key,pad,digest,size,sig,sig.len().to_u32(),2) == 0
+            return number_return(if ok { 1.0 } else { 0.0 })
+        }
+        let signed = if managed { Win.ncrypt_sign(key,pad,digest,size,mut out,1024,mut n,2) }
+            else { Win.rsa_sign(key,pad,digest,size,mut out,1024,mut n,2) }
+        if signed != 0 { return fault("RSA signing failed") }
+    } else {
+        let iv: Vec<u8> = []
+        let status = if action == 4 {
+            Win.aes_encrypt(key,data,data.len().to_u32(),pad,mut iv,0,mut out,1024,mut n,4)
+        } else if managed {
+            Win.ncrypt_decrypt(key,data,data.len().to_u32(),pad,mut out,1024,mut n,4)
+        } else {
+            Win.aes_decrypt(key,data,data.len().to_u32(),pad,mut iv,0,mut out,1024,mut n,4)
+        }
+        if status < 0 { return fault("RSA OAEP operation failed") }
+    }
+    out.truncate(n.to_u64())
+    .Value { value: .Bytes { data: move out } }
+}
+
+// CNG implements the RSA primitive. Node's privateEncrypt uses a type 1 block.
+// RSA-KEM uses RSA-SVE and returns the fixed-width shared value directly.
+priv fn rsa_block(key: u64, action: u32, blob: [u8], data: [u8], managed: bool) -> ps.Return needs { Win } {
+    if blob.len() < 24 { return fault("Invalid key") }
+    let size = blob[12].to_u64() + 256u64*blob[13].to_u64()
+    let offset = 24u64 + blob[8].to_u64() + 256u64*blob[9].to_u64()
+    if size < 128 || size > 1024 || offset+size > blob.len() { return fault("Invalid RSA modulus") }
+    let block = Vec.filled<u8>(size,0u8)
+    if action == 6 {
+        if data.len()+11u64 > size { return fault("Message too long for RSA key") }
+        block[1] = 1u8
+        let start = size-data.len()
+        for i in 2u64..(start-1u64) { block[i] = 255u8 }
+        for i in 0u64..data.len() { block[start+i] = data[i] }
+    } else if action == 8 {
+        let accepted = false
+        for _ in 0u64..128u64 {
+            if Win.random_bytes(0,mut block,size.to_u32(),2) < 0 { return fault("Entropy unavailable") }
+            for i in 0u64..size {
+                if block[i] == blob[offset+i] { continue }
+                accepted = block[i] < blob[offset+i]
+                break
+            }
+            if accepted { break }
+        }
+        if !accepted { return fault("RSA encapsulation failed") }
+    } else {
+        if data.len() != size { return fault("Invalid RSA ciphertext length") }
+        for i in 0u64..size { block[i] = data[i] }
+    }
+    let result = Vec.filled<u8>(size,0u8)
+    let n = 0u32
+    let iv: Vec<u8> = []
+    let len = size.to_u32()
+    let status = if managed {
+        Win.ncrypt_decrypt(key,block,len,0,mut result,len,mut n,1)
+    } else if action == 6 || action == 9 {
+        Win.aes_decrypt(key,block,len,0,mut iv,0,mut result,len,mut n,1)
+    } else {
+        Win.aes_encrypt(key,block,len,0,mut iv,0,mut result,len,mut n,1)
+    }
+    if status < 0 || n != len { return fault("RSA block operation failed") }
+    if action == 8 { return array_return([.Bytes { data: move block },.Bytes { data: move result }]) }
+    if action == 7 {
+        let i = 2u64
+        while i < size && result[i] == 255u8 { i += 1u64 }
+        if result[0] != 0 || result[1] != 1 || i < 10 || i >= size || result[i] != 0 { return fault("Invalid RSA signature block") }
+        let plain: Vec<u8> = []
+        for j in (i+1u64)..size { plain.push(result[j]) }
+        return .Value { value: .Bytes { data: move plain } }
+    }
+    .Value { value: .Bytes { data: move result } }
+}

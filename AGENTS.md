@@ -29,3 +29,7 @@ Numeric loop promotion starts in the VM. The VM counts back edges, `hot_loop.blo
 `blood.metrics()` counts JIT iterations, fused iterations and kernel elements since reset. The native code cache is process-scoped and contains only arithmetic plans. The JavaScript heap and counters belong to one session.
 
 Keep prefix-only built-ins such as `node:test` in `nl_names()` with the prefix. The loader strips it only when routing the native module. The SQLite host registry is main-thread only and must be cleared on every reset.
+
+In native PsychoScript methods, `nd_get` roots object results on `vm.stack`. Keep callback lists separate from that stack to avoid invoking the same hook twice. Allocate constructor results with `vm_new_instance` before assigning their fields.
+
+The REPL host bridge in `repl_host.blood` accepts individual strings, numbers and byte views. Pass certificate lists as separate byte arguments. Only the SQLite parameter path accepts nested values.

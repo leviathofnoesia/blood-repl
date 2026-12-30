@@ -1,0 +1,71 @@
+namespace ps
+
+priv fn nvh_install(mut vm: Vm, api: Slot) {
+    let hooks = nd_obj(mut vm)
+    nd_method(mut vm,hooks,"createHook",9875,1)
+    nd_method(mut vm,hooks,"onInit",9876,1)
+    nd_method(mut vm,hooks,"onBefore",9877,1)
+    nd_method(mut vm,hooks,"onAfter",9878,1)
+    nd_method(mut vm,hooks,"onSettled",9879,1)
+    nd_set(mut vm,api,"promiseHooks",hooks)
+}
+
+priv fn nvh_call(mut vm: Vm, op: u64, input: Slot) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    let list = vm.modules_loaded.lookup_str("!promiseHooks") ?? SLOT_UNDEF
+    if !val_is_obj(list) {
+        list = nl_list(mut vm,[])
+        vm.modules_loaded.insert("!promiseHooks",list)
+        vm.module_roots.push(list)
+    }
+    if op == 9880 {
+        let entry = nd_env(vm)
+        let pos = nd_invoke(mut vm,list,"indexOf",[entry])
+        if val_is_num(pos) && val_as_num(pos) >= 0.0 { let _ = nd_invoke(mut vm,list,"splice",[pos,val_num(1.0)]) }
+        return SLOT_UNDEF
+    }
+    if !val_is_obj(input) || (op != 9875 && !ops_is_callable(vm,input)) {
+        vm_throw_type(mut vm,"Expected promise hook callbacks")
+        return SLOT_UNDEF
+    }
+    let entry = nd_obj(mut vm)
+    let names = ["init","before","after","settled"]
+    for i in 0u64..4u64 {
+        if op != 9875 && op != 9876u64+i { continue }
+        let cb = if op == 9875 { nd_get(mut vm,input,names[i]) } else { input }
+        if val_is_undef(cb) { continue }
+        if !ops_is_callable(vm,cb) { vm_throw_type(mut vm,"Promise hook must be callable"); return SLOT_UNDEF }
+        nd_hide(mut vm,entry,names[i],cb)
+    }
+    let _ = bi_arr_push(mut vm,list,[entry])
+    nd_closure(mut vm,"stop",9880,0,entry)
+}
+
+priv fn nvh_emit(mut vm: Vm, name: str, id: u32, parent: Slot) needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    let .Some(list) = vm.modules_loaded.lookup_str("!promiseHooks") else { return }
+    if vm.has_exception || vm.has_fatal || vm.in_promise_hook { return }
+    let len = bi_core_array_len(vm,val_as_id(list))
+    if len == 0 { return }
+    vm.in_promise_hook = true
+    let base = vm.stack.len()
+    let target = val_obj(id)
+    vm.stack.push(target)
+    let callbacks: Vec<Slot> = []
+    for i in 0u64..len {
+        let entry = bi_core_array_get(vm,val_as_id(list),i)
+        if !val_is_obj(entry) { continue }
+        let fn_slot = nd_get(mut vm,entry,name)
+        if ops_is_callable(vm,fn_slot) { callbacks.push(fn_slot) }
+    }
+    for cb in callbacks {
+        let _ = if name == "init" { nd_call(mut vm,cb,SLOT_UNDEF,[target,parent]) } else { nd_call(mut vm,cb,SLOT_UNDEF,[target]) }
+        if vm.has_exception || vm.has_fatal { break }
+    }
+    vm.stack.truncate(base)
+    vm.in_promise_hook = false
+}
+
+priv fn nvh_settled(mut vm: Vm, id: u32) needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    if vm.modules_loaded.lookup_str("!promiseHooks") is .None { return }
+    let payload = prom_payload(vm,id)
+    if payload < vm.heap.promises.len() && vm.heap.promises[payload].state != PROM_PENDING { nvh_emit(mut vm,"settled",id,SLOT_UNDEF) }
+}

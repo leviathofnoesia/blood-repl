@@ -65,6 +65,14 @@ priv fn nnet_module(mut vm: Vm, name: str) -> Slot needs { ps.Host, ps.Secrets, 
     }
     bi_core_getter(mut vm,val_as_id(p),"pending",BI_GLOBAL_FN,3025i64,0u32,0i64)
     bi_core_getter(mut vm,val_as_id(p),"readyState",BI_GLOBAL_FN,3026i64,0u32,0i64)
+    let bound = ncrypto_class(mut vm,out,"BoundSocket",3070,1)
+    nd_method(mut vm,bound,"address",3071,0)
+    nd_method(mut vm,bound,"close",3072,0)
+    nd_method(mut vm,bound,"fd",3073,0)
+    let transferred = nd_ctor(mut vm,"_TransferredBoundSocket",3074,1)
+    nd_hide(mut vm,transferred,"prototype",bound)
+    nd_set(mut vm,out,"_TransferredBoundSocket",transferred)
+    nd_method(mut vm,out,"_createServerHandle",3075,5)
     let server = nn_class(mut vm,out,"Server",3002u64,emitter)
     for m in [("listen",3050i64,0u8),("address",3051i64,0u8),("getConnections",3052i64,1u8),
         ("close",3053i64,1u8),("_finish",3054i64,0u8),("ref",3021i64,0u8),("unref",3022i64,0u8)] {
@@ -235,6 +243,7 @@ priv fn nnet_call(mut vm: Vm, op: u64, receiver: Slot, args: Vec<Slot>, ctor: bo
         return val_bool(val_is_num(ip) && val_as_num(ip) == (if op == 3004 { 4.0f64 } else { 6.0f64 }))
     }
     if op == 3041 { return nd_invoke(mut vm,receiver,"close",[]) }
+    if op >= 3070 && op <= 3076 { return nn_bound_call(mut vm,op,receiver,args) }
     if op >= 3100 { return nn_udp(mut vm,op,receiver,args) }
     if op >= 3040 { return nn_server(mut vm,op,receiver,args) }
     nn_tcp(mut vm,op,receiver,args)

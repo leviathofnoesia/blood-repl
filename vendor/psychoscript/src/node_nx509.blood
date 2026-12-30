@@ -1,0 +1,41 @@
+namespace ps
+
+priv fn nx509_call(mut vm: Vm, op: u64, receiver: Slot, args: Vec<Slot>) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    if op == 9963 { return nd_get(mut vm,receiver,"_pem") }
+    let raw = ntls_cert(mut vm,bi_core_arg(args,0))
+    if vm.has_exception { return SLOT_UNDEF }
+    vm.stack.push(raw)
+    let info = nd_host(mut vm,"x509",[raw])
+    if vm.has_exception { return SLOT_UNDEF }
+    vm.stack.push(info)
+    let api = nd_load(mut vm,"crypto")
+    let obj = vm_new_instance(mut vm,nd_get(mut vm,api,"X509Certificate"))
+    vm.stack.push(obj)
+    nd_set(mut vm,obj,"raw",raw)
+    nd_set(mut vm,obj,"subject",nd_get(mut vm,info,"0"))
+    nd_set(mut vm,obj,"issuer",nd_get(mut vm,info,"1"))
+    nd_hide(mut vm,obj,"_pem",nd_get(mut vm,info,"5"))
+    let serial = bi_typed_buf_from(mut vm,[nd_get(mut vm,info,"2")])
+    let _ = nd_invoke(mut vm,serial,"reverse",[])
+    let hex = nd_str(mut vm,"hex")
+    let text = bi_typed_buf_to_string(mut vm,serial,[hex])
+    nd_set(mut vm,obj,"serialNumber",nd_invoke(mut vm,text,"toUpperCase",[]))
+    let date = nd_global(mut vm,"Date")
+    nd_set(mut vm,obj,"validFromDate",nd_new(mut vm,date,[nd_get(mut vm,info,"3")]))
+    nd_set(mut vm,obj,"validToDate",nd_new(mut vm,date,[nd_get(mut vm,info,"4")]))
+    for item in [("fingerprint",0.0f64),("fingerprint256",1.0f64),("fingerprint512",3.0f64)] {
+        let digest = ncrypto_bytes(mut vm,val_num(item.1),raw,SLOT_UNDEF)
+        let buf = bi_typed_buf_from(mut vm,[digest])
+        let encoded = bi_typed_buf_to_string(mut vm,buf,[hex])
+        let chars = nd_text(mut vm,nd_invoke(mut vm,encoded,"toUpperCase",[]))
+        let result = ""
+        let i = 0u64
+        while i + 1u64 < chars.len() {
+            if i != 0 { result.push(":") }
+            result.push(chars[i..i+2u64])
+            i += 2u64
+        }
+        nd_set(mut vm,obj,item.0,nd_str(mut vm,result))
+    }
+    obj
+}

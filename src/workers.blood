@@ -26,6 +26,7 @@ priv struct Mailbox {
     id: u64
     incoming: MailQueue
     outgoing: MailQueue
+    thread: MailQueue
     bytes: u64
 }
 
@@ -55,6 +56,18 @@ priv fn receive_mail(mut pool: Mailboxes, id: u64, incoming: bool) -> str {
     "closed"
 }
 
+priv fn receive_thread(mut pool: Mailboxes, id: u64) -> str {
+    for i in 0..pool.mail.len() {
+        if pool.mail[i].id != id { continue }
+        let message = dequeue(mut pool.mail[i].thread)
+        pool.mail[i].bytes -= message.len()
+        return message
+    }
+    "closed"
+}
+
+priv fn lock_mode_shared(mode: str) -> bool { mode == "shared" }
+
 priv fn worker_request(name: str, args: Vec<ps.Value>, thread: u64, data: str, cwd: str, grants: Grants) -> ps.Return needs { WorkerBus } {
     if name == "worker.id" { return number_return(thread.to_f64()) }
     if name == "worker.data" { return .Value { value: string_value(data) } }
@@ -70,6 +83,25 @@ priv fn worker_request(name: str, args: Vec<ps.Value>, thread: u64, data: str, c
         return number_return(0.0)
     }
     if name == "worker.read" { return .Value { value: string_value(WorkerBus.receive_mail(key,thread != 0)) } }
+    if name == "worker.thread.read" { return .Value { value: string_value(WorkerBus.receive_thread(thread)) } }
+    if name == "worker.post" {
+        let target = number_arg(args,0).to_u64()
+        if (target == 0 && thread == 0) || !WorkerBus.post_message(target,thread,arg_text(args,1)) { return fault("Worker thread is unavailable") }
+        return number_return(1.0)
+    }
+    if name == "worker.lock.acquire" {
+        return number_return(WorkerBus.lock_acquire(arg_text(args,0),arg_text(args,1),thread).to_f64())
+    }
+    if name == "worker.lock.release" {
+        return number_return(if WorkerBus.lock_release(arg_text(args,0),number_arg(args,1).to_u64()) { 1.0 } else { 0.0 })
+    }
+    if name == "worker.lock.query" {
+        let items: Vec<ps.Value> = []
+        for item in WorkerBus.lock_query() {
+            items.push(.Object { keys: ["name","mode","held"], values: [string_value(item.name),string_value(item.mode),.Bool { value: item.held }] })
+        }
+        return array_return(move items)
+    }
     fault("Unknown worker operation")
 }
 
@@ -103,6 +135,7 @@ priv fn worker_loop() needs { WorkerBus, std.sys.Fs, std.sys.Clock, Icu, Library
         }
         let message = if result.ok { "exit" } else { "error:${result.error.message}" }
         let _ = WorkerBus.send_mail(job.id,true,message)
+        WorkerBus.release_owner(job.id)
     }
 }
 
@@ -117,7 +150,9 @@ priv fn drop_mailbox(state: std.sync.Shared<std.sync.Mutex<Mailboxes>>,id: u64) 
     })
 }
 
-priv struct Mailboxes { mail: Vec<Mailbox>, sequence: u64 }
+priv struct LockHolder { name: str, mode: str, owner: u64, token: u64 }
+priv struct LockSnapshot { name: str, mode: str, held: bool }
+priv struct Mailboxes { mail: Vec<Mailbox>, main_thread: MailQueue, main_bytes: u64, locks: Vec<LockHolder>, sequence: u64, lock_sequence: u64 }
 priv service blood_repl.WorkerBus {
     fn reset()
     fn workers() -> bool
@@ -127,20 +162,26 @@ priv service blood_repl.WorkerBus {
     fn stop(id: u64)
     fn send_mail(id: u64, outgoing: bool, message: str) -> bool
     fn receive_mail(id: u64, incoming: bool) -> str
+    fn post_message(id: u64, source: u64, message: str) -> bool
+    fn receive_thread(id: u64) -> str
+    fn lock_acquire(name: str, mode: str, owner: u64) -> u64
+    fn lock_release(name: str, token: u64) -> bool
+    fn lock_query() -> Vec<LockSnapshot>
+    fn release_owner(owner: u64)
 }
 priv layer Messages(enabled: bool, queue: std.sync.Channel<Job>): WorkerBus {
-    let state: std.sync.Shared<std.sync.Mutex<Mailboxes>> = std.sync.Shared.new_mutex<Mailboxes>(Mailboxes { mail: [], sequence: 0 })
-    fn reset() { std.sync.Shared.with_mutex<Mailboxes,()>(state, |mut pool: Mailboxes| { pool.mail = [] }) }
+    let state: std.sync.Shared<std.sync.Mutex<Mailboxes>> = std.sync.Shared.new_mutex<Mailboxes>(Mailboxes { mail: [], main_thread: MailQueue { pending: [], ready: [] }, main_bytes: 0, locks: [], sequence: 0, lock_sequence: 0 })
+    fn reset() { std.sync.Shared.with_mutex<Mailboxes,()>(state, |mut pool: Mailboxes| { pool.mail = []; pool.main_thread = MailQueue { pending: [], ready: [] }; pool.main_bytes = 0; pool.locks = [] }) }
     fn workers() -> bool { enabled }
     fn finish_workers() {
         std.sync.Channel.close(queue)
-        std.sync.Shared.with_mutex<Mailboxes,()>(state, |mut pool: Mailboxes| { pool.mail = [] })
+        std.sync.Shared.with_mutex<Mailboxes,()>(state, |mut pool: Mailboxes| { pool.mail = []; pool.main_thread = MailQueue { pending: [], ready: [] }; pool.main_bytes = 0; pool.locks = [] })
     }
     fn submit(job: Job) -> u64 {
         let id = std.sync.Shared.with_mutex<Mailboxes,u64>(state, |mut pool: Mailboxes| -> u64 {
             if pool.mail.len() >= 16 { return 0 }
             pool.sequence += 1u64
-            pool.mail.push(Mailbox { id: pool.sequence, incoming: MailQueue { pending: [], ready: [] }, outgoing: MailQueue { pending: [], ready: [] }, bytes: 0 })
+            pool.mail.push(Mailbox { id: pool.sequence, incoming: MailQueue { pending: [], ready: [] }, outgoing: MailQueue { pending: [], ready: [] }, thread: MailQueue { pending: [], ready: [] }, bytes: 0 })
             pool.sequence
         })
         if id == 0 { return 0 }
@@ -160,6 +201,15 @@ priv layer Messages(enabled: bool, queue: std.sync.Channel<Job>): WorkerBus {
             if live { return .Some(move job) }
         }
     }
+    fn release_owner(owner: u64) {
+        std.sync.Shared.with_mutex<Mailboxes,()>(state, |mut pool: Mailboxes| {
+            let i = 0u64
+            while i < pool.locks.len() {
+                if pool.locks[i].owner == owner { let _ = pool.locks.swap_remove(i) catch { std.NotFound => return } }
+                else { i += 1u64 }
+            }
+        })
+    }
     fn stop(id: u64) { drop_mailbox(state,id) }
     fn send_mail(id: u64, outgoing: bool, message: str) -> bool {
         std.sync.Shared.with_mutex<Mailboxes,bool>(state, |mut pool: Mailboxes| -> bool { send_mail(mut pool,id,outgoing,message) })
@@ -168,4 +218,64 @@ priv layer Messages(enabled: bool, queue: std.sync.Channel<Job>): WorkerBus {
         std.sync.Shared.with_mutex<Mailboxes,str>(state, |mut pool: Mailboxes| -> str { receive_mail(mut pool,id,incoming) })
     }
 
+    fn post_message(id: u64, source: u64, message: str) -> bool {
+        std.sync.Shared.with_mutex<Mailboxes,bool>(state, |mut pool: Mailboxes| -> bool {
+            let envelope = "\x00${source}\x00${message}"
+            if id == 0 {
+                if pool.main_bytes + envelope.len() > 8388608u64 { return false }
+                pool.main_bytes += envelope.len()
+                pool.main_thread.pending.push(move envelope)
+                return true
+            }
+            for i in 0..pool.mail.len() {
+                if pool.mail[i].id != id { continue }
+                if pool.mail[i].bytes + envelope.len() > 8388608u64 { return false }
+                pool.mail[i].bytes += envelope.len()
+                pool.mail[i].thread.pending.push(move envelope)
+                return true
+            }
+            false
+        })
+    }
+    fn receive_thread(id: u64) -> str {
+        if id == 0 {
+            return std.sync.Shared.with_mutex<Mailboxes,str>(state, |mut pool: Mailboxes| -> str {
+                let message = dequeue(mut pool.main_thread)
+                pool.main_bytes -= message.len()
+                message
+            })
+        }
+        std.sync.Shared.with_mutex<Mailboxes,str>(state, |mut pool: Mailboxes| -> str { receive_thread(mut pool,id) })
+    }
+    fn lock_acquire(name: str, mode: str, owner: u64) -> u64 {
+        std.sync.Shared.with_mutex<Mailboxes,u64>(state, |mut pool: Mailboxes| -> u64 {
+            let shared = lock_mode_shared(mode)
+            for i in 0..pool.locks.len() {
+                if pool.locks[i].name != name { continue }
+                if !shared || !lock_mode_shared(pool.locks[i].mode.clone()) { return 0 }
+            }
+            pool.lock_sequence += 1u64
+            let token = pool.lock_sequence
+            pool.locks.push(LockHolder { name: name.clone(), mode: mode.clone(), owner: owner, token: token })
+            token
+        })
+    }
+    fn lock_release(name: str, token: u64) -> bool {
+        std.sync.Shared.with_mutex<Mailboxes,bool>(state, |mut pool: Mailboxes| -> bool {
+            for i in 0..pool.locks.len() {
+                if pool.locks[i].name == name && pool.locks[i].token == token {
+                    let _ = pool.locks.swap_remove(i) catch { std.NotFound => return false }
+                    return true
+                }
+            }
+            false
+        })
+    }
+    fn lock_query() -> Vec<LockSnapshot> {
+        std.sync.Shared.with_mutex<Mailboxes,Vec<LockSnapshot>>(state, |mut pool: Mailboxes| -> Vec<LockSnapshot> {
+            let out: Vec<LockSnapshot> = []
+            for lock in pool.locks { out.push(LockSnapshot { name: lock.name.clone(), mode: lock.mode.clone(), held: true }) }
+            out
+        })
+    }
 }

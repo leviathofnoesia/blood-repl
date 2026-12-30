@@ -152,6 +152,10 @@ priv fn host_loop(name: str, args: Vec<ps.Value>, grants: Grants) -> ps.Return n
             }
             sent_or_failed(q,Own.send(own_proc(c"uv_udp_send"),q + Q_REQUEST,h,q + Q_BUFFER,1u32,to,callback(c"br_on_sent")))
         }
+        "loop.fd" => {
+            if load32(h + U_TYPE) != 12 && load32(h + U_TYPE) != 7 { return status_fault(-4071) }
+            number_return(os_handle(h).to_f64())
+        },
         "loop.name" => handle_name(b,number_arg(args,1) != 0.0),
         "loop.set" => set_option(b,args),
         "loop.watch" => {

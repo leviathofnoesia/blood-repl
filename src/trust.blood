@@ -1,5 +1,175 @@
 namespace blood_repl
 
+// Custom roots are copied into process memory and never installed in a
+// Windows store. Each socket gets its own exclusive chain engine snapshot.
+priv fn sch_free_defaults(config: u64) needs { std.Unsafe, Win } {
+    if config == 0 { return }
+    for i in 0u64..load32(config).to_u64() {
+        free_mem(load64(config + 8u64 + i * 16u64))
+    }
+    free_mem(config)
+}
+
+priv fn sch_clear_defaults() needs { std.Unsafe, Win } {
+    let slot = process_state() + G_TLS_DEFAULTS
+    let config = load64(slot)
+    if config != 0 { store64(slot,0u64); sch_free_defaults(config) }
+}
+
+priv fn sch_set_defaults(args: Vec<ps.Value>) -> ps.Return needs { std.Unsafe, Win } {
+    let items = args
+    if items.len() > 65535u64 { return fault("Too many custom CA certificates") }
+    let certs: Vec<Vec<u8>> = []
+    let bytes_total = 0u64
+    let total = 8u64 + items.len() * 16u64
+    if total > 67108864u64 { return fault("Custom CA certificates are too large") }
+    for item in items {
+        let .Bytes { data } = item else { return fault("Custom CA certificates must be PEM or DER bytes") }
+        if data.len() == 0 || data.len() > 16777216u64 { return fault("Invalid custom CA certificate") }
+        if data.len() > 67108864u64 - bytes_total { return fault("Custom CA certificates are too large") }
+        bytes_total += data.len()
+        let cert = Win.sch_cert(1u32,data,data.len().to_u32())
+        if cert == 0 { return fault("Invalid custom CA certificate") }
+        let _ = Win.sch_free_cert(cert)
+        certs.push(data.clone())
+    }
+    let config = alloc(total)
+    if config == 0 { return fault("Custom CA certificate allocation failed") }
+    store32(config,certs.len().to_u32())
+    for i in 0u64..certs.len() {
+        let data = certs[i].clone()
+        let copy = alloc(data.len())
+        if copy == 0 {
+            for j in 0u64..i { free_mem(load64(config + 8u64 + j * 16u64)) }
+            free_mem(config)
+            return fault("Custom CA certificate allocation failed")
+        }
+        let _ = Win.copy_in(copy,data,data.len())
+        store64(config + 8u64 + i * 16u64,copy)
+        store64(config + 16u64 + i * 16u64,data.len())
+    }
+    let slot = process_state() + G_TLS_DEFAULTS
+    let old = load64(slot)
+    store64(slot,config)
+    sch_free_defaults(old)
+    number_return(0.0)
+}
+
+priv fn sch_attach_trust(p: u64) -> bool needs { std.Unsafe, Win } {
+    let config = load64(process_state() + G_TLS_DEFAULTS)
+    if config == 0 { return true }
+    let store = Win.cert_open_store(2u64,1u32,0u64,0u32,0u64)
+    if store == 0 { return false }
+    for i in 0u64..load32(config).to_u64() {
+        let data = bytes_at(load64(config + 8u64 + i * 16u64),load64(config + 16u64 + i * 16u64))
+        let cert = Win.sch_cert(1u32,data,data.len().to_u32())
+        if cert == 0 || Win.cert_add_context(store,cert,3u32,0u64) == 0 {
+            if cert != 0 { let _ = Win.sch_free_cert(cert) }
+            let _ = Win.close_store(store,0u32)
+            return false
+        }
+        let _ = Win.sch_free_cert(cert)
+    }
+    let chain_config = alloc(88u64)
+    let chain_out = alloc(8u64)
+    if chain_config == 0 || chain_out == 0 {
+        free_mem(chain_config)
+        free_mem(chain_out)
+        let _ = Win.close_store(store,0u32)
+        return false
+    }
+    store32(chain_config,88u32)
+    // CERT_CHAIN_ENGINE_CONFIG.hExclusiveRoot on Windows x64.
+    store64(chain_config + 64u64,store)
+    let ok = Win.cert_create_chain_engine(chain_config,chain_out) != 0
+    let engine = load64(chain_out)
+    free_mem(chain_config)
+    free_mem(chain_out)
+    if !ok || engine == 0 {
+        if engine != 0 { Win.cert_free_chain_engine(engine) }
+        let _ = Win.close_store(store,0u32)
+        return false
+    }
+    store8(p + SCH_TRUST,1u8)
+    store64(p + SCH_ENGINE,engine)
+    store64(p + SCH_STORE,store)
+    true
+}
+
+priv fn sch_validate_peer(p: u64) -> bool needs { std.Unsafe, Win } {
+    let remote_out = alloc(8u64)
+    if remote_out == 0 { return false }
+    let remote_ok = Win.sch_query(p + SCH_CTX,0x53u32,remote_out) == 0
+    let remote = load64(remote_out)
+    free_mem(remote_out)
+    if !remote_ok || remote == 0 {
+        if remote != 0 { let _ = Win.sch_free_cert(remote) }
+        return false
+    }
+    defer { let _ = Win.sch_free_cert(remote) }
+
+    let chain_para = alloc(32u64)
+    let chain_out = alloc(8u64)
+    if chain_para == 0 || chain_out == 0 {
+        free_mem(chain_para)
+        free_mem(chain_out)
+        return false
+    }
+    store32(chain_para,32u32)
+    // Schannel attaches the server-supplied intermediate chain to the
+    // returned CERT_CONTEXT's hCertStore field.
+    let made = Win.cert_get_chain(load64(p + SCH_ENGINE),remote,0u64,load64(remote + 32u64),chain_para,0u32,0u64,chain_out) != 0
+    let chain = load64(chain_out)
+    free_mem(chain_para)
+    free_mem(chain_out)
+    if !made || chain == 0 {
+        if chain != 0 { Win.cert_free_chain(chain) }
+        return false
+    }
+    defer { Win.cert_free_chain(chain) }
+
+    // HTTPSPolicyCallbackData asks CryptoAPI to enforce server EKU and the
+    // exact DNS/IP name used by InitializeSecurityContext.
+    let extra = alloc(24u64)
+    let policy = alloc(16u64)
+    let status = alloc(24u64)
+    if extra == 0 || policy == 0 || status == 0 {
+        free_mem(extra)
+        free_mem(policy)
+        free_mem(status)
+        return false
+    }
+    store32(extra,24u32)
+    store32(extra + 4u64,2u32)
+    store64(extra + 16u64,load64(p + SCH_TARGET))
+    store32(policy,16u32)
+    store64(policy + 8u64,extra)
+    store32(status,24u32)
+    let verified = Win.cert_verify_chain(4u64,chain,policy,status) != 0 && load32(status + 4u64) == 0
+    free_mem(extra)
+    free_mem(policy)
+    free_mem(status)
+    verified
+}
+
+priv fn sch_default_roots() -> ps.Return needs { std.Unsafe, Win } {
+    let config = load64(process_state() + G_TLS_DEFAULTS)
+    if config == 0 { return sch_roots() }
+    let entries: Vec<ps.Value> = []
+    for i in 0u64..load32(config).to_u64() {
+        let data = load64(config + 8u64 + i * 16u64)
+        let length = load64(config + 16u64 + i * 16u64).to_u32()
+        let size = 0u32
+        if Win.pem_text(data,length,0x80000000u32,0,mut size) == 0 { return fault("Cannot size CA") }
+        let buf = alloc(size.to_u64())
+        if buf == 0 { return fault("Certificate allocation failed") }
+        defer { free_mem(buf) }
+        if Win.pem_text(data,length,0x80000000u32,buf,mut size) == 0 { return fault("Cannot encode CA") }
+        entries.push(string_value(text_at(buf,size.to_u64())))
+    }
+    array_return(move entries)
+}
+
 // Only the DER certificate is exported. CertEnumCertificatesInStore releases
 // the previous CERT_CONTEXT as enumeration advances.
 priv fn sch_roots() -> ps.Return needs { std.Unsafe, Win } {
@@ -39,4 +209,33 @@ priv fn sch_ciphers() -> ps.Return needs { std.Unsafe, Win } {
         if name.starts_with("TLS_") { entries.push(string_value(name)) }
     }
     array_return(move entries)
+}
+
+priv fn x509_name(blob: u64) -> str needs { std.Unsafe, Win } {
+    let n = Win.cert_name(1,blob,0x08000003,0,0)
+    if n == 0 { return "" }
+    let p = alloc(n.to_u64()*2u64)
+    if p == 0 { return "" }
+    defer { free_mem(p) }
+    if Win.cert_name(1,blob,0x08000003,p,n) == 0 { return "" }
+    wide_text(p)
+}
+
+priv fn x509_parse(input: ps.Value) -> ps.Return needs { std.Unsafe, Win } {
+    let .Bytes { data } = input else { return fault("Expected DER certificate") }
+    if data.len() > 16777216 { return fault("Certificate too large") }
+    let cert = Win.sch_cert(1,data,data.len().to_u32())
+    if cert == 0 { return fault("Invalid X.509 certificate") }
+    defer { let _ = Win.sch_free_cert(cert) }
+    // CERT_CONTEXT.pCertInfo points to a Windows x64 CERT_INFO.
+    let info = load64(cert+24)
+    let serial = bytes_at(load64(info+16),load32(info+8).to_u64())
+    let size = 0u32
+    if Win.pem_text(load64(cert+8),load32(cert+16),0x80000000,0,mut size) == 0 { return fault("Cannot size certificate") }
+    let pem = alloc(size.to_u64())
+    if pem == 0 { return fault("Certificate allocation failed") }
+    defer { free_mem(pem) }
+    if Win.pem_text(load64(cert+8),load32(cert+16),0x80000000,pem,mut size) == 0 { return fault("Cannot encode certificate") }
+    array_return([string_value(x509_name(info+80)),string_value(x509_name(info+48)),.Bytes { data: move serial },
+        num(load64(info+64).to_f64()/10000.0 - 11644473600000.0),num(load64(info+72).to_f64()/10000.0 - 11644473600000.0),string_value(text_at(pem,size.to_u64()))])
 }

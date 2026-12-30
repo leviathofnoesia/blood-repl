@@ -10,26 +10,142 @@ priv fn ntls_options_copy(mut vm: Vm, value: Slot) -> Slot needs { ps.Host, ps.S
     out
 }
 
+priv fn ntls_trust_error(mut vm: Vm) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    nl_error(mut vm,"ERR_NOT_SUPPORTED","Custom CA certificates on SecureContext are unsupported; use tls.setDefaultCACertificates()")
+}
+
+priv fn ntls_default_ca(mut vm: Vm, value: Slot) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    if !bi_arr_is_array(vm,value) {
+        vm_throw_type(mut vm,"The certificates argument must be an array")
+        return SLOT_UNDEF
+    }
+    let certs: Vec<Slot> = []
+    for i in 0u64..bi_core_array_len(vm,val_as_id(value)) {
+        let item = bi_core_array_get(vm,val_as_id(value),i)
+        if !val_is_str(item) && bi_typed_any_bytes(mut vm,item) is .None {
+            vm_throw_type(mut vm,"Each custom CA certificate must be a string or Buffer")
+            return SLOT_UNDEF
+        }
+        let cert = ntls_cert(mut vm,item)
+        if vm.has_exception || vm.has_fatal { return SLOT_UNDEF }
+        vm.stack.push(cert)
+        certs.push(cert)
+    }
+    let _ = nd_host(mut vm,"tls.set-default-ca",certs)
+    if vm.has_exception || vm.has_fatal { return SLOT_UNDEF }
+    SLOT_UNDEF
+}
+
 priv fn ntls_secure_context(mut vm: Vm, options: Slot) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    if val_is_obj(options) && ntls_flag(mut vm,options,"ca") { return ntls_trust_error(mut vm) }
     let context = vm_new_instance(mut vm,nd_get(mut vm,nd_load(mut vm,"tls"),"SecureContext"))
     vm.stack.push(context)
     nd_hide(mut vm,context,"_options",ntls_options_copy(mut vm,options))
     context
 }
 
+priv fn ntls_identity_host(text: str) -> str {
+    let out = std_ascii_lower(text)
+    let end = out.len()
+    while end > 0u64 && out.byte(end - 1u64) == 46u8 { end -= 1u64 }
+    out[0u64..end].clone()
+}
+
+priv fn ntls_identity_match(mut vm: Vm, host: str, candidate: str) -> bool needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    let host_ip = nn_ip_parts(host)
+    let candidate_ip = nn_ip_parts(candidate)
+    if host_ip.len() > 0u64 || candidate_ip.len() > 0u64 {
+        return host_ip.len() > 0u64 && candidate_ip.len() > 0u64 && nn_ip_compare(host_ip,candidate_ip) == 0i32
+    }
+    let h = ntls_identity_host(host)
+    let c = ntls_identity_host(candidate)
+    if c.starts_with("*.") {
+        let suffix = c[1u64..c.len()].clone()
+        if suffix.contains("*") { return false }
+        if !h.ends_with(suffix) { return false }
+        let prefix = h[0u64..h.len() - suffix.len()].clone()
+        return prefix.len() > 0u64 && !prefix.contains(".")
+    }
+    h == c
+}
+
+priv fn ntls_identity_error(mut vm: Vm, host: str, cert: Slot, reason: str) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    let err = std_make_coded_error(mut vm,"Error","Hostname/IP does not match certificate's altnames: $reason","ERR_TLS_CERT_ALTNAME_INVALID")
+    nd_set(mut vm,err,"reason",nd_str(mut vm,reason))
+    nd_set(mut vm,err,"host",nd_str(mut vm,host))
+    nd_set(mut vm,err,"cert",cert)
+    err
+}
+
+priv fn ntls_check_server_identity(mut vm: Vm, args: Vec<Slot>) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    let host_value = bi_core_arg(args,0u64)
+    let cert = bi_core_arg(args,1u64)
+    if !val_is_str(host_value) { vm_throw_type(mut vm,"Expected hostname string"); return SLOT_UNDEF }
+    let host = nd_text(mut vm,host_value)
+    let host_ip = nn_ip_parts(host)
+    let san_text = ""
+    let has_san = false
+    if val_is_obj(cert) {
+        let san = nd_get(mut vm,cert,"subjectaltname")
+        if val_is_str(san) {
+            san_text = nd_text(mut vm,san)
+            has_san = san_text.len() > 0u64
+        }
+    }
+    let saw_dns = false
+    let saw_ip = false
+    if has_san {
+        for raw in san_text.split(",") {
+            let item = std.text.trim(raw)
+            let lower = std_ascii_lower(item)
+            if lower.starts_with("dns:") {
+                saw_dns = true
+                if host_ip.len() == 0u64 && ntls_identity_match(mut vm,host,item[4u64..item.len()].clone()) { return SLOT_UNDEF }
+            } else if lower.starts_with("ip address:") {
+                saw_ip = true
+                if host_ip.len() > 0u64 && ntls_identity_match(mut vm,host,item[11u64..item.len()].clone()) { return SLOT_UNDEF }
+            }
+        }
+    } else if host_ip.len() == 0u64 && val_is_obj(cert) {
+        let subject = nd_get(mut vm,cert,"subject")
+        if val_is_obj(subject) {
+            let common = nd_get(mut vm,subject,"CN")
+            if val_is_str(common) {
+                let cn = nd_text(mut vm,common)
+                if ntls_identity_match(mut vm,host,cn) { return SLOT_UNDEF }
+                let reason = "Host: $host. is not cert's CN: $cn"
+                return ntls_identity_error(mut vm,host,cert,reason)
+            }
+        }
+    }
+    let reason = if host_ip.len() > 0u64 {
+        if saw_ip { "IP: $host is not in the cert's list: $san_text" } else { "IP: $host is not in the cert's list: " }
+    } else if saw_dns {
+        "Host: $host. is not in the cert's altnames: $san_text"
+    } else {
+        "Cert does not contain a DNS name"
+    }
+    ntls_identity_error(mut vm,host,cert,reason)
+}
+
 priv fn ntls_extra(mut vm: Vm, op: u64, receiver: Slot, args: Vec<Slot>) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
     let a = bi_core_arg(args,0u64)
+    if op == 7686 { return nd_host(mut vm,"tls.roots",[]) }
     if op == 7680 {
         if !val_is_undef(a) && nd_text(mut vm,a) != "system" && nd_text(mut vm,a) != "default" {
             return nl_error(mut vm,"ERR_NOT_SUPPORTED","Only the Windows system trust store is available")
         }
-        return nd_host(mut vm,"tls.roots",[])
+        if !val_is_undef(a) && nd_text(mut vm,a) == "system" { return nd_host(mut vm,"tls.roots",[]) }
+        return nd_host(mut vm,"tls.defaults",[])
     }
     if op == 7681 { return nd_host(mut vm,"tls.ciphers",[]) }
     if op == 7682 {
         let suites = nd_host(mut vm,"tls.ciphers",[])
         return nd_invoke(mut vm,suites,"join",[nd_str(mut vm,":")])
     }
+    if op == 7683 { return nl_list(mut vm,[]) }
+    if op == 7685 { return ntls_check_server_identity(mut vm,args) }
+    if op == 7684 { return ntls_default_ca(mut vm,a) }
     if op == 7600 { return ntls_secure_context(mut vm,a) }
     if op == 7606 {
         if ntls_flag(mut vm,receiver,"secureConnecting") { return SLOT_NULL }
@@ -102,7 +218,10 @@ priv fn ntls_module(mut vm: Vm, _name: str) -> Slot needs { ps.Host, ps.Secrets,
     nd_method(mut vm,exports,"createServer",2603u64,0u8)
     nd_method(mut vm,exports,"getCACertificates",7680,1)
     nd_method(mut vm,exports,"getCiphers",7681,0)
-    for item in [("rootCertificates",7680u64),("DEFAULT_CIPHERS",7682u64)] {
+    nd_method(mut vm,exports,"getCertificateCompressionAlgorithms",7683,0)
+    nd_method(mut vm,exports,"checkServerIdentity",7685,2)
+    nd_method(mut vm,exports,"setDefaultCACertificates",7684,1)
+    for item in [("rootCertificates",7686u64),("DEFAULT_CIPHERS",7682u64)] {
         let getter = nd_func(mut vm,item.0,item.1,0)
         let pair = heap_alloc_accessor(mut vm.heap,getter,SLOT_UNDEF)
         let key = str_intern(mut vm.strs,item.0)

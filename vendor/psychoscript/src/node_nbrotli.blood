@@ -1,0 +1,284 @@
+namespace ps
+
+// RFC 7932's trivial compressor.  It is deliberately uncompressed, but the
+// bytes are a valid Brotli stream and can be consumed by any Brotli decoder.
+priv const NBROTLI_LIMIT: u64 = 64u64 * 1024u64 * 1024u64
+
+priv struct NbBitReader {
+    bytes: Vec<u8>
+    bit: u64
+}
+
+priv fn nbrotli_bits(mut reader: NbBitReader, count: u64) -> Option<u64> {
+    if count > 32u64 || reader.bit + count > reader.bytes.len() * 8u64 { return .None }
+    let value = 0u64
+    for i in 0u64..count {
+        let at = reader.bit + i
+        let byte = reader.bytes[at / 8u64]
+        value = value | (((byte.to_u64() >> (at % 8u64)) & 1u64) << i)
+    }
+    reader.bit += count
+    .Some(value)
+}
+
+priv fn nbrotli_align(mut reader: NbBitReader) -> bool {
+    let count = (8u64 - (reader.bit % 8u64)) % 8u64
+    if count == 0u64 { return true }
+    let .Some(bits) = nbrotli_bits(mut reader,count) else { return false }
+    bits == 0u64
+}
+
+priv fn nbrotli_window(mut reader: NbBitReader) -> Option<u64> {
+    let .Some(first) = nbrotli_bits(mut reader,1u64) else { return .None }
+    if first == 0u64 { return .Some(16u64) }
+    let .Some(next) = nbrotli_bits(mut reader,3u64) else { return .None }
+    if next == 0u64 {
+        let .Some(extra) = nbrotli_bits(mut reader,3u64) else { return .None }
+        return if extra == 0u64 { .Some(17u64) } else { .None }
+    }
+    if next == 1u64 { return .Some(18u64) }
+    if next == 2u64 { return .Some(19u64) }
+    if next == 3u64 { return .Some(20u64) }
+    if next == 4u64 { return .Some(21u64) }
+    if next == 5u64 { return .Some(22u64) }
+    if next == 6u64 { return .Some(23u64) }
+    .Some(24u64)
+}
+
+priv fn nbrotli_decode(move raw: Vec<u8>, limit: u64) -> Result<Vec<u8>, str> {
+    if raw.len() == 0u64 { return .Err("Brotli input is empty") }
+    let reader = NbBitReader { bytes: move raw, bit: 0u64 }
+    if nbrotli_window(mut reader) is .None { return .Err("Invalid Brotli window bits") }
+    let out: Vec<u8> = []
+    loop {
+        let .Some(last) = nbrotli_bits(mut reader,1u64) else { return .Err("Truncated Brotli meta-block") }
+        if last != 0u64 {
+            let .Some(empty) = nbrotli_bits(mut reader,1u64) else { return .Err("Truncated Brotli end marker") }
+            if empty != 0u64 {
+                if reader.bit % 8u64 != 0u64 && !nbrotli_align(mut reader) { return .Err("Invalid Brotli padding") }
+                return .Ok(out)
+            }
+        }
+        let .Some(nibble_code) = nbrotli_bits(mut reader,2u64) else { return .Err("Truncated Brotli meta-block length") }
+        if nibble_code == 3u64 {
+            let .Some(reserved) = nbrotli_bits(mut reader,1u64) else { return .Err("Truncated Brotli metadata block") }
+            if reserved != 0u64 { return .Err("Invalid Brotli metadata block") }
+            let .Some(size_bytes) = nbrotli_bits(mut reader,2u64) else { return .Err("Truncated Brotli metadata length") }
+            let metadata_len = if size_bytes == 0u64 { 0u64 } else {
+                let value = 0u64
+                for i in 0u64..size_bytes {
+                    let .Some(byte) = nbrotli_bits(mut reader,8u64) else { return .Err("Truncated Brotli metadata length") }
+                    value = value | (byte << (i * 8u64))
+                }
+                value + 1u64
+            }
+            if !nbrotli_align(mut reader) { return .Err("Invalid Brotli metadata padding") }
+            let at = reader.bit / 8u64
+            if at + metadata_len > reader.bytes.len() { return .Err("Truncated Brotli metadata") }
+            reader.bit += metadata_len * 8u64
+            continue
+        }
+        let nibbles = nibble_code + 4u64
+        let length_minus_one = 0u64
+        for i in 0u64..nibbles {
+            let .Some(nibble) = nbrotli_bits(mut reader,4u64) else { return .Err("Truncated Brotli meta-block length") }
+            if i + 1u64 == nibbles && nibbles > 4u64 && nibble == 0u64 { return .Err("Invalid Brotli meta-block length") }
+            length_minus_one = length_minus_one | (nibble << (i * 4u64))
+        }
+        let length = length_minus_one + 1u64
+        if length > limit || out.len() + length > limit { return .Err("Brotli output exceeds the configured limit") }
+        if last == 0u64 {
+            let .Some(uncompressed) = nbrotli_bits(mut reader,1u64) else { return .Err("Truncated Brotli meta-block") }
+            if uncompressed == 0u64 { return .Err("Compressed Brotli meta-blocks are unsupported") }
+        } else { return .Err("Compressed final Brotli meta-blocks are unsupported") }
+        if !nbrotli_align(mut reader) { return .Err("Invalid Brotli meta-block padding") }
+        let at = reader.bit / 8u64
+        if at + length > reader.bytes.len() { return .Err("Truncated Brotli uncompressed meta-block") }
+        for i in 0u64..length { out.push(reader.bytes[at + i]) }
+        reader.bit += length * 8u64
+    }
+}
+
+priv fn nbrotli_encode(raw: Vec<u8>) -> Vec<u8> {
+    if raw.len() == 0u64 { return [6u8] }
+    let out: Vec<u8> = [12u8]
+    let at = 0u64
+    while at + 65535u64 < raw.len() {
+        out.push(248u8)
+        out.push(255u8)
+        out.push(15u8)
+        for i in 0u64..65536u64 { out.push(raw[at + i]) }
+        at += 65536u64
+    }
+    if at < raw.len() {
+        let rest = raw.len() - at
+        let r = rest - 1u64
+        out.push(((r & 31u64) << 3u64).to_u8())
+        out.push((r >> 5u64).to_u8())
+        out.push((8u64 + (r >> 13u64)).to_u8())
+        for i in 0u64..rest { out.push(raw[at + i]) }
+    }
+    out.push(3u8)
+    out
+}
+
+priv fn nbrotli_option(mut vm: Vm, options: Slot, name: str) -> Slot
+    needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    if val_is_nullish(options) || !val_is_obj(options) { return SLOT_UNDEF }
+    nd_get(mut vm,options,name)
+}
+
+priv fn nbrotli_validate_options(mut vm: Vm, options: Slot) -> u64
+    needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    let opts = if val_is_undef(options) || val_is_null(options) { nd_obj(mut vm) } else { options }
+    if !val_is_obj(opts) { vm_throw_type(mut vm,"Brotli options must be an object"); return 0u64 }
+    let max = nbrotli_option(mut vm,opts,"maxOutputLength")
+    let limit = if val_is_nullish(max) { NBROTLI_LIMIT } else if val_is_num(max) {
+        let value = val_as_num(max)
+        if value < 1.0 || value > NBROTLI_LIMIT.to_f64() || value.trunc() != value {
+            vm_throw_range(mut vm,"maxOutputLength must be an integer from 1 to 67108864")
+            return 0u64
+        }
+        value.to_u64()
+    } else { vm_throw_type(mut vm,"maxOutputLength must be a number"); return 0u64 }
+    let params = nbrotli_option(mut vm,opts,"params")
+    if !val_is_nullish(params) {
+        if !val_is_obj(params) { vm_throw_type(mut vm,"Brotli params must be an object"); return 0u64 }
+        if ops_own_keys_canonical(vm,val_as_id(params),false,false).len() != 0u64 {
+            let err = nzlib_error(mut vm,"Error","ERR_FEATURE_UNAVAILABLE","Brotli parameters are unsupported by the uncompressed codec")
+            vm_throw(mut vm,err)
+            return 0u64
+        }
+    }
+    if !val_is_nullish(nbrotli_option(mut vm,opts,"dictionary")) {
+        let err = nzlib_error(mut vm,"Error","ERR_FEATURE_UNAVAILABLE","Brotli dictionaries are unsupported")
+        vm_throw(mut vm,err)
+        return 0u64
+    }
+    limit
+}
+
+priv fn nbrotli_codec(mut vm: Vm, decode: bool, data: Slot, options: Slot) -> Slot
+    needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    let bytes = nzlib_bytes(mut vm,data)
+    if vm.has_exception { return SLOT_UNDEF }
+    let raw = bi_typed_input_bytes(vm,bytes) ?? []
+    if raw.len() > NBROTLI_LIMIT { vm_throw_range(mut vm,"Brotli input exceeds the 64 MiB limit"); return SLOT_UNDEF }
+    let limit = nbrotli_validate_options(mut vm,options)
+    if vm.has_exception { return SLOT_UNDEF }
+    let result: Result<Vec<u8>,str> = if decode { nbrotli_decode(move raw,limit) } else { .Ok(nbrotli_encode(raw)) }
+    let output = match result { .Ok(value) => value, .Err(message) => {
+        let err = nzlib_error(mut vm,"Error","ERR_BROTLI_INVALID_PARAM",message)
+        vm_throw(mut vm,err)
+        return SLOT_UNDEF
+    } }
+    let buffer = nd_global(mut vm,"Buffer")
+    nd_invoke(mut vm,buffer,"from",[nzzip_buf(mut vm,move output)])
+}
+
+priv fn nbrotli_callback(mut vm: Vm, cb: Slot, value: Slot) -> Slot
+    needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    if vm.has_exception {
+        let err = nzlib_take_error(mut vm)
+        let _ = nd_call(mut vm,cb,SLOT_UNDEF,[err])
+    } else { let _ = nd_call(mut vm,cb,SLOT_UNDEF,[SLOT_NULL,value]) }
+    SLOT_UNDEF
+}
+
+priv fn nbrotli_stream(mut vm: Vm, class_name: str, options: Slot) -> Slot
+    needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    let api = nd_load(mut vm,"zlib")
+    let class_fn = nd_get(mut vm,api,class_name)
+    let stream = nd_load(mut vm,"stream")
+    let transform = nd_get(mut vm,stream,"Transform")
+    let instance = vm_new_instance(mut vm,class_fn)
+    vm.stack.push(instance)
+    let opts = if val_is_undef(options) { nd_obj(mut vm) } else { options }
+    let _ = nd_call(mut vm,transform,instance,[opts])
+    if vm.has_exception { return SLOT_UNDEF }
+    nd_set(mut vm,instance,"_options",opts)
+    nd_set(mut vm,instance,"bytesWritten",val_num(0.0))
+    nd_set(mut vm,instance,"_parts",val_obj(bi_core_new_array(mut vm)))
+    instance
+}
+
+priv fn nbrotli_module(mut vm: Vm, api: Slot) needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    nd_method(mut vm,api,"brotliCompressSync",8400u64,2u8)
+    nd_method(mut vm,api,"brotliDecompressSync",8401u64,2u8)
+    nd_method(mut vm,api,"brotliCompress",8410u64,3u8)
+    nd_method(mut vm,api,"brotliDecompress",8411u64,3u8)
+    for item in [("BrotliCompress",8430u64,8460u64),("BrotliDecompress",8431u64,8461u64)] {
+        let ctor = nd_ctor(mut vm,item.0,item.1,0u8)
+        let proto = nd_obj(mut vm)
+        let stream = nd_load(mut vm,"stream")
+        let transform = nd_get(mut vm,stream,"Transform")
+        let parent = nd_get(mut vm,transform,"prototype")
+        vm.heap.objs[val_as_id(ctor)].proto = val_as_id(transform).to_i32()
+        vm.heap.objs[val_as_id(proto)].proto = val_as_id(parent).to_i32()
+        nd_hide(mut vm,ctor,"prototype",proto)
+        nd_hide(mut vm,proto,"constructor",ctor)
+        bi_core_method(mut vm,val_as_id(proto),"_transform",BI_GLOBAL_FN,8450i64 + (item.2 - 8460u64).to_i64(),3u8)
+        bi_core_method(mut vm,val_as_id(proto),"_flush",BI_GLOBAL_FN,item.2.to_i64(),1u8)
+        bi_core_method(mut vm,val_as_id(proto),"close",BI_GLOBAL_FN,8462i64,1u8)
+        nd_set(mut vm,api,item.0,ctor)
+    }
+    nd_method(mut vm,api,"createBrotliCompress",8440u64,1u8)
+    nd_method(mut vm,api,"createBrotliDecompress",8441u64,1u8)
+}
+
+priv fn nbrotli_call(mut vm: Vm, op: u64, receiver: Slot, args: Vec<Slot>, ctor: bool) -> Slot
+    needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    let first = bi_core_arg(args,0u64)
+    let second = bi_core_arg(args,1u64)
+    let cb = bi_core_arg(args,2u64)
+    if op == 8400u64 || op == 8401u64 { return nbrotli_codec(mut vm,op == 8401u64,first,second) }
+    if op == 8410u64 || op == 8411u64 {
+        if ops_is_callable(vm,second) { cb = second; second = SLOT_UNDEF }
+        let need = nd_internal(mut vm,"need")
+        let _ = nd_invoke(mut vm,need,"fn",[cb,nd_str(mut vm,"callback")])
+        if vm.has_exception { return SLOT_UNDEF }
+        let later = nd_global(mut vm,"setImmediate")
+        let run = nd_func(mut vm,"",8420u64 + (op - 8410u64),3u8)
+        let _ = nd_call(mut vm,later,SLOT_UNDEF,[run,first,second,cb])
+        return SLOT_UNDEF
+    }
+    if op == 8420u64 || op == 8421u64 {
+        let result = nbrotli_codec(mut vm,op == 8421u64,first,second)
+        return nbrotli_callback(mut vm,cb,result)
+    }
+    if op == 8430u64 || op == 8431u64 {
+        if !ctor { vm_throw_type(mut vm,"Brotli constructors require new"); return SLOT_UNDEF }
+        return nbrotli_stream(mut vm,if op == 8430u64 { "BrotliCompress" } else { "BrotliDecompress" },first)
+    }
+    if op == 8440u64 || op == 8441u64 {
+        let api = nd_load(mut vm,"zlib")
+        let class_fn = nd_get(mut vm,api,if op == 8440u64 { "BrotliCompress" } else { "BrotliDecompress" })
+        return nd_new(mut vm,class_fn,[first])
+    }
+    if op == 8462u64 {
+        if ops_truthy(vm,first) { let _ = nd_invoke(mut vm,receiver,"once",[nd_str(mut vm,"close"),first]) }
+        let _ = nd_invoke(mut vm,receiver,"destroy",[])
+        return SLOT_UNDEF
+    }
+    if op == 8450u64 || op == 8451u64 {
+        let parts = nd_get(mut vm,receiver,"_parts")
+        let size = nd_get(mut vm,first,"length")
+        let total = val_as_num(nd_get(mut vm,receiver,"bytesWritten")) + val_as_num(size)
+        nd_set(mut vm,receiver,"bytesWritten",val_num(total))
+        if total > NBROTLI_LIMIT.to_f64() { let err = nzlib_error(mut vm,"RangeError","ERR_BUFFER_TOO_LARGE","Brotli is limited to 64 MiB"); let _ = nd_call(mut vm,cb,SLOT_UNDEF,[err]); return SLOT_UNDEF }
+        let buffer = nd_global(mut vm,"Buffer")
+        let chunk = nd_invoke(mut vm,buffer,"from",[first])
+        let _ = nd_invoke(mut vm,parts,"push",[chunk])
+        let _ = nd_call(mut vm,cb,SLOT_UNDEF,[])
+        return SLOT_UNDEF
+    }
+    if op == 8460u64 || op == 8461u64 {
+        let parts = nd_get(mut vm,receiver,"_parts")
+        let data = nd_invoke(mut vm,nd_global(mut vm,"Buffer"),"concat",[parts])
+        if vm.has_exception { return nbrotli_callback(mut vm,first,SLOT_UNDEF) }
+        let result = nbrotli_codec(mut vm,op == 8461u64,data,nd_get(mut vm,receiver,"_options"))
+        if !vm.has_exception { nd_set(mut vm,receiver,"_parts",val_obj(bi_core_new_array(mut vm))) }
+        return nbrotli_callback(mut vm,first,result)
+    }
+    SLOT_UNDEF
+}

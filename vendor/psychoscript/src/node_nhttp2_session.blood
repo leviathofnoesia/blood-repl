@@ -1,0 +1,243 @@
+namespace ps
+
+priv fn n2_stream_new(mut vm: Vm, session: Slot, sid: u64, server: bool) -> Slot
+    needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    let events = nd_load(mut vm,"events")
+    let emitter = nd_get(mut vm,events,"EventEmitter")
+    let stream = nd_new(mut vm,emitter,[])
+    nd_set(mut vm,stream,"session",session)
+    nd_set(mut vm,stream,"stream",stream)
+    nd_set(mut vm,stream,"id",val_num(sid.to_f64()))
+    nd_set(mut vm,stream,"_id",val_num(sid.to_f64()))
+    nd_set(mut vm,stream,"_server",val_bool(server))
+    nd_set(mut vm,stream,"_headersSent",SLOT_FALSE)
+    nd_set(mut vm,stream,"_ended",SLOT_FALSE)
+    nd_set(mut vm,stream,"readable",SLOT_TRUE)
+    nd_set(mut vm,stream,"writable",SLOT_TRUE)
+    nd_method(mut vm,stream,"write",10140u64,3u8)
+    nd_method(mut vm,stream,"end",10141u64,2u8)
+    nd_method(mut vm,stream,"respond",10142u64,2u8)
+    nd_method(mut vm,stream,"close",10144u64,1u8)
+    nd_method(mut vm,stream,"additionalHeaders",10146u64,1u8)
+    nd_method(mut vm,stream,"sendTrailers",10147u64,1u8)
+    nd_method(mut vm,stream,"setTimeout",10148u64,2u8)
+    nd_method(mut vm,stream,"setEncoding",10149u64,1u8)
+    stream
+}
+
+priv fn n2_response_new(mut vm: Vm, stream: Slot) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    let events = nd_load(mut vm,"events")
+    let emitter = nd_get(mut vm,events,"EventEmitter")
+    let response = nd_new(mut vm,emitter,[])
+    nd_set(mut vm,response,"stream",stream)
+    nd_set(mut vm,response,"headersSent",SLOT_FALSE)
+    nd_set(mut vm,response,"statusCode",val_num(200.0))
+    let headers = nd_obj(mut vm)
+    nd_set(mut vm,headers,":status",val_num(200.0))
+    nd_hide(mut vm,response,"_headers",headers)
+    nd_method(mut vm,response,"writeHead",10150u64,2u8)
+    nd_method(mut vm,response,"setHeader",10151u64,2u8)
+    nd_method(mut vm,response,"write",10140u64,3u8)
+    nd_method(mut vm,response,"end",10141u64,2u8)
+    nd_method(mut vm,response,"addTrailers",10147u64,1u8)
+    response
+}
+
+priv fn n2_session_new(mut vm: Vm, options: Slot, server: bool) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    let events = nd_load(mut vm,"events")
+    let emitter = nd_get(mut vm,events,"EventEmitter")
+    let session = nd_new(mut vm,emitter,[])
+    let streams = n2_obj(mut vm)
+    let blocks = n2_obj(mut vm)
+    nd_set(mut vm,session,"_streams",streams)
+    nd_set(mut vm,session,"_headerBlocks",blocks)
+    nd_set(mut vm,session,"_buffer",n2_buf_empty(mut vm))
+    nd_set(mut vm,session,"_nextId",val_num(if server { 2.0 } else { 1.0 }))
+    nd_set(mut vm,session,"_server",val_bool(server))
+    nd_set(mut vm,session,"secure",SLOT_FALSE)
+    nd_set(mut vm,session,"authority",SLOT_UNDEF)
+    if val_is_obj(options) {
+        let secure = nd_get(mut vm,options,"secure")
+        if ops_truthy(vm,secure) { nd_set(mut vm,session,"secure",secure) }
+        let authority = nd_get(mut vm,options,"authority")
+        if ops_truthy(vm,authority) { nd_set(mut vm,session,"authority",authority) }
+    }
+    nd_method(mut vm,session,"request",10120u64,2u8)
+    nd_method(mut vm,session,"close",10121u64,2u8)
+    nd_method(mut vm,session,"destroy",10122u64,2u8)
+    nd_method(mut vm,session,"ping",10123u64,2u8)
+    nd_method(mut vm,session,"settings",10124u64,1u8)
+    nd_method(mut vm,session,"goaway",10125u64,3u8)
+    nd_method(mut vm,session,"setTimeout",10127u64,2u8)
+    nd_method(mut vm,session,"ref",10128u64,0u8)
+    nd_method(mut vm,session,"unref",10129u64,0u8)
+    session
+}
+
+priv fn n2_emit(mut vm: Vm, target: Slot, name: str, args: Vec<Slot>) -> Slot
+    needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    let values: Vec<Slot> = [nd_str(mut vm,name)]
+    for arg in args { values.push(arg) }
+    nd_invoke(mut vm,target,"emit",values)
+}
+
+priv fn n2_store_stream(mut vm: Vm, session: Slot, stream: Slot, sid: u64) needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    let streams = nd_get(mut vm,session,"_streams")
+    nd_set(mut vm,streams,"$sid",stream)
+}
+
+priv fn n2_find_stream(mut vm: Vm, session: Slot, sid: u64) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    nd_get(mut vm,nd_get(mut vm,session,"_streams"),"$sid")
+}
+
+priv fn n2_write_headers(mut vm: Vm, session: Slot, stream: Slot, headers: Slot, end: bool)
+    needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    let payload = n2_hpack_encode(mut vm,headers)
+    n2_write_frame(mut vm,session,1u64,if end { 5u64 } else { 4u64 },val_as_num(nd_get(mut vm,stream,"_id")).to_u64(),move payload)
+    nd_set(mut vm,stream,"_headersSent",SLOT_TRUE)
+}
+
+priv fn n2_write_data(mut vm: Vm, stream: Slot, data: Slot, end: bool)
+    needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    let .Some(bytes) = bi_typed_input_bytes(vm,data) else { return }
+    let session = nd_get(mut vm,stream,"session")
+    n2_write_frame(mut vm,session,0u64,if end { 1u64 } else { 0u64 },val_as_num(nd_get(mut vm,stream,"_id")).to_u64(),move bytes)
+}
+
+priv fn n2_accept_headers(mut vm: Vm, session: Slot, sid: u64, payload: Slot, flags: u64)
+    needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    let block = nd_get(mut vm,session,"_headerBlocks")
+    let old = nd_get(mut vm,block,"$sid")
+    let full = if val_is_obj(old) {
+        let buffer = nd_global(mut vm,"Buffer")
+        nd_invoke(mut vm,buffer,"concat",[n2_arr(mut vm,[old,payload])])
+    } else { payload }
+    if (flags & 4u64) == 0 { nd_set(mut vm,block,"$sid",full); return }
+    nd_set(mut vm,block,"$sid",SLOT_UNDEF)
+    let headers = n2_hpack_decode(mut vm,full)
+    if vm.has_exception || vm.has_fatal { return }
+    let server = ops_truthy(vm,nd_get(mut vm,session,"_server"))
+    let stream = n2_find_stream(mut vm,session,sid)
+    let item = if val_is_obj(stream) { stream } else {
+        let created = n2_stream_new(mut vm,session,sid,server)
+        n2_store_stream(mut vm,session,created,sid)
+        created
+    }
+    nd_set(mut vm,item,"headers",headers)
+    if server {
+        let method = nd_get(mut vm,headers,":method")
+        let path = nd_get(mut vm,headers,":path")
+        nd_set(mut vm,item,"method",method)
+        nd_set(mut vm,item,"url",path)
+        let response = n2_response_new(mut vm,item)
+        nd_set(mut vm,item,"response",response)
+        let server_obj = nd_get(mut vm,session,"server")
+        if val_is_obj(server_obj) { let _ = n2_emit(mut vm,server_obj,"stream",[item,headers]) }
+        if val_is_obj(server_obj) { let _ = n2_emit(mut vm,server_obj,"request",[item,response]) }
+        let _ = n2_emit(mut vm,session,"stream",[item,headers])
+    } else {
+        let _ = n2_emit(mut vm,item,"response",[headers])
+        let _ = n2_emit(mut vm,session,"stream",[item,headers])
+    }
+    if (flags & 1u64) != 0 { nd_set(mut vm,item,"_ended",SLOT_TRUE); let _ = n2_emit(mut vm,item,"end",[]) }
+}
+
+priv fn n2_process_frame(mut vm: Vm, session: Slot, typ: u64, flags: u64, sid: u64, payload: Slot)
+    needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    if typ == 1u64 || typ == 9u64 {
+        n2_accept_headers(mut vm,session,sid,payload,flags)
+        return
+    }
+    if typ == 4u64 {
+        if sid != 0 { return }
+        if (flags & 1u64) == 0 {
+            let .Some(bytes) = bi_typed_input_bytes(vm,payload) else { return }
+            let settings = n2_obj(mut vm)
+            let i = 0u64
+            while i + 6u64 <= bytes.len() {
+                let id = bytes[i].to_u64() * 256u64 + bytes[i+1u64].to_u64()
+                let value = (bytes[i+2u64].to_u64() << 24u64) + (bytes[i+3u64].to_u64() << 16u64) +
+                    (bytes[i+4u64].to_u64() << 8u64) + bytes[i+5u64].to_u64()
+                if id == 1 { nd_set(mut vm,settings,"headerTableSize",val_num(value.to_f64())) }
+                else if id == 2 { nd_set(mut vm,settings,"enablePush",val_bool(value != 0)) }
+                else if id == 3 { nd_set(mut vm,settings,"maxConcurrentStreams",val_num(value.to_f64())) }
+                else if id == 4 { nd_set(mut vm,settings,"initialWindowSize",val_num(value.to_f64())) }
+                else if id == 5 { nd_set(mut vm,settings,"maxFrameSize",val_num(value.to_f64())) }
+                else if id == 6 { nd_set(mut vm,settings,"maxHeaderListSize",val_num(value.to_f64())) }
+                i += 6u64
+            }
+            let _ = n2_emit(mut vm,session,"remoteSettings",[settings])
+            n2_write_frame(mut vm,session,4u64,1u64,0u64,[])
+        }
+        return
+    }
+    if typ == 0u64 {
+        let stream = n2_find_stream(mut vm,session,sid)
+        if val_is_obj(stream) {
+            let encoding = nd_get(mut vm,stream,"_encoding")
+            let data = if val_is_str(encoding) { bi_typed_buf_to_string(mut vm,payload,[encoding]) } else { payload }
+            let _ = n2_emit(mut vm,stream,"data",[data])
+            if (flags & 1u64) != 0 { nd_set(mut vm,stream,"_ended",SLOT_TRUE); let _ = n2_emit(mut vm,stream,"end",[]) }
+        }
+        return
+    }
+    if typ == 6u64 {
+        if sid != 0 { return }
+        if (flags & 1u64) == 0 { let .Some(bytes) = bi_typed_input_bytes(vm,payload) else { return }; n2_write_frame(mut vm,session,6u64,1u64,0u64,move bytes) }
+        let _ = n2_emit(mut vm,session,"ping",[payload])
+        return
+    }
+    if typ == 3u64 {
+        let stream = n2_find_stream(mut vm,session,sid)
+        if val_is_obj(stream) { let _ = n2_emit(mut vm,stream,"error",[n2_obj(mut vm)]); let _ = n2_emit(mut vm,stream,"close",[]) }
+        return
+    }
+    if typ == 7u64 {
+        let error = n2_obj(mut vm)
+        if bi_typed_input_bytes(vm,payload) is .Some(bytes) {
+            if bytes.len() >= 8 {
+                nd_set(mut vm,error,"lastStreamID",val_num(n2_get31(bytes,0u64).to_f64()))
+                let code = (bytes[4u64].to_u64() << 24u64) + (bytes[5u64].to_u64() << 16u64) + (bytes[6u64].to_u64() << 8u64) + bytes[7u64].to_u64()
+                nd_set(mut vm,error,"errorCode",val_num(code.to_f64()))
+            }
+        }
+        let _ = n2_emit(mut vm,session,"goaway",[error])
+        return
+    }
+    if typ == 8u64 {
+        let _ = n2_emit(mut vm,session,"windowUpdate",[val_num(sid.to_f64())])
+        return
+    }
+    let _ = n2_emit(mut vm,session,"unknownFrame",[val_num(typ.to_f64()),val_num(sid.to_f64()),payload])
+}
+
+priv fn n2_process(mut vm: Vm, session: Slot, data: Slot) needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    let old = nd_get(mut vm,session,"_buffer")
+    let buffer = nd_global(mut vm,"Buffer")
+    let joined = nd_invoke(mut vm,buffer,"concat",[n2_arr(mut vm,[old,data])])
+    let raw_opt = bi_typed_input_bytes(vm,joined)
+    let .Some(raw) = raw_opt else { return }
+    let server = ops_truthy(vm,nd_get(mut vm,session,"_server"))
+    let start = 0u64
+    if server && !ops_truthy(vm,nd_get(mut vm,session,"_preface")) {
+        if raw.len() < N2_PREFACE.len() { nd_set(mut vm,session,"_buffer",joined); return }
+        let expected = std.bytes.of_str(N2_PREFACE)
+        let ok = true
+        for i in 0u64..expected.len() { if raw[i] != expected[i] { ok = false; break } }
+        if !ok { let _ = n2_emit(mut vm,session,"error",[nd_str(mut vm,"Invalid HTTP/2 connection preface")]); return }
+        nd_set(mut vm,session,"_preface",SLOT_TRUE)
+        start = expected.len()
+    }
+    let at = start
+    while at + 9u64 <= raw.len() {
+        let length = n2_get24(raw,at)
+        if at + 9u64 + length > raw.len() { break }
+        let typ = raw[at+3u64].to_u64()
+        let flags = raw[at+4u64].to_u64()
+        let sid = n2_get31(raw,at+5u64)
+        let payload = nd_invoke(mut vm,joined,"subarray",[val_num((at+9u64).to_f64()),val_num((at+9u64+length).to_f64())])
+        n2_process_frame(mut vm,session,typ,flags,sid,payload)
+        at += 9u64 + length
+    }
+    nd_set(mut vm,session,"_buffer",nd_invoke(mut vm,joined,"subarray",[val_num(at.to_f64())]))
+}

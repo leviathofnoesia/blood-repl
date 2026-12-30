@@ -1,0 +1,221 @@
+namespace blood_repl
+
+priv const ECDH_GENERATE: u64 = 1u64
+priv const ECDH_SECRET: u64 = 2u64
+priv const ECDH_PUBLIC_FROM_PRIVATE: u64 = 3u64
+priv const ECDH_VALIDATE_PUBLIC: u64 = 4u64
+priv const ECDH_CURVES: u64 = 5u64
+
+priv struct EcdhCurve {
+    name: str
+    algorithm: str
+    bytes: u64
+    public_magic: u32
+    private_magic: u32
+}
+
+priv fn ecdh_curve(name: str) -> Option<EcdhCurve> {
+    let lower: Vec<u8> = []
+    for i in 0u64..name.len() {
+        let c = name.byte(i)
+        lower.push(if c >= 65u8 && c <= 90u8 { c + 32u8 } else { c })
+    }
+    let text = std.text.from_utf8_lossy(lower.view_of())
+    if text == "p-256" || text == "p256" || text == "prime256v1" || text == "secp256r1" {
+        return .Some(EcdhCurve { name: "prime256v1", algorithm: "ECDH_P256", bytes: 32u64, public_magic: 0x314b4345u32, private_magic: 0x324b4345u32 })
+    }
+    if text == "p-384" || text == "p384" || text == "secp384r1" {
+        return .Some(EcdhCurve { name: "secp384r1", algorithm: "ECDH_P384", bytes: 48u64, public_magic: 0x334b4345u32, private_magic: 0x344b4345u32 })
+    }
+    if text == "p-521" || text == "p521" || text == "secp521r1" {
+        return .Some(EcdhCurve { name: "secp521r1", algorithm: "ECDH_P521", bytes: 66u64, public_magic: 0x354b4345u32, private_magic: 0x364b4345u32 })
+    }
+    .None
+}
+
+priv fn ecdh_u32(bytes: [u8], at: u64) -> u32 {
+    bytes[at].to_u32() | (bytes[at + 1u64].to_u32() << 8u32) | (bytes[at + 2u64].to_u32() << 16u32) | (bytes[at + 3u64].to_u32() << 24u32)
+}
+
+priv fn ecdh_put_u32(mut bytes: Vec<u8>, at: u64, value: u32) {
+    bytes[at] = (value & 255u32).to_u8()
+    bytes[at + 1u64] = ((value >> 8u32) & 255u32).to_u8()
+    bytes[at + 2u64] = ((value >> 16u32) & 255u32).to_u8()
+    bytes[at + 3u64] = ((value >> 24u32) & 255u32).to_u8()
+}
+
+priv fn ecdh_blob_type() -> Vec<u16> { std.sys.utf8_to_utf16_nul("ECCPUBLICBLOB") }
+priv fn ecdh_private_blob_type() -> Vec<u16> { std.sys.utf8_to_utf16_nul("ECCPRIVATEBLOB") }
+priv fn ecdh_raw_kdf() -> Vec<u16> { std.sys.utf8_to_utf16_nul("TRUNCATE") }
+
+priv fn ecdh_make_public(curve: EcdhCurve, raw: [u8]) -> Option<Vec<u8>> {
+    let expected = 1u64 + 2u64 * curve.bytes
+    if raw.len() != expected || raw[0u64] != 4u8 { return .None }
+    let blob: Vec<u8> = Vec.filled(8u64 + 2u64 * curve.bytes,0u8)
+    ecdh_put_u32(mut blob,0u64,curve.public_magic)
+    ecdh_put_u32(mut blob,4u64,curve.bytes.to_u32())
+    for i in 0u64..(2u64 * curve.bytes) { blob[8u64 + i] = raw[1u64 + i] }
+    .Some(blob)
+}
+
+priv fn ecdh_make_private(curve: EcdhCurve, raw: [u8], public: [u8]) -> Option<Vec<u8>> {
+    let size = 8u64 + 3u64 * curve.bytes
+    if raw.len() == size && ecdh_u32(raw,0u64) == curve.private_magic && ecdh_u32(raw,4u64) == curve.bytes.to_u32() {
+        let copy: Vec<u8> = []
+        for byte in raw { copy.push(byte) }
+        return .Some(move copy)
+    }
+    if raw.len() != curve.bytes { return .None }
+    let blob: Vec<u8> = Vec.filled(size,0u8)
+    ecdh_put_u32(mut blob,0u64,curve.private_magic)
+    ecdh_put_u32(mut blob,4u64,curve.bytes.to_u32())
+    if public.len() == 1u64 + 2u64 * curve.bytes && public[0u64] == 4u8 {
+        for i in 0u64..(2u64 * curve.bytes) { blob[8u64 + i] = public[1u64 + i] }
+    }
+    for i in 0u64..curve.bytes { blob[8u64 + 2u64 * curve.bytes + i] = raw[i] }
+    .Some(blob)
+}
+
+priv fn ecdh_raw_public(curve: EcdhCurve, blob: [u8]) -> Option<Vec<u8>> {
+    if blob.len() != 8u64 + 2u64 * curve.bytes || ecdh_u32(blob,0u64) != curve.public_magic || ecdh_u32(blob,4u64) != curve.bytes.to_u32() { return .None }
+    let raw: Vec<u8> = Vec.filled(1u64 + 2u64 * curve.bytes,0u8)
+    raw[0u64] = 4u8
+    for i in 0u64..(2u64 * curve.bytes) { raw[1u64 + i] = blob[8u64 + i] }
+    .Some(raw)
+}
+
+priv fn ecdh_raw_private(curve: EcdhCurve, blob: [u8]) -> Option<Vec<u8>> {
+    if blob.len() != 8u64 + 3u64 * curve.bytes || ecdh_u32(blob,0u64) != curve.private_magic || ecdh_u32(blob,4u64) != curve.bytes.to_u32() { return .None }
+    let raw: Vec<u8> = Vec.filled(curve.bytes,0u8)
+    for i in 0u64..curve.bytes { raw[i] = blob[8u64 + 2u64 * curve.bytes + i] }
+    .Some(raw)
+}
+
+priv fn ecdh_arg_bytes(args: Vec<ps.Value>, index: u64) -> Option<Vec<u8>> {
+    if index >= args.len() { return .None }
+    match args[index] {
+        .Bytes { data } => .Some(data.clone()),
+        _ => .None
+    }
+}
+
+priv fn ecdh_open(curve: EcdhCurve, mut provider: u64) -> bool needs { Win } {
+    let algorithm = std.sys.utf8_to_utf16_nul(curve.algorithm)
+    Win.open_hash(mut provider,algorithm,0u64,0u32) >= 0
+}
+
+priv fn ecdh_generate(curve: EcdhCurve) -> Option<Vec<ps.Value>> needs { std.Unsafe, Win } {
+    let provider = 0u64
+    if !ecdh_open(curve,mut provider) { return .None }
+    defer { let _ = Win.close_hash(provider,0u32) }
+    let key = 0u64
+    if Win.rsa_generate(provider,mut key,if curve.bytes == 66 { 521u32 } else { curve.bytes.to_u32()*8u32 },0u32) < 0 { return .None }
+    defer { let _ = Win.aes_close(key) }
+    if Win.rsa_finish(key,0u32) < 0 { return .None }
+    let public_blob: Vec<u8> = Vec.filled(8u64 + 2u64 * curve.bytes,0u8)
+    let public_written = 0u32
+    let public_type = ecdh_blob_type()
+    let public_blob_cap = public_blob.len().to_u32()
+    if Win.rsa_export(key,0u64,public_type,mut public_blob,public_blob_cap,mut public_written,0u32) < 0 { return .None }
+    let private_blob: Vec<u8> = Vec.filled(8u64 + 3u64 * curve.bytes,0u8)
+    let private_written = 0u32
+    let private_type = ecdh_private_blob_type()
+    let private_blob_cap = private_blob.len().to_u32()
+    if Win.rsa_export(key,0u64,private_type,mut private_blob,private_blob_cap,mut private_written,0u32) < 0 { return .None }
+    if public_written.to_u64() != public_blob.len() || private_written.to_u64() != private_blob.len() { return .None }
+    let .Some(public_raw) = ecdh_raw_public(curve,public_blob) else { return .None }
+    let .Some(private_raw) = ecdh_raw_private(curve,private_blob) else { return .None }
+    .Some([ps.Value.Bytes { data: move private_raw },ps.Value.Bytes { data: move public_raw },ps.Value.Bytes { data: move private_blob }])
+}
+
+priv fn ecdh_secret(curve: EcdhCurve, private: [u8], own_public: [u8], peer_public: [u8]) -> Option<Vec<u8>> needs { std.Unsafe, Win } {
+    let provider = 0u64
+    if !ecdh_open(curve,mut provider) { return .None }
+    defer { let _ = Win.close_hash(provider,0u32) }
+    let .Some(private_blob) = ecdh_make_private(curve,private,own_public) else { return .None }
+    let .Some(public_blob) = ecdh_make_public(curve,peer_public) else { return .None }
+    let private_key = 0u64
+    let private_type = ecdh_private_blob_type()
+    if Win.rsa_import(provider,0u64,private_type,mut private_key,private_blob,private_blob.len().to_u32(),0u32) < 0 { return .None }
+    defer { let _ = Win.aes_close(private_key) }
+    let public_key = 0u64
+    let public_type = ecdh_blob_type()
+    if Win.rsa_import(provider,0u64,public_type,mut public_key,public_blob,public_blob.len().to_u32(),0u32) < 0 { return .None }
+    defer { let _ = Win.aes_close(public_key) }
+    let secret = 0u64
+    if Win.secret_agreement(private_key,public_key,mut secret,0u32) < 0 { return .None }
+    defer { let _ = Win.destroy_secret(secret) }
+    let output: Vec<u8> = Vec.filled(curve.bytes,0u8)
+    let written = 0u32
+    let kdf = ecdh_raw_kdf()
+    let output_cap = output.len().to_u32()
+    if Win.derive_key(secret,kdf,0u64,mut output,output_cap,mut written,0u32) < 0 || written.to_u64() != curve.bytes { return .None }
+    // BCRYPT_KDF_RAW_SECRET returns the integer in little-endian order.
+    for i in 0u64..(curve.bytes / 2u64) {
+        let j = curve.bytes - 1u64 - i
+        let first = output[i]
+        output[i] = output[j]
+        output[j] = first
+    }
+    .Some(move output)
+}
+
+priv fn ecdh_public_from_private(curve: EcdhCurve, private: [u8]) -> Option<Vec<ps.Value>> needs { std.Unsafe, Win } {
+    let provider = 0u64
+    if !ecdh_open(curve,mut provider) { return .None }
+    defer { let _ = Win.close_hash(provider,0u32) }
+    let .Some(private_blob) = ecdh_make_private(curve,private,[]) else { return .None }
+    let key = 0u64
+    let private_type = ecdh_private_blob_type()
+    if Win.rsa_import(provider,0u64,private_type,mut key,private_blob,private_blob.len().to_u32(),0u32) < 0 { return .None }
+    defer { let _ = Win.aes_close(key) }
+    let public_blob: Vec<u8> = Vec.filled(8u64 + 2u64 * curve.bytes,0u8)
+    let written = 0u32
+    let public_type = ecdh_blob_type()
+    let public_blob_cap = public_blob.len().to_u32()
+    if Win.rsa_export(key,0u64,public_type,mut public_blob,public_blob_cap,mut written,0u32) < 0 || written.to_u64() != public_blob.len() { return .None }
+    let .Some(public_raw) = ecdh_raw_public(curve,public_blob) else { return .None }
+    .Some([ps.Value.Bytes { data: move public_raw },ps.Value.Bytes { data: move private_blob }])
+}
+
+priv fn ecdh_validate_public(curve: EcdhCurve, public: [u8]) -> bool needs { std.Unsafe, Win } {
+    let provider = 0u64
+    if !ecdh_open(curve,mut provider) { return false }
+    defer { let _ = Win.close_hash(provider,0u32) }
+    let .Some(blob) = ecdh_make_public(curve,public) else { return false }
+    let key = 0u64
+    let kind = ecdh_blob_type()
+    if Win.rsa_import(provider,0u64,kind,mut key,blob,blob.len().to_u32(),0u32) < 0 { return false }
+    let _ = Win.aes_close(key)
+    true
+}
+
+priv fn ecdh_host(args: Vec<ps.Value>) -> ps.Return needs { std.Unsafe, Win } {
+    let op = number_arg(args,0u64).to_u64()
+    if op == ECDH_CURVES {
+        return array_return([string_value("prime256v1"),string_value("secp384r1"),string_value("secp521r1")])
+    }
+    let .Some(curve) = ecdh_curve(arg_text(args,1u64)) else { return fault("Unsupported ECDH curve") }
+    if op == ECDH_GENERATE {
+        let .Some(values) = ecdh_generate(curve) else { return fault("ECDH key generation failed") }
+        return .Value { value: .Array { items: move values } }
+    }
+    if op == ECDH_SECRET {
+        let .Some(private) = ecdh_arg_bytes(args,2u64) else { return fault("Expected ECDH private key bytes") }
+        let .Some(own_public) = ecdh_arg_bytes(args,3u64) else { return fault("Expected ECDH public key bytes") }
+        let .Some(peer_public) = ecdh_arg_bytes(args,4u64) else { return fault("Expected peer public key bytes") }
+        let .Some(secret) = ecdh_secret(curve,private,own_public,peer_public) else { return fault("ECDH secret agreement failed") }
+        return .Value { value: .Bytes { data: move secret } }
+    }
+    if op == ECDH_PUBLIC_FROM_PRIVATE {
+        let .Some(private) = ecdh_arg_bytes(args,2u64) else { return fault("Expected ECDH private key bytes") }
+        let .Some(values) = ecdh_public_from_private(curve,private) else { return fault("ECDH private key import failed") }
+        return .Value { value: .Array { items: move values } }
+    }
+    if op == ECDH_VALIDATE_PUBLIC {
+        let .Some(public) = ecdh_arg_bytes(args,2u64) else { return fault("Expected ECDH public key bytes") }
+        if !ecdh_validate_public(curve,public) { return fault("Invalid ECDH public key") }
+        return .Value { value: .Bool { value: true } }
+    }
+    fault("Unknown ECDH host operation")
+}

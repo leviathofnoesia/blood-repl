@@ -1,15 +1,5 @@
 namespace ps
 
-priv fn nh2_module(mut vm: Vm) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
-    let api = nd_obj(mut vm)
-    nd_set(mut vm,api,"constants",nh2_values(mut vm))
-    nd_set(mut vm,api,"sensitiveHeaders",nd_call(mut vm,nd_global(mut vm,"Symbol"),SLOT_UNDEF,[nd_str(mut vm,"sensitiveHeaders")]))
-    nd_method(mut vm,api,"getDefaultSettings",9550,0)
-    nd_method(mut vm,api,"getPackedSettings",9551,1)
-    nd_method(mut vm,api,"getUnpackedSettings",9552,1)
-    api
-}
-
 priv fn nh2_name(id: u64) -> str {
     match id {
         1 => "headerTableSize",

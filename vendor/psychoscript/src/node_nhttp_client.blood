@@ -127,6 +127,12 @@ priv fn nhttp_send(mut vm: Vm, req: Slot, state: Slot, cb: Slot) -> Slot needs {
     let opts = nd_get(mut vm,req,"_opts")
     let method = nhttp_text(mut vm,req,"method")
     let path = nhttp_text(mut vm,req,"path")
+    let proxy = if secure { SLOT_UNDEF } else { nhttp_proxy(mut vm,opts,req) }
+    if vm.has_exception { return SLOT_UNDEF }
+    if val_is_obj(proxy) {
+        let authority = nd_text(mut vm,nd_invoke(mut vm,req,"getHeader",[nd_str(mut vm,"host")]))
+        path = "http://$authority$path"
+    }
     let line = nd_str(mut vm,"$method $path HTTP/1.1")
     let data = nd_invoke(mut vm,req,"_encode",[line])
     if vm.has_exception { return SLOT_UNDEF }
@@ -136,6 +142,12 @@ priv fn nhttp_send(mut vm: Vm, req: Slot, state: Slot, cb: Slot) -> Slot needs {
     let host = nd_get(mut vm,req,"host")
     let port = nd_get(mut vm,opts,"port")
     if !ops_truthy(vm,port) { port = val_num(if secure { 443.0 } else { 80.0 }) }
+    if val_is_obj(proxy) {
+        host = nd_get(mut vm,proxy,"hostname")
+        port = nd_get(mut vm,proxy,"port")
+        if !ops_truthy(vm,port) { port = val_num(80.0) }
+        nd_set(mut vm,config,"hostname",host)
+    }
     let socket_path = nd_get(mut vm,opts,"socketPath")
     nd_set(mut vm,config,"host",host)
     nd_set(mut vm,config,"port",port)

@@ -1,0 +1,350 @@
+namespace ps
+
+priv const NPRIME_CHECK: u64 = 10210u64
+priv const NPRIME_CHECK_SYNC: u64 = 10211u64
+priv const NPRIME_GENERATE: u64 = 10212u64
+priv const NPRIME_GENERATE_SYNC: u64 = 10213u64
+priv const NPRIME_DEFAULT_CHECKS: u64 = 16u64
+priv const NPRIME_MAX_CHECKS: u64 = 256u64
+priv const NPRIME_MAX_BITS: u64 = BIG_MAX_BITS / 2u64
+priv const NPRIME_MAX_ATTEMPTS: u64 = 100000u64
+
+priv struct NPrimeOptions {
+    checks: u64
+    bigint: bool
+    safe: bool
+    add: BigIntVal
+    rem: BigIntVal
+    has_add: bool
+    has_rem: bool
+}
+
+priv fn nprime_install(mut vm: Vm, api: Slot) {
+    nd_method(mut vm,api,"checkPrime",NPRIME_CHECK,3u8)
+    nd_method(mut vm,api,"checkPrimeSync",NPRIME_CHECK_SYNC,2u8)
+    nd_method(mut vm,api,"generatePrime",NPRIME_GENERATE,3u8)
+    nd_method(mut vm,api,"generatePrimeSync",NPRIME_GENERATE_SYNC,2u8)
+}
+
+priv fn nprime_source_bytes(mut vm: Vm, value: Slot, label: str) -> Option<Vec<u8>>
+    needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    let source = ncrypto_source(mut vm,value)
+    if vm.has_exception || vm.has_fatal { return .None }
+    let .Some(bytes) = bi_typed_any_bytes(mut vm,source) else {
+        vm_throw_type(mut vm,"$label must be an ArrayBuffer, TypedArray, or DataView")
+        return .None
+    }
+    .Some(bytes)
+}
+
+priv fn nprime_value(mut vm: Vm, value: Slot, label: str) -> Option<BigIntVal>
+    needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    if val_is_big(value) {
+        let big = vm.heap.bigints[val_as_id(value).to_u64()].clone()
+        if big.neg {
+            vm_throw_range(mut vm,"$label must be non-negative")
+            return .None
+        }
+        return .Some(big)
+    }
+    let .Some(bytes) = nprime_source_bytes(mut vm,value,label) else { return .None }
+    let .Some(big) = nprime_from_bytes(bytes) else {
+        vm_throw_range(mut vm,"$label is too large")
+        return .None
+    }
+    .Some(big)
+}
+
+priv fn nprime_from_bytes(bytes: [u8]) -> Option<BigIntVal> {
+    let value = big_zero()
+    for byte in bytes {
+        let .Some(next) = big_mul_add_u32(value,256u32,byte.to_u32()) else { return .None }
+        value = next
+    }
+    .Some(value)
+}
+
+priv fn nprime_to_bytes(value: BigIntVal, length: u64) -> Vec<u8> {
+    let out: Vec<u8> = Vec.filled(length,0u8)
+    for i in 0u64..length {
+        let limb = i / 4u64
+        if limb < value.limbs.len() {
+            let shift = (i % 4u64) * 8u64
+            out[length - 1u64 - i] = ((value.limbs[limb].to_u64() >> shift) & 255u64).to_u8()
+        }
+    }
+    out
+}
+
+priv fn nprime_array_buffer(mut vm: Vm, move bytes: Vec<u8>) -> Slot {
+    if bytes.len() > vm.limits.max_array_length {
+        vm_throw_range(mut vm,"Prime result is too large")
+        return SLOT_UNDEF
+    }
+    if !bi_typed_charge(mut vm,bytes.len()) { return SLOT_UNDEF }
+    let id = heap_alloc_storage(mut vm.heap,vm.protos.array_buffer_proto.to_i32(),move bytes)
+    let storage = vm.heap.objs[id.to_u64()].payload
+    vm.heap.storages[storage.to_u64()].buffer_obj = id.to_i32()
+    let out = val_obj(id)
+    nd_root(mut vm,out)
+}
+
+priv fn nprime_options(mut vm: Vm, raw: Slot, generate: bool) -> Option<NPrimeOptions>
+    needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    let options = NPrimeOptions {
+        checks: 0u64,
+        bigint: false,
+        safe: false,
+        add: big_zero(),
+        rem: big_zero(),
+        has_add: false,
+        has_rem: false
+    }
+    if val_is_nullish(raw) { return .Some(options) }
+    if !val_is_obj(raw) || ops_is_callable(vm,raw) {
+        vm_throw_type(mut vm,"options must be an object")
+        return .None
+    }
+    let checks = nd_get(mut vm,raw,"checks")
+    if !val_is_undef(checks) {
+        let .Some(value) = ncrypto_arg_u64(mut vm,checks,"options.checks",NPRIME_MAX_CHECKS.to_f64()) else { return .None }
+        options.checks = value
+    }
+    if !generate { return .Some(options) }
+    let bigint = nd_get(mut vm,raw,"bigint")
+    if !val_is_undef(bigint) {
+        if !val_is_bool(bigint) {
+            vm_throw_type(mut vm,"options.bigint must be a boolean")
+            return .None
+        }
+        options.bigint = val_as_bool(bigint)
+    }
+    let safe = nd_get(mut vm,raw,"safe")
+    if !val_is_undef(safe) {
+        if !val_is_bool(safe) {
+            vm_throw_type(mut vm,"options.safe must be a boolean")
+            return .None
+        }
+        options.safe = val_as_bool(safe)
+    }
+    let add = nd_get(mut vm,raw,"add")
+    if !val_is_undef(add) {
+        let .Some(value) = nprime_value(mut vm,add,"options.add") else { return .None }
+        if big_is_zero(value) {
+            vm_throw_range(mut vm,"options.add must be greater than zero")
+            return .None
+        }
+        options.add = value
+        options.rem = big_from_i64(1i64)
+        options.has_add = true
+    }
+    let rem = nd_get(mut vm,raw,"rem")
+    if !val_is_undef(rem) {
+        let .Some(value) = nprime_value(mut vm,rem,"options.rem") else { return .None }
+        if options.has_add && big_cmp(value,options.add) >= 0i32 {
+            vm_throw_range(mut vm,"options.rem must be less than options.add")
+            return .None
+        }
+        options.rem = value
+        options.has_rem = true
+    }
+    .Some(options)
+}
+
+priv fn nprime_random_bytes(mut vm: Vm, length: u64) -> Option<Vec<u8>>
+    needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    let raw = nd_host(mut vm,"random",[val_num(length.to_f64())])
+    if vm.has_exception || vm.has_fatal { return .None }
+    bi_typed_any_bytes(mut vm,raw)
+}
+
+priv fn nprime_mod_mul(a: BigIntVal, b: BigIntVal, modulus: BigIntVal) -> Option<BigIntVal> {
+    let .Some(product) = big_mul(a,b) else { return .None }
+    big_rem(product,modulus)
+}
+
+priv fn nprime_mod_pow(base: BigIntVal, exponent: BigIntVal, modulus: BigIntVal) -> Option<BigIntVal> {
+    let .Some(start) = big_rem(base,modulus) else { return .None }
+    let result = big_from_i64(1i64)
+    let current = start
+    let bit = 0u64
+    while bit < big_bit_len(exponent) {
+        if big_test_bit(exponent,bit) {
+            let .Some(next) = nprime_mod_mul(result,current,modulus) else { return .None }
+            result = next
+        }
+        if bit + 1u64 < big_bit_len(exponent) {
+            let .Some(next) = nprime_mod_mul(current,current,modulus) else { return .None }
+            current = next
+        }
+        bit += 1u64
+    }
+    .Some(result)
+}
+
+priv fn nprime_random_base(mut vm: Vm, n: BigIntVal) -> Option<BigIntVal>
+    needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    let span = big_sub(n,big_from_i64(3i64)) ?? big_zero()
+    let length = (big_bit_len(n) + 7u64) / 8u64
+    let .Some(bytes) = nprime_random_bytes(mut vm,length) else { return .None }
+    let .Some(value) = nprime_from_bytes(bytes) else { return .None }
+    let .Some(reduced) = big_rem(value,span) else { return .None }
+    big_add(reduced,big_from_i64(2i64))
+}
+
+priv fn nprime_is_prime(mut vm: Vm, n: BigIntVal, checks: u64) -> Option<bool>
+    needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    let two = big_from_i64(2i64)
+    if big_cmp(n,two) < 0i32 { return .Some(false) }
+    let small: [u64] = [2u64,3u64,5u64,7u64,11u64,13u64,17u64,19u64,23u64,29u64,31u64,37u64,41u64,43u64,47u64]
+    for p in small {
+        let prime = big_from_u64(p)
+        let .Some(remainder) = big_rem(n,prime) else { return .None }
+        if big_is_zero(remainder) { return .Some(big_eq(n,prime)) }
+    }
+    let one = big_from_i64(1i64)
+    let d = big_sub(n,one) ?? big_zero()
+    let s = 0u64
+    while !big_test_bit(d,0u64) {
+        d = big_shr_bits(d,1u64)
+        s += 1u64
+    }
+    let rounds = if checks == 0u64 { NPRIME_DEFAULT_CHECKS } else { checks }
+    for round in 0u64..rounds {
+        if !vm_budget_point(mut vm,round) { return .None }
+        let .Some(base) = nprime_random_base(mut vm,n) else { return .None }
+        let .Some(x) = nprime_mod_pow(base,d,n) else { return .None }
+        let n_minus_one = big_sub(n,one) ?? big_zero()
+        if big_eq(x,one) || big_eq(x,n_minus_one) { continue }
+        let witness = true
+        for _ in 1u64..s {
+            let .Some(next) = nprime_mod_mul(x,x,n) else { return .None }
+            x = next
+            if big_eq(x,n_minus_one) {
+                witness = false
+                break
+            }
+        }
+        if witness { return .Some(false) }
+    }
+    .Some(true)
+}
+
+priv fn nprime_check(mut vm: Vm, candidate: Slot, raw_options: Slot) -> Slot
+    needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    let .Some(value) = nprime_value(mut vm,candidate,"candidate") else { return SLOT_UNDEF }
+    if big_bit_len(value) > NPRIME_MAX_BITS {
+        vm_throw_range(mut vm,"candidate is too large")
+        return SLOT_UNDEF
+    }
+    let .Some(options) = nprime_options(mut vm,raw_options,false) else { return SLOT_UNDEF }
+    let .Some(result) = nprime_is_prime(mut vm,value,options.checks) else { return SLOT_UNDEF }
+    val_bool(result)
+}
+
+priv fn nprime_generate(mut vm: Vm, size: Slot, raw_options: Slot) -> Slot
+    needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    let .Some(bits) = ncrypto_arg_u64(mut vm,size,"size",NPRIME_MAX_BITS.to_f64()) else { return SLOT_UNDEF }
+    if bits == 0u64 {
+        vm_throw_range(mut vm,"size must be greater than zero")
+        return SLOT_UNDEF
+    }
+    let .Some(options) = nprime_options(mut vm,raw_options,true) else { return SLOT_UNDEF }
+    if options.has_add && big_bit_len(options.add) > bits {
+        vm_throw_range(mut vm,"options.add is too large for size")
+        return SLOT_UNDEF
+    }
+    if options.has_rem && big_bit_len(options.rem) > bits {
+        vm_throw_range(mut vm,"options.rem is too large for size")
+        return SLOT_UNDEF
+    }
+    let length = (bits + 7u64) / 8u64
+    let top_bits = (bits % 8u64).to_u32()
+    let attempt = 0u64
+    while attempt < NPRIME_MAX_ATTEMPTS {
+        if !vm_budget_point(mut vm,attempt) { return SLOT_UNDEF }
+        let .Some(bytes) = nprime_random_bytes(mut vm,length) else { return SLOT_UNDEF }
+        if top_bits == 0u32 {
+            bytes[0u64] = bytes[0u64] | 128u8
+        } else {
+            let mask = ((1u32 << top_bits) - 1u32).to_u8()
+            bytes[0u64] = (bytes[0u64] & mask) | (1u32 << (top_bits - 1u32)).to_u8()
+        }
+        bytes[length - 1u64] = bytes[length - 1u64] | 1u8
+        let .Some(value) = nprime_from_bytes(bytes) else { return SLOT_UNDEF }
+        if options.has_add {
+            let .Some(current_rem) = big_rem(value,options.add) else { return SLOT_UNDEF }
+            let delta = if big_cmp(options.rem,current_rem) >= 0i32 {
+                big_sub(options.rem,current_rem) ?? big_zero()
+            } else {
+                let gap = big_sub(options.add,current_rem) ?? big_zero()
+                big_add(options.rem,gap) ?? big_zero()
+            }
+            value = big_add(value,delta) ?? big_zero()
+        }
+        if big_bit_len(value) != bits || !big_test_bit(value,0u64) {
+            attempt += 1u64
+            continue
+        }
+        let .Some(prime) = nprime_is_prime(mut vm,value,options.checks) else { return SLOT_UNDEF }
+        if !prime {
+            attempt += 1u64
+            continue
+        }
+        if options.safe {
+            let q = big_shr_bits(big_sub(value,big_from_i64(1i64)) ?? big_zero(),1u64)
+            let .Some(safe) = nprime_is_prime(mut vm,q,options.checks) else { return SLOT_UNDEF }
+            if !safe {
+                attempt += 1u64
+                continue
+            }
+        }
+        if options.bigint { return val_big(heap_alloc_bigint(mut vm.heap,value)) }
+        return nprime_array_buffer(mut vm,nprime_to_bytes(value,length))
+    }
+    vm_throw_err(mut vm,"Error","Unable to generate a prime")
+    SLOT_UNDEF
+}
+
+priv fn nprime_async_error(mut vm: Vm, callback: Slot) -> Slot
+    needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    let error = vm.exception
+    vm.has_exception = false
+    ns_tick(mut vm,callback,[error])
+    SLOT_UNDEF
+}
+
+priv fn nprime_call(mut vm: Vm, op: u64, args: Vec<Slot>) -> Slot
+    needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    let a = bi_core_arg(args,0u64)
+    let b = bi_core_arg(args,1u64)
+    let c = bi_core_arg(args,2u64)
+    if op == NPRIME_CHECK_SYNC { return nprime_check(mut vm,a,b) }
+    if op == NPRIME_GENERATE_SYNC { return nprime_generate(mut vm,a,b) }
+    if op == NPRIME_CHECK {
+        let callback = if ops_is_callable(vm,b) { b } else { c }
+        let options = if callback.raw == b.raw { SLOT_UNDEF } else { b }
+        if !ops_is_callable(vm,callback) {
+            vm_throw_type(mut vm,"callback must be a function")
+            return SLOT_UNDEF
+        }
+        let result = nprime_check(mut vm,a,options)
+        if vm.has_exception { return nprime_async_error(mut vm,callback) }
+        if !vm.has_fatal { ns_tick(mut vm,callback,[SLOT_NULL,result]) }
+        return SLOT_UNDEF
+    }
+    if op == NPRIME_GENERATE {
+        let callback = if ops_is_callable(vm,b) { b } else { c }
+        let options = if callback.raw == b.raw { SLOT_UNDEF } else { b }
+        if !ops_is_callable(vm,callback) {
+            vm_throw_type(mut vm,"callback must be a function")
+            return SLOT_UNDEF
+        }
+        let result = nprime_generate(mut vm,a,options)
+        if vm.has_exception { return nprime_async_error(mut vm,callback) }
+        if !vm.has_fatal { ns_tick(mut vm,callback,[SLOT_NULL,result]) }
+        return SLOT_UNDEF
+    }
+    vm_throw_type(mut vm,"Unknown prime operation")
+    SLOT_UNDEF
+}

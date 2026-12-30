@@ -1,0 +1,135 @@
+namespace ps
+
+priv const NCERT_CONSTRUCTOR: u64 = 10250u64
+priv const NCERT_VERIFY_SPKAC: u64 = 10251u64
+priv const NCERT_EXPORT_CHALLENGE: u64 = 10252u64
+priv const NCERT_EXPORT_PUBLIC_KEY: u64 = 10253u64
+priv const NCERT_PARSE_PKCS12: u64 = 10254u64
+
+priv fn ncert_input(mut vm: Vm, value: Slot, encoding: Slot) -> Slot
+    needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    if val_is_str(value) {
+        let enc = if val_is_undef(encoding) { nd_str(mut vm,"utf8") } else { encoding }
+        return bi_typed_buf_from(mut vm,[value,enc])
+    }
+    let .Some(bytes) = bi_typed_any_bytes(mut vm,value) else {
+        vm_throw_type(mut vm,"SPKAC must be a string or binary input")
+        return SLOT_UNDEF
+    }
+    ncrypto_buffer(mut vm,move bytes)
+}
+
+priv fn ncert_spkac(mut vm: Vm, action: u64, value: Slot, encoding: Slot) -> Slot
+    needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    let input = ncert_input(mut vm,value,encoding)
+    if vm.has_exception || vm.has_fatal { return SLOT_UNDEF }
+    vm.stack.push(input)
+    let encoded = bi_typed_buf_to_string(mut vm,input,[nd_str(mut vm,"ascii")])
+    let der = bi_typed_buf_from(mut vm,[encoded,nd_str(mut vm,"base64")])
+    if vm.has_exception || vm.has_fatal { return SLOT_UNDEF }
+    let result = nd_host(mut vm,"cert.import",[val_num(action.to_f64()),der])
+    if vm.has_exception || vm.has_fatal { return SLOT_UNDEF }
+    if action == 0u64 { return val_bool(ops_truthy(vm,result)) }
+    if val_is_str(result) && nd_text(mut vm,result) == "" { return result }
+    bi_typed_buf_from(mut vm,[result])
+}
+
+priv fn ncert_passphrase(mut vm: Vm, options: Slot) -> Slot
+    needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    if val_is_nullish(options) { return SLOT_UNDEF }
+    if !val_is_obj(options) {
+        return nl_error(mut vm,"ERR_INVALID_ARG_TYPE","options must be an object")
+    }
+    let pass = nd_get(mut vm,options,"passphrase")
+    if vm.has_exception || vm.has_fatal || val_is_undef(pass) { return SLOT_UNDEF }
+    if val_is_str(pass) { return pass }
+    let .Some(bytes) = bi_typed_any_bytes(mut vm,pass) else {
+        return nl_error(mut vm,"ERR_INVALID_ARG_TYPE","options.passphrase must be a string or binary input")
+    }
+    let buf = ncrypto_buffer(mut vm,move bytes)
+    vm.stack.push(buf)
+    bi_typed_buf_to_string(mut vm,buf,[nd_str(mut vm,"utf8")])
+}
+
+priv fn ncert_x509(mut vm: Vm, value: Slot) -> Slot
+    needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    if val_is_nullish(value) { return SLOT_NULL }
+    let raw = bi_typed_buf_from(mut vm,[value])
+    if vm.has_exception || vm.has_fatal { return SLOT_UNDEF }
+    vm.stack.push(raw)
+    let api = nd_load(mut vm,"crypto")
+    let ctor = nd_get(mut vm,api,"X509Certificate")
+    nd_new(mut vm,ctor,[raw])
+}
+
+priv fn ncert_parse_pkcs12(mut vm: Vm, bundle: Slot, options: Slot) -> Slot
+    needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    if val_is_str(bundle) {
+        return nl_error(mut vm,"ERR_INVALID_ARG_TYPE","bundle must be an ArrayBuffer or typed array")
+    }
+    let .Some(bytes) = bi_typed_any_bytes(mut vm,bundle) else {
+        return nl_error(mut vm,"ERR_INVALID_ARG_TYPE","bundle must be an ArrayBuffer or typed array")
+    }
+    let input = ncrypto_buffer(mut vm,move bytes)
+    if vm.has_exception || vm.has_fatal { return SLOT_UNDEF }
+    vm.stack.push(input)
+    let pass = ncert_passphrase(mut vm,options)
+    if vm.has_exception || vm.has_fatal { return SLOT_UNDEF }
+    if !val_is_undef(pass) { vm.stack.push(pass) }
+    let imported = nd_host(mut vm,"cert.import",[val_num(3.0),input,if val_is_undef(pass) { nd_str(mut vm,"") } else { pass }])
+    if vm.has_exception || vm.has_fatal { return SLOT_UNDEF }
+    let private_raw = nd_get(mut vm,imported,"0")
+    let private_key = if val_is_nullish(private_raw) { SLOT_NULL } else {
+        let .Some(bytes) = bi_typed_any_bytes(mut vm,private_raw) else { return SLOT_UNDEF }
+        ncrypto_key_object(mut vm,"private",move bytes,"pfx","rsa")
+    }
+    if vm.has_exception || vm.has_fatal { return SLOT_UNDEF }
+    let certificate = ncert_x509(mut vm,nd_get(mut vm,imported,"1"))
+    if vm.has_exception || vm.has_fatal { return SLOT_UNDEF }
+    let extra = nd_get(mut vm,imported,"2")
+    let additional: Vec<Slot> = []
+    let length = nd_get(mut vm,extra,"length")
+    if val_is_num(length) {
+        for i in 0u64..val_as_num(length).to_u64() {
+            additional.push(ncert_x509(mut vm,nd_get(mut vm,extra,"$i")))
+            if vm.has_exception || vm.has_fatal { return SLOT_UNDEF }
+        }
+    }
+    let result = nd_obj(mut vm)
+    nd_set(mut vm,result,"privateKey",private_key)
+    nd_set(mut vm,result,"certificate",certificate)
+    nd_set(mut vm,result,"additionalCertificates",as_array(mut vm,move additional))
+    result
+}
+
+pub fn ncert_install(mut vm: Vm, api: Slot) {
+    let ctor = nd_ctor(mut vm,"Certificate",NCERT_CONSTRUCTOR,0u8)
+    let cert = nd_obj(mut vm)
+    nd_hide(mut vm,ctor,"prototype",cert)
+    nd_hide(mut vm,cert,"constructor",ctor)
+    nd_set(mut vm,api,"Certificate",ctor)
+    nd_method(mut vm,cert,"verifySpkac",NCERT_VERIFY_SPKAC,1u8)
+    nd_method(mut vm,cert,"exportChallenge",NCERT_EXPORT_CHALLENGE,1u8)
+    nd_method(mut vm,cert,"exportPublicKey",NCERT_EXPORT_PUBLIC_KEY,2u8)
+    nd_method(mut vm,ctor,"verifySpkac",NCERT_VERIFY_SPKAC,1u8)
+    nd_method(mut vm,ctor,"exportChallenge",NCERT_EXPORT_CHALLENGE,1u8)
+    nd_method(mut vm,ctor,"exportPublicKey",NCERT_EXPORT_PUBLIC_KEY,2u8)
+    nd_method(mut vm,api,"parsePKCS12",NCERT_PARSE_PKCS12,2u8)
+}
+
+pub fn ncert_call(mut vm: Vm, op: u64, receiver: Slot, args: Vec<Slot>, ctor: bool) -> Slot
+    needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    let a = bi_core_arg(args,0u64)
+    let b = bi_core_arg(args,1u64)
+    if op == NCERT_CONSTRUCTOR {
+        if ctor && val_is_obj(receiver) { return receiver }
+        let api = nd_load(mut vm,"crypto")
+        return vm_new_instance(mut vm,nd_get(mut vm,api,"Certificate"))
+    }
+    if op == NCERT_VERIFY_SPKAC { return ncert_spkac(mut vm,0u64,a,b) }
+    if op == NCERT_EXPORT_CHALLENGE { return ncert_spkac(mut vm,1u64,a,b) }
+    if op == NCERT_EXPORT_PUBLIC_KEY { return ncert_spkac(mut vm,2u64,a,b) }
+    if op == NCERT_PARSE_PKCS12 { return ncert_parse_pkcs12(mut vm,a,b) }
+    vm_throw_type(mut vm,"Unknown Certificate operation")
+    SLOT_UNDEF
+}

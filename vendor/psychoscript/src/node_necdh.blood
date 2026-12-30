@@ -1,0 +1,213 @@
+namespace ps
+
+priv const NECDH_CTOR: u64 = 9900u64
+priv const NECDH_GENERATE: u64 = 9901u64
+priv const NECDH_SECRET: u64 = 9902u64
+priv const NECDH_PRIVATE: u64 = 9903u64
+priv const NECDH_PUBLIC: u64 = 9904u64
+priv const NECDH_SET_PRIVATE: u64 = 9905u64
+priv const NECDH_SET_PUBLIC: u64 = 9906u64
+priv const NECDH_CREATE: u64 = 9907u64
+priv const NECDH_CURVES: u64 = 9908u64
+priv const NECDH_DIFFIE: u64 = 9909u64
+
+priv fn necdh_install(mut vm: Vm, api: Slot) {
+    let proto = ncrypto_class(mut vm,api,"ECDH",NECDH_CTOR,1u8)
+    nd_hide(mut vm,proto,"generateKeys",nd_func(mut vm,"generateKeys",NECDH_GENERATE,2u8))
+    nd_hide(mut vm,proto,"computeSecret",nd_func(mut vm,"computeSecret",NECDH_SECRET,3u8))
+    nd_hide(mut vm,proto,"getPrivateKey",nd_func(mut vm,"getPrivateKey",NECDH_PRIVATE,1u8))
+    nd_hide(mut vm,proto,"getPublicKey",nd_func(mut vm,"getPublicKey",NECDH_PUBLIC,2u8))
+    nd_hide(mut vm,proto,"setPrivateKey",nd_func(mut vm,"setPrivateKey",NECDH_SET_PRIVATE,2u8))
+    nd_hide(mut vm,proto,"setPublicKey",nd_func(mut vm,"setPublicKey",NECDH_SET_PUBLIC,2u8))
+    nd_method(mut vm,api,"createECDH",NECDH_CREATE,1u8)
+    nd_method(mut vm,api,"getCurves",NECDH_CURVES,0u8)
+    nd_method(mut vm,api,"diffieHellman",NECDH_DIFFIE,1u8)
+}
+
+priv fn necdh_curve_name(name: str) -> str {
+    if name == "p-256" || name == "p256" || name == "prime256v1" || name == "secp256r1" { return "prime256v1" }
+    if name == "p-384" || name == "p384" || name == "secp384r1" { return "secp384r1" }
+    if name == "p-521" || name == "p521" || name == "secp521r1" { return "secp521r1" }
+    ""
+}
+
+priv fn necdh_init(mut vm: Vm, receiver: Slot, curve: Slot, ctor: bool) -> Slot
+    needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    if !ctor { vm_throw_type(mut vm,"ECDH requires new"); return SLOT_UNDEF }
+    if !val_is_str(curve) { vm_throw_type(mut vm,"The curve argument must be a string"); return SLOT_UNDEF }
+    let name = necdh_curve_name(nd_text(mut vm,curve))
+    if name == "" { return nl_error(mut vm,"ERR_CRYPTO_INVALID_CURVE","Unsupported ECDH curve") }
+    nd_hide(mut vm,receiver,"_curve",nd_str(mut vm,name))
+    nd_hide(mut vm,receiver,"_private",SLOT_NULL)
+    nd_hide(mut vm,receiver,"_public",SLOT_NULL)
+    nd_hide(mut vm,receiver,"_cngPrivate",SLOT_NULL)
+    receiver
+}
+
+priv fn necdh_curve(mut vm: Vm, receiver: Slot) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    let curve = nd_get(mut vm,receiver,"_curve")
+    if !val_is_str(curve) { vm_throw_err(mut vm,"Error","ECDH object is not initialized"); return SLOT_UNDEF }
+    curve
+}
+
+priv fn necdh_buffer(mut vm: Vm, value: Slot, encoding: Slot) -> Slot
+    needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    let out = if val_is_str(value) { bi_typed_buf_from(mut vm,[value,encoding]) } else { bi_typed_buf_from(mut vm,[value]) }
+    if vm.has_exception || vm.has_fatal { SLOT_UNDEF } else { out }
+}
+
+priv fn necdh_host(mut vm: Vm, args: Vec<Slot>) -> Slot
+    needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    let result = nd_host(mut vm,"ecdh",args)
+    if vm.has_exception || vm.has_fatal { SLOT_UNDEF } else { result }
+}
+
+priv fn necdh_output(mut vm: Vm, raw: Slot, encoding: Slot) -> Slot
+    needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    let buffer = bi_typed_buf_from(mut vm,[raw])
+    if vm.has_exception || vm.has_fatal { return SLOT_UNDEF }
+    if !val_is_str(encoding) || nd_text(mut vm,encoding) == "buffer" { return buffer }
+    vm.stack.push(buffer)
+    bi_typed_buf_to_string(mut vm,buffer,[encoding])
+}
+
+priv fn necdh_public_output(mut vm: Vm, raw: Slot, encoding: Slot, format: Slot) -> Slot
+    needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    if !val_is_undef(format) && !val_is_str(format) { vm_throw_type(mut vm,"format must be a string"); return SLOT_UNDEF }
+    let kind = if val_is_undef(format) { "uncompressed" } else { nd_text(mut vm,format) }
+    if kind != "uncompressed" && kind != "compressed" && kind != "hybrid" { return nl_error(mut vm,"ERR_INVALID_ARG_VALUE","Unsupported ECDH public key format") }
+    let .Some(bytes) = bi_typed_any_bytes(mut vm,raw) else { vm_throw_type(mut vm,"Invalid ECDH public key"); return SLOT_UNDEF }
+    if bytes.len() < 3u64 || bytes[0u64] != 4u8 || (bytes.len() - 1u64) % 2u64 != 0u64 { return nl_error(mut vm,"ERR_CRYPTO_INVALID_KEYTYPE","Invalid ECDH public key") }
+    if kind == "uncompressed" { return necdh_output(mut vm,raw,encoding) }
+    let width = (bytes.len() - 1u64) / 2u64
+    let compressed: Vec<u8> = Vec.filled(if kind == "compressed" { 1u64 + width } else { 1u64 + 2u64 * width },0u8)
+    let odd = (bytes[bytes.len() - 1u64] & 1u8) != 0u8
+    compressed[0u64] = if kind == "compressed" { if odd { 3u8 } else { 2u8 } } else { if odd { 7u8 } else { 6u8 } }
+    for i in 0u64..width { compressed[1u64 + i] = bytes[1u64 + i] }
+    if kind == "hybrid" { for i in 0u64..width { compressed[1u64 + width + i] = bytes[1u64 + width + i] } }
+    let formatted = ncrypto_buffer(mut vm,move compressed)
+    necdh_output(mut vm,formatted,encoding)
+}
+
+priv fn necdh_generate(mut vm: Vm, receiver: Slot, encoding: Slot, format: Slot) -> Slot
+    needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    let curve = necdh_curve(mut vm,receiver)
+    let result = necdh_host(mut vm,[val_num(1.0),curve])
+    if vm.has_exception || vm.has_fatal { return SLOT_UNDEF }
+    vm.stack.push(result)
+    let private_key = necdh_buffer(mut vm,nd_get(mut vm,result,"0"),SLOT_UNDEF)
+    let public_key = necdh_buffer(mut vm,nd_get(mut vm,result,"1"),SLOT_UNDEF)
+    let cng_key = necdh_buffer(mut vm,nd_get(mut vm,result,"2"),SLOT_UNDEF)
+    if vm.has_exception || vm.has_fatal { return SLOT_UNDEF }
+    nd_hide(mut vm,receiver,"_private",private_key)
+    nd_hide(mut vm,receiver,"_public",public_key)
+    nd_hide(mut vm,receiver,"_cngPrivate",cng_key)
+    necdh_public_output(mut vm,public_key,encoding,format)
+}
+
+priv fn necdh_compute(mut vm: Vm, receiver: Slot, peer: Slot, input_encoding: Slot, output_encoding: Slot) -> Slot
+    needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    let private_key = nd_get(mut vm,receiver,"_private")
+    let own_public = nd_get(mut vm,receiver,"_public")
+    if val_is_nullish(private_key) || val_is_nullish(own_public) { return nl_error(mut vm,"ERR_CRYPTO_INVALID_STATE","Private key is not set") }
+    let peer_key = necdh_buffer(mut vm,peer,if val_is_str(peer) { input_encoding } else { SLOT_UNDEF })
+    if vm.has_exception || vm.has_fatal { return SLOT_UNDEF }
+    let cng_private = nd_get(mut vm,receiver,"_cngPrivate")
+    if val_is_nullish(cng_private) { cng_private = private_key }
+    let curve = necdh_curve(mut vm,receiver)
+    let result = necdh_host(mut vm,[val_num(2.0),curve,cng_private,own_public,peer_key])
+    if vm.has_exception || vm.has_fatal { return SLOT_UNDEF }
+    necdh_output(mut vm,result,output_encoding)
+}
+
+priv fn necdh_get_private(mut vm: Vm, receiver: Slot, encoding: Slot) -> Slot
+    needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    let value = nd_get(mut vm,receiver,"_private")
+    if val_is_nullish(value) { return necdh_output(mut vm,ncrypto_buffer(mut vm,[]),encoding) }
+    necdh_output(mut vm,value,encoding)
+}
+
+priv fn necdh_get_public(mut vm: Vm, receiver: Slot, encoding: Slot, format: Slot) -> Slot
+    needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    let value = nd_get(mut vm,receiver,"_public")
+    if val_is_nullish(value) { return nl_error(mut vm,"ERR_CRYPTO_INVALID_STATE","Public key is not set") }
+    necdh_public_output(mut vm,value,encoding,format)
+}
+
+priv fn necdh_set_private(mut vm: Vm, receiver: Slot, value: Slot, encoding: Slot) -> Slot
+    needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    let private_key = necdh_buffer(mut vm,value,encoding)
+    if vm.has_exception || vm.has_fatal { return SLOT_UNDEF }
+    vm.stack.push(private_key)
+    let curve = necdh_curve(mut vm,receiver)
+    let result = necdh_host(mut vm,[val_num(3.0),curve,private_key])
+    if vm.has_exception || vm.has_fatal { return SLOT_UNDEF }
+    vm.stack.push(result)
+    let public_key = necdh_buffer(mut vm,nd_get(mut vm,result,"0"),SLOT_UNDEF)
+    let cng_key = necdh_buffer(mut vm,nd_get(mut vm,result,"1"),SLOT_UNDEF)
+    if vm.has_exception || vm.has_fatal { return SLOT_UNDEF }
+    nd_hide(mut vm,receiver,"_private",private_key)
+    nd_hide(mut vm,receiver,"_public",public_key)
+    nd_hide(mut vm,receiver,"_cngPrivate",cng_key)
+    receiver
+}
+
+priv fn necdh_set_public(mut vm: Vm, receiver: Slot, value: Slot, encoding: Slot) -> Slot
+    needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    let public_key = necdh_buffer(mut vm,value,encoding)
+    if vm.has_exception || vm.has_fatal { return SLOT_UNDEF }
+    vm.stack.push(public_key)
+    let curve = necdh_curve(mut vm,receiver)
+    let result = necdh_host(mut vm,[val_num(4.0),curve,public_key])
+    if vm.has_exception || vm.has_fatal { return SLOT_UNDEF }
+    nd_hide(mut vm,receiver,"_public",public_key)
+    receiver
+}
+
+priv fn necdh_diffie(mut vm: Vm, options: Slot) -> Slot
+    needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    if !val_is_obj(options) || ops_is_callable(vm,options) { vm_throw_type(mut vm,"options must be an object"); return SLOT_UNDEF }
+    let private_key = nd_get(mut vm,options,"privateKey")
+    let public_key = nd_get(mut vm,options,"publicKey")
+    if !val_is_obj(private_key) || !val_is_obj(public_key) { vm_throw_type(mut vm,"privateKey and publicKey must be KeyObjects"); return SLOT_UNDEF }
+    let curve = nd_get(mut vm,private_key,"_curve")
+    if val_is_undef(curve) { curve = nd_get(mut vm,public_key,"_curve") }
+    if !val_is_str(curve) { return nl_error(mut vm,"ERR_INVALID_ARG_VALUE","ECDH keys must include a supported curve") }
+    let private_curve = nd_get(mut vm,private_key,"_curve")
+    let public_curve = nd_get(mut vm,public_key,"_curve")
+    if val_is_str(private_curve) && val_is_str(public_curve) && nd_text(mut vm,private_curve) != nd_text(mut vm,public_curve) {
+        return nl_error(mut vm,"ERR_CRYPTO_INCOMPATIBLE_KEY","ECDH keys use different curves")
+    }
+    let private_raw = nd_get(mut vm,private_key,"_cngPrivate")
+    if val_is_nullish(private_raw) { private_raw = nd_get(mut vm,private_key,"_bytes") }
+    let own_public = nd_get(mut vm,private_key,"_public")
+    if val_is_nullish(own_public) { own_public = SLOT_NULL }
+    let peer_raw = nd_get(mut vm,public_key,"_bytes")
+    if val_is_nullish(peer_raw) { peer_raw = nd_get(mut vm,public_key,"_public") }
+    if val_is_nullish(private_raw) || val_is_nullish(peer_raw) { return nl_error(mut vm,"ERR_INVALID_ARG_VALUE","Missing ECDH key material") }
+    let result = necdh_host(mut vm,[val_num(2.0),curve,private_raw,own_public,peer_raw])
+    if vm.has_exception || vm.has_fatal { return SLOT_UNDEF }
+    necdh_output(mut vm,result,SLOT_UNDEF)
+}
+
+priv fn necdh_call(mut vm: Vm, op: u64, receiver: Slot, args: Vec<Slot>, ctor: bool) -> Slot
+    needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    let a = bi_core_arg(args,0u64)
+    let b = bi_core_arg(args,1u64)
+    let c = bi_core_arg(args,2u64)
+    if op == NECDH_CTOR || op == NECDH_CREATE {
+        let cls = nd_get(mut vm,nd_load(mut vm,"crypto"),"ECDH")
+        let obj = vm_new_instance(mut vm,cls)
+        return necdh_init(mut vm,obj,a,true)
+    }
+    if op == NECDH_CURVES { return nl_strings(mut vm,"prime256v1 secp384r1 secp521r1") }
+    if op == NECDH_DIFFIE { return necdh_diffie(mut vm,a) }
+    if op == NECDH_GENERATE { return necdh_generate(mut vm,receiver,a,b) }
+    if op == NECDH_SECRET { return necdh_compute(mut vm,receiver,a,b,c) }
+    if op == NECDH_PRIVATE { return necdh_get_private(mut vm,receiver,a) }
+    if op == NECDH_PUBLIC { return necdh_get_public(mut vm,receiver,a,b) }
+    if op == NECDH_SET_PRIVATE { return necdh_set_private(mut vm,receiver,a,b) }
+    if op == NECDH_SET_PUBLIC { return necdh_set_public(mut vm,receiver,a,b) }
+    vm_throw_type(mut vm,"Unknown ECDH operation")
+    SLOT_UNDEF
+}

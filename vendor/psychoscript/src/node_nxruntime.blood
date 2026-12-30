@@ -21,6 +21,7 @@ priv fn nx_module(mut vm: Vm, name: str) -> Slot needs { ps.Host, ps.Secrets, ps
         nd_set(mut vm,primary,"setupPrimary",setup)
         nd_set(mut vm,primary,"setupMaster",setup)
         nd_method(mut vm,primary,"disconnect",9523,1)
+        ncluster_install(mut vm,primary)
         return primary
     }
     if name == "v8" {
@@ -35,6 +36,9 @@ priv fn nx_module(mut vm: Vm, name: str) -> Slot needs { ps.Host, ps.Secrets, ps
     nd_set(mut vm,api,"Session",nd_ctor(mut vm,"Session",if name == "inspector" { 9530u64 } else { 9531u64 },0))
     if name == "inspector" || name == "inspector/promises" { nip_install(mut vm,api) }
     nd_method(mut vm,api,"url",9532,0)
+    nd_method(mut vm,api,"open",10270,3)
+    nd_method(mut vm,api,"close",10271,0)
+    nd_method(mut vm,api,"waitForDebugger",10272,0)
     api
 }
 
@@ -134,7 +138,7 @@ priv fn nx_runtime_call(mut vm: Vm, op: u64, receiver: Slot, args: Vec<Slot>) ->
         nd_hide(mut vm,session,"post",nd_func(mut vm,"post",if op == 9530 { 9535u64 } else { 9536u64 },3))
         return session
     }
-    if op == 9532 { return SLOT_UNDEF }
+    if op == 9532 { return ndebug_call(mut vm,op,[]) }
     let connected = nd_get(mut vm,receiver,"_connected").raw == SLOT_TRUE.raw
     if op == 9533 || op == 9534 {
         if op == 9533 && connected { return nl_error(mut vm,"ERR_INSPECTOR_ALREADY_CONNECTED","The inspector session is already connected") }

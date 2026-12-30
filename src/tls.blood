@@ -32,12 +32,14 @@ priv fn tls_ready(p: u64) -> ps.Return needs { std.Unsafe, Win } {
 priv fn tls_event(kind: u32) -> ps.Return needs { Win } { tls_record(kind,0u64,0u64) }
 
 priv fn tls(name: str, args: Vec<ps.Value>) -> ps.Return needs { std.Unsafe, Win } {
+    if name == "tls.set-default-ca" { return sch_set_defaults(args) }
     let id = number_arg(args,0).to_u32()
     if name == "tls.open" && args.len() == 3 && args[2u64] is .Bytes { data } {
         let target = arg_text(args,1)
         if target.contains("\x00") { return fault("Invalid TLS parameters") }
         let key = tls_open(id != 0,target,data)
         if key == -3 { return fault("TLS servers require a named Windows key in BLOOD_REPL_TLS_KEY") }
+        if key == -4 { return fault("Could not configure custom TLS trust") }
         if key < 0 { return fault("Could not open TLS credentials ($key)") }
         return number_return(key.to_f64())
     }
@@ -145,6 +147,7 @@ priv fn sch_handshake(p: u64, desc: u64, fresh: bool, server: bool, closing: boo
     }
     if input != 0 { sch_consume(p,desc + 16u64) }
     if status == 0 {
+        if load8(p + SCH_TRUST) != 0 && !sch_validate_peer(p) { return sch_error() }
         if Win.sch_query(context,4u32,p + SCH_SIZES) != 0 { return sch_error() }
         store8(p + SCH_READY,1u8)
     }

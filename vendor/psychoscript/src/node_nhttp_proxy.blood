@@ -1,0 +1,30 @@
+namespace ps
+
+priv fn nhttp_proxy(mut vm: Vm, opts: Slot, req: Slot) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    let agent = nd_get(mut vm,opts,"agent")
+    if !val_is_obj(agent) || ops_truthy(vm,nd_get(mut vm,opts,"socketPath")) { return SLOT_UNDEF }
+    let options = nd_get(mut vm,agent,"options")
+    if !val_is_obj(options) { return SLOT_UNDEF }
+    let vars = nd_get(mut vm,options,"proxyEnv")
+    if !val_is_obj(vars) { return SLOT_UNDEF }
+    let proxy = nn_or(vm,nd_get(mut vm,vars,"http_proxy"),nd_get(mut vm,vars,"HTTP_PROXY"))
+    if !ops_truthy(vm,proxy) { return SLOT_UNDEF }
+    let bypass = nn_or(vm,nd_get(mut vm,vars,"no_proxy"),nd_get(mut vm,vars,"NO_PROXY"))
+    if val_is_str(bypass) {
+        let host = std_ascii_lower(nhttp_text(mut vm,req,"host"))
+        let port = nd_text(mut vm,nn_or(vm,nd_get(mut vm,opts,"port"),val_num(80.0)))
+        let authority = "$host:$port"
+        let list = std_ascii_lower(nd_text(mut vm,bypass))
+        for item in list.split(",") {
+            let rule = item.trim()
+            if rule.starts_with("*.") { rule = rule[1u64..rule.len()].clone() }
+            if rule == "*" || rule == host || rule == authority || (rule.starts_with(".") && (host.ends_with(rule) || authority.ends_with(rule))) { return SLOT_UNDEF }
+        }
+    }
+    let url = nd_new(mut vm,nd_global(mut vm,"URL"),[proxy])
+    if vm.has_exception { return SLOT_UNDEF }
+    if nhttp_text(mut vm,url,"protocol") != "http:" || nhttp_flag(mut vm,url,"username") || nhttp_flag(mut vm,url,"password") {
+        return nl_error(mut vm,"ERR_INVALID_URL","Only unauthenticated HTTP proxies are supported")
+    }
+    url
+}

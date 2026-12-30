@@ -1,0 +1,177 @@
+namespace ps
+
+priv fn nw_post_message_to_thread(mut vm: Vm, args: Vec<Slot>) -> Slot
+    needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    let target = bi_core_arg(args,0u64)
+    let state = nw_state(vm)
+    let current = nd_get(mut vm,state,"thread")
+    if !val_is_num(target) || val_as_num(target) < 0.0 || (val_as_num(target) == 0.0 && val_as_num(current) <= 0.0) {
+        vm_throw_type(mut vm,"threadId must be a non-negative integer")
+        return SLOT_UNDEF
+    }
+    let value = bi_core_arg(args,1u64)
+    let packed = nw_pack(mut vm,value)
+    if vm.has_exception || vm.has_fatal { return SLOT_UNDEF }
+    let promise_id = prom_new(mut vm)
+    if promise_id == PROM_BAD { return SLOT_UNDEF }
+    let promise = nd_root(mut vm,val_obj(promise_id))
+    let result = nd_host(mut vm,"worker.post",[target,packed])
+    if vm.has_exception {
+        let reason = vm.exception
+        vm.has_exception = false
+        prom_reject(mut vm,promise_id,reason)
+    } else if val_is_num(result) && val_as_num(result) > 0.0 {
+        prom_fulfill(mut vm,promise_id,SLOT_UNDEF)
+    } else {
+        let err = vm_make_error(mut vm,"Error","Worker thread is unavailable")
+        prom_reject(mut vm,promise_id,err)
+    }
+    promise
+}
+
+priv fn nw_lock_release(mut vm: Vm, entry: Slot)
+    needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    let held = nd_get(mut vm,entry,"held")
+    if !ops_truthy(vm,held) { return }
+    nd_set(mut vm,entry,"held",SLOT_FALSE)
+    let name = nd_get(mut vm,entry,"name")
+    let token = nd_get(mut vm,entry,"token")
+    let _ = nd_host(mut vm,"worker.lock.release",[name,token])
+}
+
+priv fn nw_lock_finish(mut vm: Vm, entry: Slot, value: Slot, rejected: bool)
+    needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    nw_lock_release(mut vm,entry)
+    let promise = nd_get(mut vm,entry,"promise")
+    if !prom_is_promise(vm,promise) { return }
+    if rejected { prom_reject(mut vm,val_as_id(promise),value) }
+    else { prom_resolve(mut vm,val_as_id(promise),value) }
+}
+
+priv fn nw_lock_done(mut vm: Vm, entry: Slot, value: Slot, rejected: bool)
+    needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    nd_set(mut vm,entry,"active",SLOT_FALSE)
+    nw_lock_finish(mut vm,entry,value,rejected)
+}
+
+priv fn nw_lock_enter(mut vm: Vm, entry: Slot)
+    needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    if !ops_truthy(vm,nd_get(mut vm,entry,"active")) { return }
+    nd_set(mut vm,entry,"active",SLOT_FALSE)
+    let callback = nd_get(mut vm,entry,"callback")
+    let held = ops_truthy(vm,nd_get(mut vm,entry,"held"))
+    let lock = nd_obj(mut vm)
+    nd_set(mut vm,lock,"name",nd_get(mut vm,entry,"name"))
+    nd_set(mut vm,lock,"mode",nd_get(mut vm,entry,"mode"))
+    let result = nd_call(mut vm,callback,SLOT_UNDEF,[if held { lock } else { SLOT_NULL }])
+    if vm.has_exception {
+        let reason = vm.exception
+        vm.has_exception = false
+        nw_lock_finish(mut vm,entry,reason,true)
+        return
+    }
+    if prom_is_promise(vm,result) {
+        let ok = nd_closure(mut vm,"lockDone",7821u64,1u8,entry)
+        let bad = nd_closure(mut vm,"lockFailed",7822u64,1u8,entry)
+        let _ = nd_invoke(mut vm,result,"then",[ok,bad])
+        if vm.has_exception {
+            let reason = vm.exception
+            vm.has_exception = false
+            nw_lock_finish(mut vm,entry,reason,true)
+        }
+    } else { nw_lock_finish(mut vm,entry,result,false) }
+}
+
+priv fn nw_lock_poll(mut vm: Vm, entry: Slot)
+    needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    if !ops_truthy(vm,nd_get(mut vm,entry,"active")) { return }
+    let name = nd_get(mut vm,entry,"name")
+    let mode = nd_get(mut vm,entry,"mode")
+    let token = nd_host(mut vm,"worker.lock.acquire",[name,mode])
+    if vm.has_exception {
+        let reason = vm.exception
+        vm.has_exception = false
+        nw_lock_done(mut vm,entry,reason,true)
+    } else if val_is_num(token) && val_as_num(token) < 0.0 {
+        let err = vm_make_error(mut vm,"Error","Worker locks are unavailable")
+        nw_lock_done(mut vm,entry,err,true)
+    } else if val_is_num(token) && val_as_num(token) > 0.0 {
+        nd_set(mut vm,entry,"token",token)
+        nd_set(mut vm,entry,"held",SLOT_TRUE)
+        nw_lock_enter(mut vm,entry)
+    } else if ops_truthy(vm,nd_get(mut vm,entry,"ifAvailable")) {
+        nw_lock_enter(mut vm,entry)
+    } else { nw_schedule(mut vm,entry,7820u64,2.0) }
+}
+
+priv fn nw_lock_request(mut vm: Vm, _receiver: Slot, args: Vec<Slot>) -> Slot
+    needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    let name = bi_core_arg(args,0u64)
+    if !val_is_str(name) { vm_throw_type(mut vm,"Lock name must be a string"); return SLOT_UNDEF }
+    let second = bi_core_arg(args,1u64)
+    let third = bi_core_arg(args,2u64)
+    let options = if ops_is_callable(vm,second) { nd_obj(mut vm) } else { second }
+    let callback = if ops_is_callable(vm,second) { second } else { third }
+    if !val_is_undef(options) && !val_is_obj(options) { vm_throw_type(mut vm,"Lock options must be an object"); return SLOT_UNDEF }
+    if !ops_is_callable(vm,callback) { vm_throw_type(mut vm,"Lock callback must be a function"); return SLOT_UNDEF }
+    let opts = if val_is_undef(options) { nd_obj(mut vm) } else { options }
+    let mode_slot = nd_get(mut vm,opts,"mode")
+    let mode = if val_is_undef(mode_slot) { "exclusive" } else { nd_text(mut vm,mode_slot) }
+    if mode != "exclusive" && mode != "shared" { vm_throw_type(mut vm,"Lock mode must be 'exclusive' or 'shared'"); return SLOT_UNDEF }
+    let promise_id = prom_new(mut vm)
+    if promise_id == PROM_BAD { return SLOT_UNDEF }
+    let promise = nd_root(mut vm,val_obj(promise_id))
+    let entry = nd_obj(mut vm)
+    nd_set(mut vm,entry,"promise",promise)
+    nd_set(mut vm,entry,"name",name)
+    nd_set(mut vm,entry,"mode",nd_str(mut vm,mode))
+    nd_set(mut vm,entry,"callback",callback)
+    nd_set(mut vm,entry,"ifAvailable",val_bool(ops_truthy(vm,nd_get(mut vm,opts,"ifAvailable"))))
+    nd_set(mut vm,entry,"active",SLOT_TRUE)
+    nd_set(mut vm,entry,"held",SLOT_FALSE)
+    nw_lock_poll(mut vm,entry)
+    promise
+}
+
+priv fn nw_lock_query(mut vm: Vm) -> Slot
+    needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    let held = nw_array(mut vm,[])
+    let pending = nw_array(mut vm,[])
+    let raw = nd_host(mut vm,"worker.lock.query",[])
+    if !vm.has_exception && val_is_obj(raw) {
+        let n = bi_arr_len(mut vm,raw)
+        for i in 0u64..n {
+            let item = bi_arr_get(mut vm,raw,i)
+            let row = nd_obj(mut vm)
+            nd_set(mut vm,row,"name",nd_get(mut vm,item,"name"))
+            nd_set(mut vm,row,"mode",nd_get(mut vm,item,"mode"))
+            let target = if ops_truthy(vm,nd_get(mut vm,item,"held")) { held } else { pending }
+            let _ = bi_arr_push(mut vm,target,[row])
+        }
+    }
+    let out = nd_obj(mut vm)
+    nd_set(mut vm,out,"held",held)
+    nd_set(mut vm,out,"pending",pending)
+    nw_resolved(mut vm,out)
+}
+
+priv fn nw_thread_poll(mut vm: Vm, parent: Slot)
+    needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    if nw_closed(mut vm,parent) { return }
+    let process = nd_load(mut vm,"process")
+    let event = nd_str(mut vm,"workerMessage")
+    let listeners = nd_invoke(mut vm,process,"listenerCount",[event])
+    if !ops_truthy(vm,listeners) { return }
+    for _ in 0u64..16u64 {
+        let raw = nd_host(mut vm,"worker.thread.read",[])
+        if vm.has_exception || !ops_truthy(vm,raw) { break }
+        if val_is_num(raw) && val_as_num(raw) < 0.0 { return }
+        let parts = nd_text(mut vm,raw).split("\x00")
+        if parts.len() < 3u64 { continue }
+        let source = ops_to_number(mut vm,nd_str(mut vm,parts[1u64])) ?? 0.0
+        let value = nw_unpack(mut vm,nd_str(mut vm,parts[2u64]))
+        let _ = nd_invoke(mut vm,process,"emit",[event,value,val_num(source)])
+        if vm.has_exception || vm.has_fatal { break }
+    }
+    if !vm.has_exception && !vm.has_fatal { nw_schedule(mut vm,parent,3619u64,2.0) }
+}

@@ -25,6 +25,12 @@ priv fn ncrypto_module(mut vm: Vm, name: str) -> Slot
     let hmac_proto = ncrypto_class(mut vm,exports,"Hmac",8003u64,2u8)
     nd_hide(mut vm,hmac_proto,"update",update)
     nd_hide(mut vm,hmac_proto,"digest",digest)
+    necdh_install(mut vm,exports)
+    ndh_install(mut vm,exports)
+    nprime_install(mut vm,exports)
+    nargon_install(mut vm,exports)
+    ncert_install(mut vm,exports)
+    nrsa_install(mut vm,exports)
     let key_proto = ncrypto_class(mut vm,exports,"KeyObject",8017u64,0u8)
     nd_hide(mut vm,key_proto,"export",nd_func(mut vm,"export",8005u64,1u8))
     nd_hide(mut vm,key_proto,"equals",nd_func(mut vm,"equals",8016u64,1u8))
@@ -149,7 +155,7 @@ priv fn ncrypto_buffer(mut vm: Vm, move data: Vec<u8>) -> Slot {
 
 priv fn ncrypto_input_bytes(mut vm: Vm, value: Slot, encoding: Slot) -> Option<Vec<u8>>
     needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
-    if val_is_obj(value) && bi_core_class_tag(mut vm,value) == "KeyObject" {
+    if val_is_obj(value) && ncrypto_is_key(mut vm,value) {
         let raw = nd_get(mut vm,value,"_bytes")
         if vm.has_exception || vm.has_fatal { return .None }
         return bi_typed_any_bytes(mut vm,raw)
@@ -283,6 +289,12 @@ priv fn ncrypto_timing_safe_equal(mut vm: Vm, left: Slot, right: Slot) -> Slot {
     val_bool(diff == 0u8)
 }
 
+priv fn ncrypto_is_key(mut vm: Vm, value: Slot) -> bool
+    needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    let ctor = nd_get(mut vm,nd_load(mut vm,"crypto"),"KeyObject")
+    ops_instanceof(mut vm,value,ctor) ?? false
+}
+
 priv fn ncrypto_key_object(mut vm: Vm, key_type: str, move bytes: Vec<u8>, format: str, asymmetric: str) -> Slot
     needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
     let exports = nd_load(mut vm,"crypto")
@@ -309,7 +321,7 @@ priv fn ncrypto_key_object(mut vm: Vm, key_type: str, move bytes: Vec<u8>, forma
 
 priv fn ncrypto_key_input(mut vm: Vm, input: Slot, encoding: Slot, wanted: str) -> Slot
     needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
-    if val_is_obj(input) && bi_core_class_tag(mut vm,input) == "KeyObject" {
+    if val_is_obj(input) && ncrypto_is_key(mut vm,input) {
         if wanted == "secret" {
             vm_throw_type(mut vm,"createSecretKey expects binary key material")
             return SLOT_UNDEF
@@ -367,10 +379,11 @@ priv fn ncrypto_key_input(mut vm: Vm, input: Slot, encoding: Slot, wanted: str) 
 
 priv fn ncrypto_key_export(mut vm: Vm, key: Slot, options: Slot) -> Slot
     needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
-    if !val_is_obj(key) || bi_core_class_tag(mut vm,key) != "KeyObject" {
+    if !val_is_obj(key) || !ncrypto_is_key(mut vm,key) {
         vm_throw_type(mut vm,"KeyObject.prototype.export called on an incompatible receiver")
         return SLOT_UNDEF
     }
+    if nd_text(mut vm,nd_get(mut vm,key,"_format")) == "pfx" { return nl_error(mut vm,"ERR_NOT_SUPPORTED","Provider-managed private keys cannot be exported") }
     let key_type = nd_text(mut vm,nd_get(mut vm,key,"_type"))
     let raw = nd_get(mut vm,key,"_bytes")
     if key_type == "secret" && val_is_obj(options) {
@@ -405,11 +418,11 @@ priv fn ncrypto_key_export(mut vm: Vm, key: Slot, options: Slot) -> Slot
 
 priv fn ncrypto_key_equals(mut vm: Vm, left: Slot, right: Slot) -> Slot
     needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
-    if !val_is_obj(left) || bi_core_class_tag(mut vm,left) != "KeyObject" {
+    if !val_is_obj(left) || !ncrypto_is_key(mut vm,left) {
         vm_throw_type(mut vm,"KeyObject.prototype.equals called on an incompatible receiver")
         return SLOT_UNDEF
     }
-    if !val_is_obj(right) || bi_core_class_tag(mut vm,right) != "KeyObject" { return val_bool(false) }
+    if !val_is_obj(right) || !ncrypto_is_key(mut vm,right) { return val_bool(false) }
     let lt = nd_text(mut vm,nd_get(mut vm,left,"_type"))
     let rt = nd_text(mut vm,nd_get(mut vm,right,"_type"))
     if lt != rt { return val_bool(false) }
@@ -671,7 +684,7 @@ priv fn ncrypto_call(mut vm: Vm, op: u64, receiver: Slot, args: Vec<Slot>, ctor:
     if op == 1305 || op == 8003 {
         let encoding = if val_is_undef(c) { SLOT_UNDEF } else { nd_get(mut vm,c,"encoding") }
         if vm.has_exception { return SLOT_UNDEF }
-        key = if val_is_obj(b) && bi_core_class_tag(mut vm,b) == "KeyObject" {
+        key = if val_is_obj(b) && ncrypto_is_key(mut vm,b) {
             let raw_key = nd_get(mut vm,b,"_bytes")
             bi_typed_buf_from(mut vm,[raw_key])
         } else {

@@ -18,6 +18,7 @@ priv fn dispose(socket: Socket) needs { std.Unsafe, Win, Http } {
 
 priv fn release_all(state: std.sync.Shared<std.sync.Mutex<Pool>>) needs { Http, std.Unsafe, Win, Own } {
     child_reset()
+    cert_reset_keys()
     tls_reset()
 
     close_host_handles()

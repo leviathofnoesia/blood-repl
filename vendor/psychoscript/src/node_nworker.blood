@@ -97,6 +97,11 @@ priv fn nworker_module(mut vm: Vm, _name: str) -> Slot
     nd_method(mut vm,api,"isMarkedAsUncloneable",7811u64,1u8)
     nd_method(mut vm,api,"isMarkedAsUntransferable",7812u64,1u8)
     nd_method(mut vm,api,"moveMessagePortToContext",7813u64,2u8)
+    nd_method(mut vm,api,"postMessageToThread",7814u64,4u8)
+    let locks = nd_obj(mut vm)
+    nd_method(mut vm,locks,"request",7815u64,3u8)
+    nd_method(mut vm,locks,"query",7816u64,0u8)
+    nd_set(mut vm,api,"locks",locks)
     let share_env = nd_obj(mut vm)
     nd_set(mut vm,api,"SHARE_ENV",share_env)
     nd_set(mut vm,api,"isMainThread",val_bool(main))
@@ -107,6 +112,9 @@ priv fn nworker_module(mut vm: Vm, _name: str) -> Slot
     if main {
         nd_set(mut vm,api,"workerData",SLOT_NULL)
         nd_set(mut vm,api,"parentPort",SLOT_NULL)
+        let thread_drain = nd_closure(mut vm,"workerMessageDrain",3619u64,0u8,state)
+        nd_hide(mut vm,vm.hooks[4u64],"workerMessageDrain",thread_drain)
+        nw_schedule(mut vm,state,3619u64,2.0)
     } else {
         let parent = nd_new(mut vm,base,[thread])
         nd_set(mut vm,api,"parentPort",parent)
@@ -121,6 +129,9 @@ priv fn nworker_module(mut vm: Vm, _name: str) -> Slot
         let drain = nd_closure(mut vm,"drain",3616u64,0u8,parent)
         let api_root = vm.hooks[4u64]
         nd_hide(mut vm,api_root,"workerDrain",drain)
+        let thread_drain = nd_closure(mut vm,"workerMessageDrain",3619u64,0u8,parent)
+        nd_hide(mut vm,api_root,"workerMessageDrain",thread_drain)
+        nw_schedule(mut vm,parent,3619u64,2.0)
     }
     api
 }
@@ -259,6 +270,12 @@ priv fn nworker_extra(mut vm: Vm, op: u64, receiver: Slot, args: Vec<Slot>, _cto
     if op == 7811u64 { let list = nd_get(mut vm,state,"uncloneable"); return val_bool(nw_marked(vm,list,bi_core_arg(args,0u64))) }
     if op == 7812u64 { let list = nd_get(mut vm,state,"untransferable"); return val_bool(nw_marked(vm,list,bi_core_arg(args,0u64))) }
     if op == 7813u64 { return bi_core_arg(args,0u64) }
+    if op == 7814u64 { return nw_post_message_to_thread(mut vm,args) }
+    if op == 7815u64 { return nw_lock_request(mut vm,receiver,args) }
+    if op == 7816u64 { return nw_lock_query(mut vm) }
+    if op == 7820u64 { nw_lock_poll(mut vm,nd_env(vm)); return SLOT_UNDEF }
+    if op == 7821u64 { let env = nd_env(vm); nw_lock_done(mut vm,env,bi_core_arg(args,0u64),false); return bi_core_arg(args,0u64) }
+    if op == 7822u64 { let env = nd_env(vm); nw_lock_done(mut vm,env,bi_core_arg(args,0u64),true); return bi_core_arg(args,0u64) }
     vm_throw_type(mut vm,"Unknown worker_threads operation")
     SLOT_UNDEF
 }
@@ -307,5 +324,6 @@ priv fn nworker_call(mut vm: Vm, op: u64, receiver: Slot, args: Vec<Slot>, ctor:
     }
     if op == 3617 { nw_parent_poll(mut vm,env) }
     if op == 3618 { nw_poll(mut vm,env) }
+    if op == 3619 { nw_thread_poll(mut vm,env) }
     SLOT_UNDEF
 }

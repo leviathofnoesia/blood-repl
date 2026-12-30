@@ -3,6 +3,7 @@ namespace blood_repl
 // Only the owner thread can access TLS. The VM gets a generation number,
 // never a pointer to a credential, context or certificate.
 priv const G_TLS_CHANNELS: u64 = 288u64
+priv const G_TLS_DEFAULTS: u64 = 368u64
 priv const SCH_LIMIT: u64 = 64u64
 priv const SCH_INVALID: u64 = 0xffffffffffffffffu64
 
@@ -20,6 +21,9 @@ priv const SCH_TARGET: u64 = 72u64
 priv const SCH_INPUT: u64 = 80u64
 priv const SCH_LENGTH: u64 = 88u64
 priv const SCH_CAP: u64 = 96u64
+priv const SCH_TRUST: u64 = 104u64
+priv const SCH_ENGINE: u64 = 112u64
+priv const SCH_STORE: u64 = 120u64
 
 priv fn sch_slot(table: u64, id: u32) -> u64 {
     table + 8u64 + (id.to_u64() % SCH_LIMIT) * 8u64
@@ -37,6 +41,10 @@ priv fn sch_valid(handle: u64) -> bool needs { std.Unsafe } {
 }
 
 priv fn sch_release_channel(p: u64) needs { std.Unsafe, Win } {
+    let engine = load64(p + SCH_ENGINE)
+    if engine != 0 { Win.cert_free_chain_engine(engine) }
+    let store = load64(p + SCH_STORE)
+    if store != 0 { let _ = Win.close_store(store,0u32) }
     if sch_valid(p + SCH_CTX) { let _ = Win.sch_delete(p + SCH_CTX) }
     if sch_valid(p + SCH_CREDS) { let _ = Win.sch_free_credentials(p + SCH_CREDS) }
     let cert = load64(p + SCH_CERT)
@@ -56,13 +64,14 @@ priv fn tls_drop(id: u32) needs { std.Unsafe, Win } {
 priv fn tls_reset() needs { std.Unsafe, Win } {
     let slot = process_state() + G_TLS_CHANNELS
     let table = load64(slot)
-    if table == 0 { return }
+    if table == 0 { sch_clear_defaults(); return }
     store64(slot,0u64)
     for i in 0u64..SCH_LIMIT {
         let p = load64(sch_slot(table,i.to_u32()))
         if p != 0 { sch_release_channel(p) }
     }
     free_mem(table)
+    sch_clear_defaults()
 }
 
 // The caller supplies only a public certificate. The Windows key name
@@ -105,8 +114,9 @@ priv fn sch_acquire(p: u64, server: bool, der: [u8]) -> i32 needs { std.Unsafe, 
         store32(cred + 8u64,1u32)
         store64(cred + 16u64,p + SCH_CERT)
     } else {
-        // Automatic certificate validation, no default credentials, strong crypto.
-        store32(cred + 52u64,0x00400030u32)
+        // Custom roots use an exclusive CryptoAPI chain engine after the
+        // handshake. Otherwise keep Schannel's automatic system validation.
+        store32(cred + 52u64,if load8(p + SCH_TRUST) != 0 { 0x00400018u32 } else { 0x00400030u32 })
     }
     let package_name = std.sys.utf8_to_utf16_nul("Microsoft Unified Security Protocol Provider")
     Win.sch_credentials(0u64,package_name,if server { 1u32 } else { 2u32 },0u64,cred,0u64,0u64,p + SCH_CREDS,0u64)
@@ -127,7 +137,7 @@ priv fn tls_open(server: bool, target: str, der: [u8]) -> i32 needs { std.Unsafe
         if load64(sch_slot(table,id)) == 0 { break }
     }
     if load64(sch_slot(table,id)) != 0 { return -1 }
-    let p = alloc(104u64)
+    let p = alloc(128u64)
     if p == 0 { return -1 }
     store32(p,id)
     if server { store8(p + SCH_SERVER,1u8) }
@@ -137,6 +147,10 @@ priv fn tls_open(server: bool, target: str, der: [u8]) -> i32 needs { std.Unsafe
     if wide == 0 || wide_len(wide) > 255 {
         sch_release_channel(p)
         return -1
+    }
+    if !server && !sch_attach_trust(p) {
+        sch_release_channel(p)
+        return -4
     }
     let status = sch_acquire(p,server,der)
     if status != 0 {
