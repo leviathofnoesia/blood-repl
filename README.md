@@ -5,7 +5,7 @@
 **A JavaScript REPL and MCP server written in [Blood](https://blood-lang.org).**<br>
 One Windows executable. No Node.js installation or npm packages required.
 
-[**Download for Windows x64**](https://github.com/leviathofnoesia/blood-repl/releases/download/v1.6.0-preview.3/blood-repl-1.6.0-preview.3-windows-x64.zip) · [SHA-256](https://github.com/leviathofnoesia/blood-repl/releases/download/v1.6.0-preview.3/blood-repl-1.6.0-preview.3-windows-x64.zip.sha256) · [Quick start](#quick-start) · [MCP](#connect-an-mcp-client) · [Permissions](#permissions) · [Compatibility](#compatibility)
+[**Download for Windows x64**](https://github.com/leviathofnoesia/blood-repl/releases/download/v1.6.0-preview.4/blood-repl-1.6.0-preview.4-windows-x64.zip) · [SHA-256](https://github.com/leviathofnoesia/blood-repl/releases/download/v1.6.0-preview.4/blood-repl-1.6.0-preview.4-windows-x64.zip.sha256) · [Quick start](#quick-start) · [MCP](#connect-an-mcp-client) · [Permissions](#permissions) · [Compatibility](#compatibility)
 
 </div>
 
@@ -13,7 +13,7 @@ One Windows executable. No Node.js installation or npm packages required.
 
 ## Quick start
 
-**Experimental preview** · [1.6.0-preview.3](https://github.com/leviathofnoesia/blood-repl/releases/tag/v1.6.0-preview.3) · Windows x64 with x86-64-v3 support (including AVX2).
+**Experimental preview** · [1.6.0-preview.4](https://github.com/leviathofnoesia/blood-repl/releases/tag/v1.6.0-preview.4) · Windows x64 with x86-64-v3 support (including AVX2).
 
 Unzip the download, open PowerShell in that folder and run `.\blood-repl.exe`. Paste these lines one at a time.
 
@@ -83,7 +83,7 @@ The compiler reads both bundled packages from this checkout. The build uses clan
 
 ## Compatibility
 
-Blood REPL uses PsychoScript and native Blood modules. Version fields identify the compatibility target. The preview.3 download includes 1,321 of Node.js 26.13.1’s 1,401 enumerable exports. The development build loads all 59 public modules and includes all 1,401 reference exports. Some features are partial. See [the compatibility notes](COMPATIBILITY.md) before using Node packages. Timers advance during submissions. Native extensions must use the supported Node-API surface. V8-bound add-ons cannot run.
+Blood REPL uses PsychoScript and native Blood modules. Version fields identify the compatibility target. This preview loads all 59 public modules and includes all 1,401 enumerable exports in Node.js 26.13.1. Some features are partial. See [the compatibility notes](COMPATIBILITY.md) before using Node packages. Timers advance during submissions. Native extensions must use the supported Node-API surface. V8-bound add-ons cannot run.
 
 ## License
 

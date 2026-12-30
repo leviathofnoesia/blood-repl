@@ -16,7 +16,7 @@ priv fn display(out: ps.OutcomeData) -> str {
     text
 }
 
-priv const VERSION: str = "1.6.0-preview.3"
+priv const VERSION: str = "1.6.0-preview.4"
 
 priv struct Options {
     config: ps.ReplOptions

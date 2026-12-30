@@ -1,10 +1,10 @@
 # Node compatibility
 
-Windows x64 development build after 1.6.0-preview.3. Reference runtime Node.js 26.13.1.
+Windows x64 1.6.0-preview.4. Reference runtime Node.js 26.13.1.
 
 ## Measured coverage
 
-All 59 public modules loaded. The inventory compares Object.keys(require(name)) and excludes module names beginning with an underscore. It preserves prefix-only names. Blood exposes all 1,401 reference names (100%). The development build adds 80 names since preview.3. The final 31 cover crypto (19), inspector and inspector/promises (3 each), tls (1) and v8 (5). This count measures names only.
+All 59 public modules loaded. The inventory compares Object.keys(require(name)) and excludes module names beginning with an underscore. It preserves prefix-only names. Blood exposes all 1,401 reference names (100%). This preview adds 80 names since preview.3. The final 31 cover crypto (19), inspector and inspector/promises (3 each), tls (1) and v8 (5). This count measures names only.
 
 ## Runtime checks
 
