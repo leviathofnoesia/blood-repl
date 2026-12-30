@@ -1,0 +1,149 @@
+namespace blood_repl
+
+// Only the owner thread can access TLS. The VM gets a generation number,
+// never a pointer to a credential, context or certificate.
+priv const G_TLS_CHANNELS: u64 = 288u64
+priv const SCH_LIMIT: u64 = 64u64
+priv const SCH_INVALID: u64 = 0xffffffffffffffffu64
+
+// Channel layout: id, server, ready, closing, announced, two 16-byte
+// SecHandles, SecPkgContext_StreamSizes, certificate, target and buffered input.
+priv const SCH_SERVER: u64 = 4u64
+priv const SCH_READY: u64 = 5u64
+priv const SCH_CLOSING: u64 = 6u64
+priv const SCH_ANNOUNCED: u64 = 7u64
+priv const SCH_CREDS: u64 = 8u64
+priv const SCH_CTX: u64 = 24u64
+priv const SCH_SIZES: u64 = 40u64
+priv const SCH_CERT: u64 = 64u64
+priv const SCH_TARGET: u64 = 72u64
+priv const SCH_INPUT: u64 = 80u64
+priv const SCH_LENGTH: u64 = 88u64
+priv const SCH_CAP: u64 = 96u64
+
+priv fn sch_slot(table: u64, id: u32) -> u64 {
+    table + 8u64 + (id.to_u64() % SCH_LIMIT) * 8u64
+}
+
+priv fn tls_channel(id: u32) -> u64 needs { std.Unsafe, Win } {
+    let table = load64(process_state() + G_TLS_CHANNELS)
+    if id == 0 || table == 0 { return 0 }
+    let p = load64(sch_slot(table,id))
+    if p != 0 && load32(p) == id { p } else { 0u64 }
+}
+
+priv fn sch_valid(handle: u64) -> bool needs { std.Unsafe } {
+    load64(handle) != SCH_INVALID && load64(handle + 8u64) != SCH_INVALID
+}
+
+priv fn sch_release_channel(p: u64) needs { std.Unsafe, Win } {
+    if sch_valid(p + SCH_CTX) { let _ = Win.sch_delete(p + SCH_CTX) }
+    if sch_valid(p + SCH_CREDS) { let _ = Win.sch_free_credentials(p + SCH_CREDS) }
+    let cert = load64(p + SCH_CERT)
+    if cert != 0 { let _ = Win.sch_free_cert(cert) }
+    free_mem(load64(p + SCH_TARGET))
+    free_mem(load64(p + SCH_INPUT))
+    free_mem(p)
+}
+
+priv fn tls_drop(id: u32) needs { std.Unsafe, Win } {
+    let p = tls_channel(id)
+    if p == 0 { return }
+    store64(sch_slot(load64(process_state() + G_TLS_CHANNELS),id),0u64)
+    sch_release_channel(p)
+}
+
+priv fn tls_reset() needs { std.Unsafe, Win } {
+    let slot = process_state() + G_TLS_CHANNELS
+    let table = load64(slot)
+    if table == 0 { return }
+    store64(slot,0u64)
+    for i in 0u64..SCH_LIMIT {
+        let p = load64(sch_slot(table,i.to_u32()))
+        if p != 0 { sch_release_channel(p) }
+    }
+    free_mem(table)
+}
+
+// The caller supplies only a public certificate. The Windows key name
+// comes from the host, outside the JS environment and the certificate.
+priv fn sch_server_cert(p: u64, der: [u8], info: u64) -> i32 needs { std.Unsafe, Win } {
+    let name = wide_of("BLOOD_REPL_TLS_KEY")
+    let key = alloc(1024u64)
+    defer free_mem(name)
+    defer free_mem(key)
+    if name == 0 || key == 0 { return -1 }
+    let n = Win.get_env(name,key,512u32)
+    if n == 0 || n >= 512 { return -3 }
+    if der.len() == 0 { return -1 }
+    let cert = Win.sch_cert(1u32,der,der.len().to_u32())
+    if cert == 0 { return -1 }
+    store64(p + SCH_CERT,cert)
+    let provider = wide_of("Microsoft Software Key Storage Provider")
+    if provider == 0 { return -1 }
+    defer free_mem(provider)
+    // CRYPT_KEY_PROV_INFO with zero provider type and key spec selects CNG.
+    store64(info,key)
+    store64(info + 8u64,provider)
+    if Win.sch_property(cert,2u32,0u32,info) == 0 { -1i32 } else { 0i32 }
+}
+
+priv fn sch_acquire(p: u64, server: bool, der: [u8]) -> i32 needs { std.Unsafe, Win } {
+    // Windows x64 SCH_CREDENTIALS (72), TLS_PARAMETERS (40), CRYPT_KEY_PROV_INFO (48).
+    let cred = alloc(160u64)
+    if cred == 0 { return -1 }
+    defer free_mem(cred)
+    let params = cred + 72u64
+    store32(cred,5u32)
+    store32(cred + 56u64,1u32)
+    store64(cred + 64u64,params)
+    // Disable SSL 2 and 3 and TLS 1.0 and 1.1 for the selected role.
+    store32(params + 16u64,if server { 0x154u32 } else { 0x2a8u32 })
+    if server {
+        let status = sch_server_cert(p,der,cred + 112u64)
+        if status != 0 { return status }
+        store32(cred + 8u64,1u32)
+        store64(cred + 16u64,p + SCH_CERT)
+    } else {
+        // Automatic certificate validation, no default credentials, strong crypto.
+        store32(cred + 52u64,0x00400030u32)
+    }
+    let package_name = std.sys.utf8_to_utf16_nul("Microsoft Unified Security Protocol Provider")
+    Win.sch_credentials(0u64,package_name,if server { 1u32 } else { 2u32 },0u64,cred,0u64,0u64,p + SCH_CREDS,0u64)
+}
+
+priv fn tls_open(server: bool, target: str, der: [u8]) -> i32 needs { std.Unsafe, Win } {
+    if (!server && target.len() == 0) || target.len() > 1020 || der.len() > 16777216 { return -1 }
+    let slot = process_state() + G_TLS_CHANNELS
+    let table = load64(slot)
+    if table == 0 {
+        table = alloc((SCH_LIMIT + 1u64) * 8u64)
+        if table == 0 { return -1 }
+        store64(slot,table)
+    }
+    let id = load32(table)
+    for _ in 0u64..SCH_LIMIT {
+        id = if id >= 2147483647 { 1u32 } else { id + 1u32 }
+        if load64(sch_slot(table,id)) == 0 { break }
+    }
+    if load64(sch_slot(table,id)) != 0 { return -1 }
+    let p = alloc(104u64)
+    if p == 0 { return -1 }
+    store32(p,id)
+    if server { store8(p + SCH_SERVER,1u8) }
+    for i in 0u64..4u64 { store64(p + SCH_CREDS + i * 8u64,SCH_INVALID) }
+    let wide = wide_of(target)
+    store64(p + SCH_TARGET,wide)
+    if wide == 0 || wide_len(wide) > 255 {
+        sch_release_channel(p)
+        return -1
+    }
+    let status = sch_acquire(p,server,der)
+    if status != 0 {
+        sch_release_channel(p)
+        return if status < 0 { status } else { -1i32 }
+    }
+    store32(table,id)
+    store64(sch_slot(table,id),p)
+    id.to_i32()
+}

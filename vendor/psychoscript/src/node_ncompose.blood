@@ -1,0 +1,226 @@
+namespace ps
+
+// Internal stream composition. A pipeline has a single completion count and
+// AbortController. Each pipe, iterable pump or destination owns its callbacks.
+priv fn ncompose_module(mut vm: Vm, _name: str) -> Slot {
+    let out = nd_obj(mut vm)
+    nd_method(mut vm,out,"pipeline",5500u64,0u8)
+    nd_method(mut vm,out,"pipelinePromise",5501u64,0u8)
+    nd_method(mut vm,out,"compose",5502u64,0u8)
+    nd_method(mut vm,out,"duplexify",5503u64,2u8)
+    out
+}
+
+priv fn nc_class(mut vm: Vm, name: str) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    let module = nd_load(mut vm,if name == "Readable" { "internal/readable" } else { "internal/writable" })
+    nd_get(mut vm,module,name)
+}
+
+priv fn nc_option(mut vm: Vm, key: str, flag: bool) -> Slot {
+    let options = nd_obj(mut vm)
+    nd_set(mut vm,options,key,val_bool(flag))
+    options
+}
+
+priv fn nc_watch(mut vm: Vm, stream: Slot, method: str, event: str, callback: Slot) needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    let key = nd_str(mut vm,event)
+    let _ = nd_invoke(mut vm,stream,method,[key,callback])
+}
+
+priv fn nc_eos(mut vm: Vm, s: Slot, read: bool, write: bool, cb: Slot) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    let state = nd_load(mut vm,"internal/stream_state")
+    let options = nc_option(mut vm,"readable",read)
+    nd_set(mut vm,options,"writable",val_bool(write))
+    nd_invoke(mut vm,state,"eos",[s,options,cb])
+}
+
+priv fn nc_destroy(mut vm: Vm, s: Slot, err: Slot) needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    let state = nd_load(mut vm,"internal/stream_state")
+    let _ = nd_invoke(mut vm,state,"destroyer",[s,err])
+}
+
+priv fn nc_pair(mut vm: Vm, s: Slot) -> bool needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    ns_inspect(mut vm,4206u64,s,SLOT_UNDEF).raw == SLOT_TRUE.raw
+}
+
+priv fn nc_iterable(mut vm: Vm, s: Slot, async_only: bool) -> bool needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    if prom_is_promise(vm,s) || vm.has_exception || vm.has_fatal { return false }
+    let which = if async_only { SLOT_TRUE } else { SLOT_UNDEF }
+    ns_inspect(mut vm,4207u64,s,which).raw == SLOT_TRUE.raw
+}
+
+priv fn nc_promise(mut vm: Vm) -> Slot {
+    let pid = prom_new(mut vm)
+    if pid == PROM_BAD { return SLOT_UNDEF }
+    nd_root(mut vm,val_obj(pid))
+}
+
+priv fn nc_then(mut vm: Vm, ctx: Slot, value: Slot, yes: u64, no: u64) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    if vm.has_exception || vm.has_fatal { return SLOT_UNDEF }
+    let promise = value
+    if !prom_is_promise(vm,promise) {
+        promise = nc_promise(mut vm)
+        if !val_is_obj(promise) { return SLOT_UNDEF }
+        prom_resolve(mut vm,val_as_id(promise),value)
+    }
+    let ok = if yes == 0 { SLOT_UNDEF } else { ns_bind(mut vm,ctx,yes) }
+    let fail_cb = if no == 0 { SLOT_UNDEF } else { ns_bind(mut vm,ctx,no) }
+    let p = prom_then(mut vm,val_as_id(promise),ok,fail_cb)
+    if p == PROM_BAD { return SLOT_UNDEF }
+    nd_root(mut vm,val_obj(p))
+}
+
+priv fn nc_missing(mut vm: Vm) -> Slot {
+    let e = ns_err(mut vm,"TypeError","ERR_MISSING_ARGS","The \"streams\" argument must be specified")
+    vm_throw(mut vm,e)
+    SLOT_UNDEF
+}
+
+priv fn nc_invalid(mut vm: Vm, kind: str, field: str, result: Slot) -> Slot {
+    if vm.has_exception || vm.has_fatal { return SLOT_UNDEF }
+    let id = ops_typeof(mut vm,result)
+    let actual = str_get_utf8(vm.strs,id)
+    let msg = "Expected $kind to be returned from the \"$field\" function but got $actual."
+    let e = ns_err(mut vm,"TypeError","ERR_INVALID_RETURN_VALUE",msg)
+    vm_throw(mut vm,e)
+    SLOT_UNDEF
+}
+
+priv fn nc_stages(mut vm: Vm, args: Vec<Slot>, count: u64) -> Vec<Slot> needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    let stages: Vec<Slot> = []
+    if count == 1 && bi_arr_is_array(vm,args[0u64]) {
+        let arr = args[0u64]
+        let len = nd_get(mut vm,arr,"length")
+        if val_is_num(len) {
+            for i in 0u64..val_as_num(len).to_u64() {
+                if !vm_budget_point(mut vm,i) { break }
+                stages.push(nd_get(mut vm,arr,"$i"))
+                if vm.has_exception { break }
+            }
+        }
+    } else {
+        for i in 0u64..count { stages.push(args[i]) }
+    }
+    stages
+}
+
+priv fn nc_pipeline(mut vm: Vm, args: Vec<Slot>, promise_mode: bool) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    let count = args.len()
+    let last = if count > 0 { args[count - 1u64] } else { SLOT_UNDEF }
+    let options = SLOT_UNDEF
+    let promise = SLOT_UNDEF
+    let callback = SLOT_UNDEF
+    if promise_mode {
+        promise = nc_promise(mut vm)
+        if !val_is_obj(promise) { return SLOT_UNDEF }
+        if val_is_obj(last) && !ops_is_callable(vm,last) && !ns_node(mut vm,last) &&
+           !nc_iterable(mut vm,last,false) && !ns_web(mut vm,last,true) && !ns_web(mut vm,last,false) && !nc_pair(mut vm,last) {
+            options = last
+            count -= 1u64
+        }
+    } else {
+        let need = nd_internal(mut vm,"need")
+        let key = nd_str(mut vm,"streams[stream.length - 1]")
+        let _ = nd_invoke(mut vm,need,"fn",[last,key])
+        if vm.has_exception || vm.has_fatal || count == 0 { return SLOT_UNDEF }
+        count -= 1u64
+        callback = last
+    }
+    let stages = nc_stages(mut vm,args,count)
+    let output = nc_run(mut vm,stages,callback,promise,options)
+    if !promise_mode { return output }
+    if vm.has_exception {
+        let e = ns_take(mut vm)
+        prom_reject(mut vm,val_as_id(promise),e)
+    }
+    promise
+}
+
+priv fn nc_run(mut vm: Vm, stages: Vec<Slot>, callback: Slot, promise: Slot, options: Slot) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    if vm.has_exception || vm.has_fatal { return SLOT_UNDEF }
+    if stages.len() < 2 { return nc_missing(mut vm) }
+    let ctx = nd_obj(mut vm)
+    let ac = nd_global(mut vm,"AbortController")
+    let controller = nd_new(mut vm,ac,[])
+    let signal = nd_get(mut vm,controller,"signal")
+    let outer = ns_opt(mut vm,options,"signal")
+    let need = nd_internal(mut vm,"need")
+    let label = nd_str(mut vm,"options.signal")
+    let _ = nd_invoke(mut vm,need,"signal",[outer,label])
+    if vm.has_exception || vm.has_fatal { return SLOT_UNDEF }
+    nd_set(mut vm,ctx,"controller",controller)
+    nd_set(mut vm,ctx,"outer",outer)
+    nd_set(mut vm,ctx,"callback",callback)
+    nd_set(mut vm,ctx,"promise",promise)
+    nd_set(mut vm,ctx,"count",val_num(0.0))
+    let abort = ns_bind(mut vm,ctx,5505u64)
+    let done = ns_bind(mut vm,ctx,5506u64)
+    nd_set(mut vm,ctx,"abort",abort)
+    nd_set(mut vm,ctx,"finish",done)
+    if ops_truthy(vm,outer) {
+        let watch = ns_bind(mut vm,ctx,5504u64)
+        ns_tick(mut vm,watch,[])
+    }
+    let ret = SLOT_UNDEF
+    for i in 0u64..stages.len() {
+        if !vm_budget_point(mut vm,i) || vm.has_exception || vm.has_fatal { return SLOT_UNDEF }
+        let s = stages[i]
+        let reading = i + 1u64 < stages.len()
+        let end = reading || ns_opt(mut vm,options,"end").raw != SLOT_FALSE.raw
+        if prom_is_promise(vm,s) {
+            ret = nc_duplexify(mut vm,s,"body",0u64)
+            continue
+        }
+        let node = ns_node(mut vm,s)
+        if node { nc_track(mut vm,ctx,s,reading,i > 0,end,false) }
+        if ops_is_callable(vm,s) {
+            let opts = nd_obj(mut vm)
+            nd_set(mut vm,opts,"signal",signal)
+            if i == 0 {
+                ret = nd_call(mut vm,s,SLOT_UNDEF,[opts])
+                if !nc_iterable(mut vm,ret,false) { return nc_invalid(mut vm,"Iterable, AsyncIterable or Stream","source",ret) }
+            } else {
+                if nc_pair(mut vm,ret) { ret = nd_get(mut vm,ret,"readable") }
+                ret = nd_call(mut vm,s,SLOT_UNDEF,[ret,opts])
+                if reading {
+                    if !nc_iterable(mut vm,ret,true) { return nc_invalid(mut vm,"AsyncIterable","transform[${i - 1u64}]",ret) }
+                } else { ret = nc_destination(mut vm,ctx,ret,end) }
+            }
+        } else if i == 0 {
+            if nc_iterable(mut vm,s,false) || ns_read_node(mut vm,s) || nc_pair(mut vm,s) { ret = s }
+            else { ret = nc_duplexify(mut vm,s,"body",0u64) }
+        } else if node && ns_read_node(mut vm,ret) {
+            nc_pipe(mut vm,ctx,ret,s,end,!reading)
+            ret = s
+        } else if node || ns_web(mut vm,s,false) || nc_pair(mut vm,s) {
+            if nc_pair(mut vm,ret) { ret = nd_get(mut vm,ret,"readable") }
+            if !nc_iterable(mut vm,ret,false) && !ns_web(mut vm,ret,true) && !ns_read_node(mut vm,ret) {
+                let what = if node { "an instance of Readable, Iterable, or AsyncIterable" } else { "an instance of Readable, Iterable, AsyncIterable, or ReadableStream" }
+                let label = nd_str(mut vm,what)
+                return ns_bad(mut vm,"badType","val",[label,ret])
+            }
+            let dst = if nc_pair(mut vm,s) { nd_get(mut vm,s,"writable") } else { s }
+            nc_pump(mut vm,ctx,ret,dst,end,!node)
+            ret = s
+        } else { ret = nc_duplexify(mut vm,s,"body",0u64) }
+    }
+    if ns_bool(mut vm,signal,"aborted") || ns_bool(mut vm,outer,"aborted") { ns_tick(mut vm,abort,[]) }
+    ret
+}
+
+priv fn ncompose_call(mut vm: Vm, op: u64, _receiver: Slot, args: Vec<Slot>, _ctor: bool) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    let ctx = nd_env(vm)
+    let a = bi_core_arg(args,0u64)
+    let b = bi_core_arg(args,1u64)
+    let c = bi_core_arg(args,2u64)
+    if op <= 5501 { return nc_pipeline(mut vm,args,op == 5501) }
+    if op == 5502 { return nc_compose(mut vm,args) }
+    if op == 5503 {
+        let name = nd_text(mut vm,b)
+        return nc_duplexify(mut vm,a,name,0u64)
+    }
+    if op < 5520 { nc_event(mut vm,ctx,op,a); return SLOT_UNDEF }
+    if op < 5540 { nc_pump_event(mut vm,ctx,op,a); return SLOT_UNDEF }
+    if op < 5560 { nc_join_event(mut vm,ctx,op,a,b,c); return SLOT_UNDEF }
+    nc_body_event(mut vm,ctx,op,a,b,c)
+}

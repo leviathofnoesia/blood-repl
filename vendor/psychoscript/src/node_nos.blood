@@ -1,0 +1,257 @@
+namespace ps
+
+priv const NOS_METHODS: [str; 20] = [
+    "arch", "availableParallelism", "cpus", "endianness", "freemem", "getPriority",
+    "homedir", "hostname", "loadavg", "networkInterfaces", "platform", "release",
+    "setPriority", "tmpdir", "totalmem", "type", "userInfo", "uptime", "version", "machine"
+]
+
+priv fn nos_dict(mut vm: Vm) -> Slot {
+    let dict = val_obj(bi_core_new_object(mut vm,-1i32))
+    vm.stack.push(dict)
+    dict
+}
+
+priv fn nos_module(mut vm: Vm, name: str) -> Slot
+    needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    if name == "util/types" { return nos_types(mut vm) }
+    let out = nd_obj(mut vm)
+    for i in 0u64..NOS_METHODS.len() {
+        let length = if i == 12 { 2u8 } else if i == 16 { 1u8 } else { 0u8 }
+        let f = nd_func(mut vm,NOS_METHODS[i],1200u64 + i,length)
+        if i != 2 && i != 5 && i != 8 && i != 9 && i != 12 && i != 16 {
+            let primitive = nd_func(mut vm,"",1200u64 + i,0u8)
+            bi_core_def_sym(mut vm,val_as_id(f),SYM_TO_PRIMITIVE,primitive,PROP_DEFAULT)
+        }
+        nd_set(mut vm,out,NOS_METHODS[i],f)
+    }
+    let source = nd_load(mut vm,"internal/constants")
+    if vm.has_exception || vm.has_fatal { return SLOT_UNDEF }
+    let constants = nos_dict(mut vm)
+    let reuse = nd_get(mut vm,source,"UV_UDP_REUSEADDR")
+    nd_set(mut vm,constants,"UV_UDP_REUSEADDR",reuse)
+    for key in ["dlopen","errno","signals","priority"] {
+        let data = nd_get(mut vm,source,key)
+        let copy = nos_dict(mut vm)
+        let _ = bi_core_object_assign(mut vm,[copy,data])
+        let _ = bi_core_integrity(mut vm,2u64,copy)
+        nd_set(mut vm,constants,key,copy)
+    }
+    let fixed = PROP_ENUM | PROP_FIXED
+    let eol = nd_str(mut vm,"\r\n")
+    let dev_null = nd_str(mut vm,"\\\\.\\nul")
+    bi_core_def(mut vm,val_as_id(out),"constants",constants,fixed)
+    bi_core_def(mut vm,val_as_id(out),"EOL",eol,fixed)
+    bi_core_def(mut vm,val_as_id(out),"devNull",dev_null,fixed)
+    out
+}
+
+priv fn nos_checked(mut vm: Vm, host: str, syscall: str, args: Vec<Slot>) -> Slot
+    needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    let r = nd_host(mut vm,host,args)
+    if vm.has_exception || vm.has_fatal { return SLOT_UNDEF }
+    if !val_is_obj(r) || vm_obj_kind(vm,val_as_id(r)) == KIND_ARRAY { return r }
+    let code = nd_get(mut vm,r,"code")
+    let text = nd_get(mut vm,r,"text")
+    let errno = nd_get(mut vm,r,"errno")
+    let key = nd_text(mut vm,code)
+    let message = nd_text(mut vm,text)
+    let err = vm_make_error(mut vm,"Error","A system error occurred: $syscall returned $key ($message)")
+    vm.stack.push(err)
+    let info = nd_obj(mut vm)
+    let op = nd_str(mut vm,syscall)
+    let name = nd_str(mut vm,"SystemError")
+    let system = nd_str(mut vm,"ERR_SYSTEM_ERROR")
+    nd_set(mut vm,info,"errno",errno)
+    nd_set(mut vm,info,"code",code)
+    nd_set(mut vm,info,"message",text)
+    nd_set(mut vm,info,"syscall",op)
+    nd_set(mut vm,err,"name",name)
+    nd_set(mut vm,err,"code",system)
+    nd_set(mut vm,err,"info",info)
+    nd_set(mut vm,err,"errno",errno)
+    nd_set(mut vm,err,"syscall",op)
+    vm_throw(mut vm,err)
+    SLOT_UNDEF
+}
+
+priv fn nos_priority(mut vm: Vm, write: bool, args: Vec<Slot>) -> Slot
+    needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    let pid = bi_core_arg(args,0u64)
+    let priority = bi_core_arg(args,1u64)
+    if write && val_is_undef(priority) {
+        priority = pid
+        pid = val_num(0.0)
+    } else if !write && val_is_undef(pid) { pid = val_num(0.0) }
+    let need = nd_internal(mut vm,"need")
+    let id = nd_str(mut vm,"pid")
+    let _ = nd_invoke(mut vm,need,"int",[pid,id])
+    if vm.has_exception || vm.has_fatal { return SLOT_UNDEF }
+    if !write { return nos_checked(mut vm,"os.priority","uv_os_getpriority",[pid]) }
+    let key = nd_str(mut vm,"priority")
+    let _ = nd_invoke(mut vm,need,"int",[priority,key,val_num(-20.0),val_num(19.0)])
+    if vm.has_exception || vm.has_fatal { return SLOT_UNDEF }
+    let grant = nd_internal(mut vm,"canProcess")
+    if !ops_truthy(vm,grant) && val_as_num(pid) != 0.0 {
+        vm_throw_err(mut vm,"Error","Changing the priority of another process requires --allow-process")
+        return SLOT_UNDEF
+    }
+    let _ = nos_checked(mut vm,"os.set_priority","uv_os_setpriority",[pid,priority])
+    SLOT_UNDEF
+}
+
+priv fn nos_cpus(mut vm: Vm) -> Slot
+    needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    let cpu = nos_checked(mut vm,"os.cpus","uv_cpu_info",[])
+    if !val_is_obj(cpu) { return SLOT_UNDEF }
+    let id = val_as_id(cpu)
+    let out = bi_core_new_array(mut vm)
+    vm.stack.push(val_obj(out))
+    let i = 0u64
+    while i + 7u64 <= bi_core_array_len(vm,id) {
+        let one = nd_obj(mut vm)
+        let times = nd_obj(mut vm)
+        let model = bi_core_array_get(vm,id,i)
+        let speed = bi_core_array_get(vm,id,i + 1u64)
+        nd_set(mut vm,one,"model",model)
+        nd_set(mut vm,one,"speed",speed)
+        i += 2u64
+        for key in ["user","nice","sys","idle","irq"] {
+            let value = bi_core_array_get(vm,id,i)
+            nd_set(mut vm,times,key,value)
+            i += 1u64
+        }
+        nd_set(mut vm,one,"times",times)
+        bi_core_array_push(mut vm,out,one)
+    }
+    val_obj(out)
+}
+
+// IPv6 uses hex groups and compressed zero runs. IPv4 uses decimal octets.
+priv fn nos_prefix(mask: str, six: bool) -> u64 {
+    let bytes = std.bytes.of_str(mask)
+    let prefix = 0u64
+    let group = 0u64
+    for i in 0u64..(bytes.len() + 1u64) {
+        if i == bytes.len() || bytes[i] == ':' || bytes[i] == '.' {
+            while group != 0 {
+                group = group & (group - 1u64)
+                prefix += 1u64
+            }
+        } else {
+            let digit = std.enc.hex_nibble(bytes[i]) ?? 0u8
+            group = group * (if six { 16u64 } else { 10u64 }) + digit.to_u64()
+        }
+    }
+    prefix
+}
+
+priv fn nos_adapters(mut vm: Vm) -> Slot
+    needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    let network = nos_checked(mut vm,"os.net","uv_interface_addresses",[])
+    if !val_is_obj(network) { return SLOT_UNDEF }
+    let id = val_as_id(network)
+    let out = nd_obj(mut vm)
+    let i = 0u64
+    while i + 7u64 <= bi_core_array_len(vm,id) {
+        let entry = nd_obj(mut vm)
+        let key = bi_core_array_get(vm,id,i)
+        let addr = bi_core_array_get(vm,id,i + 1u64)
+        let mask = bi_core_array_get(vm,id,i + 2u64)
+        let six = val_as_num(bi_core_array_get(vm,id,i + 3u64)) == 6.0
+        let mac = bi_core_array_get(vm,id,i + 4u64)
+        let internal = bi_core_array_get(vm,id,i + 5u64)
+        let family = nd_str(mut vm,if six { "IPv6" } else { "IPv4" })
+        let bits = nos_prefix(nd_text(mut vm,mask),six)
+        let address = nd_text(mut vm,addr)
+        let cidr = nd_str(mut vm,"$address/$bits")
+        nd_set(mut vm,entry,"address",addr)
+        nd_set(mut vm,entry,"netmask",mask)
+        nd_set(mut vm,entry,"family",family)
+        nd_set(mut vm,entry,"mac",mac)
+        nd_set(mut vm,entry,"internal",internal)
+        nd_set(mut vm,entry,"cidr",cidr)
+        if six {
+            let scope = bi_core_array_get(vm,id,i + 6u64)
+            nd_set(mut vm,entry,"scopeid",scope)
+        }
+        let name = nd_text(mut vm,key)
+        let sid = str_intern(mut vm.strs,name)
+        let list = if obj_get_own(vm.heap,val_as_id(out),sid,false) is .Some(prop) {
+            val_as_id(prop.val)
+        } else {
+            let array = bi_core_new_array(mut vm)
+            nd_set(mut vm,out,name,val_obj(array))
+            array
+        }
+        bi_core_array_push(mut vm,list,entry)
+        i += 7u64
+    }
+    out
+}
+
+priv fn nos_info(mut vm: Vm, index: u64) -> Slot
+    needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    let cache = vm.hooks[4u64]
+    let key = str_intern(mut vm.strs,"__osInfo")
+    let info = if obj_get_own(vm.heap,val_as_id(cache),key,false) is .Some(prop) {
+        prop.val
+    } else {
+        let list = nd_host(mut vm,"os.static",[])
+        if !val_is_obj(list) { return SLOT_UNDEF }
+        nd_hide(mut vm,cache,"__osInfo",list)
+        list
+    }
+    bi_core_array_get(vm,val_as_id(info),index)
+}
+
+priv fn nos_user(mut vm: Vm, opts: Slot) -> Slot
+    needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    let out = nos_dict(mut vm)
+    let encoding = if val_is_nullish(opts) { SLOT_UNDEF } else { nd_get(mut vm,opts,"encoding") }
+    let binary = val_is_str(encoding) && str_get_utf8(vm.strs,val_as_id(encoding)) == "buffer"
+    let buffer = if binary { nd_global(mut vm,"Buffer") } else { SLOT_UNDEF }
+    nd_set(mut vm,out,"uid",val_num(-1.0))
+    nd_set(mut vm,out,"gid",val_num(-1.0))
+    for item in [("username",3u64),("homedir",4u64)] {
+        let raw = nos_info(mut vm,item.1)
+        let value = if binary { nd_invoke(mut vm,buffer,"from",[raw]) } else { raw }
+        nd_set(mut vm,out,item.0,value)
+    }
+    nd_set(mut vm,out,"shell",SLOT_NULL)
+    out
+}
+
+priv fn nos_call(mut vm: Vm, op: u64, _receiver: Slot, args: Vec<Slot>, _ctor: bool) -> Slot
+    needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    if op >= 1240 { return val_bool(nos_test(mut vm,op,bi_core_arg(args,0u64))) }
+    if op == 1204 || op == 1214 {
+        let memory = nd_host(mut vm,"os.memory",[])
+        if !val_is_obj(memory) { return SLOT_UNDEF }
+        return bi_core_array_get(vm,val_as_id(memory),if op == 1204 { 1u64 } else { 0u64 })
+    }
+    if op == 1206 || op == 1213 {
+        let path = nos_info(mut vm,if op == 1206 { 4u64 } else { 5u64 })
+        if ops_truthy(vm,path) { return path }
+        return nd_internal(mut vm,if op == 1206 { "home" } else { "temp" })
+    }
+    match op {
+        1200 => nd_str(mut vm,"x64"),
+        1201 => nos_info(mut vm,6u64),
+        1202 => nos_cpus(mut vm),
+        1203 => nd_str(mut vm,"LE"),
+        1205 => nos_priority(mut vm,false,args),
+        1207 => nos_info(mut vm,0u64),
+        1208 => as_array(mut vm,[val_num(0.0),val_num(0.0),val_num(0.0)]),
+        1209 => nos_adapters(mut vm),
+        1210 => nd_str(mut vm,"win32"),
+        1211 => nos_info(mut vm,1u64),
+        1212 => nos_priority(mut vm,true,args),
+        1215 => nd_str(mut vm,"Windows_NT"),
+        1216 => nos_user(mut vm,bi_core_arg(args,0u64)),
+        1217 => nd_host(mut vm,"os.uptime",[]),
+        1218 => nos_info(mut vm,2u64),
+        1219 => nd_str(mut vm,"x86_64"),
+        _ => SLOT_UNDEF,
+    }
+}

@@ -1,0 +1,167 @@
+namespace ps
+
+priv fn ndns_lookup(mut vm: Vm, state: Slot, host: Slot, options: Slot, cb: Slot, addresses: bool, done_op: u64, generation: Slot) needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    let family = nd_get(mut vm,options,"family")
+    let tag = ndns_string(vm,family)
+    if tag == "IPv4" { family = val_num(4.0) }
+    else if tag == "IPv6" { family = val_num(6.0) }
+    else if !ops_truthy(vm,family) { family = val_num(0.0) }
+    if !val_is_num(family) || (val_as_num(family) != 0.0 && val_as_num(family) != 4.0 && val_as_num(family) != 6.0) {
+        ndns_bad(mut vm,"options.family",family)
+        return
+    }
+    if !ops_truthy(vm,host) {
+        let all = nd_get(mut vm,options,"all")
+        let empty = if ops_truthy(vm,all) { ndns_array(mut vm,[]) } else { SLOT_NULL }
+        if val_as_num(family) == 0.0 { family = val_num(4.0) }
+        if addresses { ndns_delay(mut vm,[cb,SLOT_NULL,empty]) }
+        else { ndns_delay(mut vm,[cb,SLOT_NULL,empty,family]) }
+        return
+    }
+    let need = nd_internal(mut vm,"need")
+    let label = nd_str(mut vm,"hostname")
+    let _ = nd_invoke(mut vm,need,"string",[host,label])
+    if vm.has_exception { return }
+    let done = ndns_bind(mut vm,"",done_op,2u8,state,[host,options,cb,val_bool(addresses),generation])
+    let ip = ndns_ip(mut vm,host)
+    if ops_truthy(vm,ip) {
+        // Literal IPs still deliver on the next tick, without a resolver job.
+        ndns_delay(mut vm,[done,SLOT_NULL,ip])
+        return
+    }
+    let hints = nd_get(mut vm,options,"hints")
+    if !ops_truthy(vm,hints) { hints = val_num(0.0) }
+    let params = ndns_array(mut vm,[host,family,hints])
+    let op = nd_str(mut vm,"lookup")
+    ndns_request(mut vm,op,SLOT_UNDEF,params,done)
+}
+
+priv fn ndns_sort_order(mut vm: Vm, options: Slot, state: Slot) -> str needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    let explicit = nd_get(mut vm,options,"order")
+    if !val_is_nullish(explicit) { return ndns_string(vm,explicit) }
+    let verbatim = nd_get(mut vm,options,"verbatim")
+    if verbatim.raw == SLOT_FALSE.raw { return "ipv4first" }
+    if ops_truthy(vm,verbatim) { return "verbatim" }
+    let default_order = nd_get(mut vm,state,"order")
+    ndns_string(vm,default_order)
+}
+
+priv fn ndns_record(mut vm: Vm, address: Slot, family: Slot, only_address: bool) -> Slot {
+    if only_address { return address }
+    let record = nd_obj(mut vm)
+    nd_set(mut vm,record,"address",address)
+    nd_set(mut vm,record,"family",family)
+    record
+}
+
+priv fn ndns_lookup_done(mut vm: Vm, state: Slot, args: Vec<Slot>) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    let host = args[0u64]
+    let options = args[1u64]
+    let cb = args[2u64]
+    let addresses = val_as_bool(args[3u64])
+    let generation = args[4u64]
+    if ndns_generation_cancelled(mut vm,state,generation) {
+        let error = ndns_cancel_error(mut vm,host)
+        return nd_call(mut vm,cb,SLOT_UNDEF,[error])
+    }
+    let err = bi_core_arg(args,5u64)
+    let value = bi_core_arg(args,6u64)
+    if ops_truthy(vm,err) || (!val_is_num(value) && ndns_string(vm,value).len() == 0) {
+        if !ops_truthy(vm,err) {
+            let text = ndns_string(vm,host)
+            err = ndns_coded(mut vm,"ENOTFOUND","getaddrinfo ENOTFOUND $text")
+        }
+        let code = nd_get(mut vm,err,"code")
+        let label = ndns_string(vm,code)
+        if label == "EAI_NONAME" || label == "EAI_NODATA" {
+            let missing = nd_str(mut vm,"ENOTFOUND")
+            nd_set(mut vm,err,"code",missing)
+        }
+        let syscall = nd_str(mut vm,"getaddrinfo")
+        nd_set(mut vm,err,"hostname",host)
+        nd_set(mut vm,err,"syscall",syscall)
+        return nd_call(mut vm,cb,SLOT_UNDEF,[err])
+    }
+    let order = ndns_sort_order(mut vm,options,state)
+    if vm.has_exception { return SLOT_UNDEF }
+    let first: Vec<Slot> = []
+    let last: Vec<Slot> = []
+    if val_is_num(value) {
+        first.push(ndns_record(mut vm,host,value,addresses))
+    } else {
+        // Each host result is "family port address". A stable partition keeps
+        // the resolver's order within each family and avoids JS sort callbacks.
+        let text = ndns_string(vm,value)
+        for row in text.split("\n") {
+            if row.len() < 4 { continue }
+            let v6 = row.starts_with("6 ")
+            let family = val_num(if v6 { 6.0 } else { 4.0 })
+            let offset = for i in 2u64..row.len() {
+                if std.bytes.of_str(row)[i] == 32 { break i + 1u64 }
+            } else { row.len() }
+            let address = nd_str(mut vm,row[offset..row.len()].clone())
+            let entry = ndns_record(mut vm,address,family,addresses)
+            if order == "verbatim" || v6 == (order == "ipv6first") { first.push(entry) }
+            else { last.push(entry) }
+        }
+        for entry in last { first.push(entry) }
+    }
+    let all = nd_get(mut vm,options,"all")
+    if addresses || ops_truthy(vm,all) {
+        let list = ndns_array(mut vm,move first)
+        return nd_call(mut vm,cb,SLOT_UNDEF,[SLOT_NULL,list])
+    }
+    let item = bi_core_arg(first,0u64)
+    let address = nd_get(mut vm,item,"address")
+    let family = nd_get(mut vm,item,"family")
+    nd_call(mut vm,cb,SLOT_UNDEF,[SLOT_NULL,address,family])
+}
+
+priv fn ndns_any_record(mut vm: Vm, address: Slot, family: Slot) -> Slot {
+    let record = nd_obj(mut vm)
+    nd_set(mut vm,record,"address",address)
+    nd_set(mut vm,record,"family",family)
+    nd_set(mut vm,record,"type",nd_str(mut vm,if val_as_num(family) == 6.0 { "AAAA" } else { "A" }))
+    record
+}
+
+priv fn ndns_any_done(mut vm: Vm, state: Slot, args: Vec<Slot>) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    let host = args[0u64]
+    let cb = args[2u64]
+    let generation = args[4u64]
+    if ndns_generation_cancelled(mut vm,state,generation) {
+        let error = ndns_cancel_error(mut vm,host)
+        return nd_call(mut vm,cb,SLOT_UNDEF,[error])
+    }
+    let err = bi_core_arg(args,5u64)
+    let value = bi_core_arg(args,6u64)
+    if ops_truthy(vm,err) || (!val_is_num(value) && ndns_string(vm,value).len() == 0) {
+        if !ops_truthy(vm,err) { err = ndns_coded(mut vm,"ENOTFOUND","getaddrinfo ENOTFOUND ${ndns_string(vm,host)}") }
+        nd_set(mut vm,err,"hostname",host)
+        nd_set(mut vm,err,"syscall",nd_str(mut vm,"getaddrinfo"))
+        return nd_call(mut vm,cb,SLOT_UNDEF,[err])
+    }
+    let records: Vec<Slot> = []
+    if val_is_num(value) {
+        records.push(ndns_any_record(mut vm,host,value))
+    } else {
+        let text = ndns_string(vm,value)
+        for row in text.split("\n") {
+            if row.len() < 4u64 { continue }
+            let v6 = row.starts_with("6 ")
+            let family = val_num(if v6 { 6.0 } else { 4.0 })
+            let offset = for i in 2u64..row.len() {
+                if std.bytes.of_str(row)[i] == 32 { break i + 1u64 }
+            } else { row.len() }
+            records.push(ndns_any_record(mut vm,nd_str(mut vm,row[offset..row.len()].clone()),family))
+        }
+    }
+    if records.len() == 0u64 {
+        let error = ndns_coded(mut vm,"ENOTFOUND","getaddrinfo ENOTFOUND ${ndns_string(vm,host)}")
+        nd_set(mut vm,error,"hostname",host)
+        nd_set(mut vm,error,"syscall",nd_str(mut vm,"getaddrinfo"))
+        return nd_call(mut vm,cb,SLOT_UNDEF,[error])
+    }
+    let list = ndns_array(mut vm,move records)
+    nd_call(mut vm,cb,SLOT_UNDEF,[SLOT_NULL,list])
+}

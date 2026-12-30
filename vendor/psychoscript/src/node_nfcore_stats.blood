@@ -1,0 +1,201 @@
+namespace ps
+
+priv const NFC_TIMES: [str; 4] = ["atime","mtime","ctime","birthtime"]
+priv const NFC_FIELDS: [str; 14] = ["dev","mode","nlink","uid","gid","rdev","blksize","ino","size","blocks","atimeMs","mtimeMs","ctimeMs","birthtimeMs"]
+priv const NFC_TYPES: [str; 7] = ["isFile","isDirectory","isSymbolicLink","isFIFO","isSocket","isCharacterDevice","isBlockDevice"]
+
+priv fn nfc_classes(mut vm: Vm, core: Slot) {
+    let names = ["Stats","BigIntStats","Dirent","StatFs","StatsBase"]
+    let base = nd_obj(mut vm)
+    let parent = nd_ctor(mut vm,"StatsBase",3314,0)
+    nd_hide(mut vm,parent,"prototype",base)
+    nd_hide(mut vm,base,"constructor",parent)
+    for i in 0u64..7u64 {
+        let f = nd_func(mut vm,NFC_TYPES[i],3320u64+i,0)
+        nd_hide(mut vm,base,NFC_TYPES[i],f)
+    }
+    for i in 0u64..4u64 {
+        let name = names[i].clone()
+        let f = nd_ctor(mut vm,name,3310u64+i,if i == 2 { 3u8 } else { 0u8 })
+        let proto = nd_obj(mut vm)
+        nd_set(mut vm,core,name,f)
+        nd_hide(mut vm,f,"prototype",proto)
+        nd_hide(mut vm,proto,"constructor",f)
+        if i == 2 {
+            for j in 0u64..7u64 {
+                let method = nd_func(mut vm,NFC_TYPES[j],3330u64+j,0)
+                nd_hide(mut vm,proto,NFC_TYPES[j],method)
+            }
+        }
+        if i >= 2 { continue }
+        vm.heap.objs[val_as_id(f)].proto = val_as_id(parent).to_i32()
+        vm.heap.objs[val_as_id(proto)].proto = val_as_id(base).to_i32()
+        let check = nd_func(mut vm,"_checkModeProperty",3315u64+i,1)
+        if i == 0 { nd_set(mut vm,proto,"_checkModeProperty",check) }
+        else { nd_hide(mut vm,proto,"_checkModeProperty",check) }
+        for j in 0u64..4u64 {
+            let k = NFC_TIMES[j].clone()
+            let key = str_intern(mut vm.strs,k)
+            let ikey = str_intern(mut vm.strs,"${k}Instant")
+            let getter = nd_func(mut vm,"get",3340u64+j,0)
+            let setter = nd_func(mut vm,"set",3344u64+j,1)
+            let instant = nd_func(mut vm,"get",3348u64+j,0)
+            vm_define_accessor(mut vm,proto,key,false,getter,false)
+            vm_define_accessor(mut vm,proto,key,false,setter,true)
+            vm_define_accessor(mut vm,proto,ikey,false,instant,false)
+        }
+    }
+}
+
+priv fn nfc_instance(mut vm: Vm, name: str) -> Slot
+    needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    let core = nd_load(mut vm,"internal/fs_core")
+    let f = nd_get(mut vm,core,name)
+    if vm.has_exception || vm.has_fatal { return SLOT_UNDEF }
+    let out = vm_new_instance(mut vm,f)
+    nd_root(mut vm,out)
+}
+
+priv fn nfc_class_call(mut vm: Vm, op: u64, receiver: Slot, args: Vec<Slot>, ctor: bool) -> Slot
+    needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    let arg = bi_core_arg(args,0)
+    if op <= 3314 {
+        let names = ["Stats","BigIntStats","Dirent","StatFs","StatsBase"]
+        if !ctor && op != 3310 && op != 3313 {
+            let label = names[op-3310u64].clone()
+            vm_throw_type(mut vm,"Class constructor $label cannot be invoked without 'new'")
+            return SLOT_UNDEF
+        }
+        if op == 3314 {
+            let parent = nfc_instance(mut vm,"Stats")
+            if val_is_obj(parent) {
+                let proto = vm.heap.objs[val_as_id(parent)].proto
+                if proto >= 0 { vm.heap.objs[val_as_id(parent)].proto = vm.heap.objs[proto.to_u32()].proto }
+            }
+            return parent
+        }
+        if !ctor && op == 3313 { return SLOT_UNDEF }
+        let out = nfc_instance(mut vm,names[op-3310u64])
+        if op == 3310 {
+            for i in 0u64..NFC_FIELDS.len() { nd_set(mut vm,out,NFC_FIELDS[i],bi_core_arg(args,i)) }
+        } else if op == 3312 {
+            nd_set(mut vm,out,"name",arg)
+            nd_set(mut vm,out,"parentPath",bi_core_arg(args,1))
+            nd_hide(mut vm,out,"_type",bi_core_arg(args,2))
+        }
+        return out
+    }
+    if op <= 3316 {
+        let mode = nd_get(mut vm,receiver,"mode")
+        let bits = nfc_num(mut vm,mode).to_i64() & 61440i64
+        if op == 3315 && !val_is_num(arg) { return val_bool(false) }
+        return val_bool(bits.to_f64() == nfc_num(mut vm,arg))
+    }
+    if op < 3330 {
+        if op == 3323 || op == 3324 { return val_bool(false) }
+        let bits = [32768.0f64,16384.0f64,40960.0f64,4096.0f64,49152.0f64,8192.0f64,24576.0f64]
+        return nd_invoke(mut vm,receiver,"_checkModeProperty",[val_num(bits[op-3320u64])])
+    }
+    if op < 3340 {
+        let ty = nd_get(mut vm,receiver,"_type")
+        return val_bool(val_is_num(ty) && val_as_num(ty) == (op-3329u64).to_f64())
+    }
+    let k = NFC_TIMES[(op-3340u64)%4u64].clone()
+    if op >= 3344 && op < 3348 {
+        nd_set(mut vm,receiver,k,arg)
+        return SLOT_UNDEF
+    }
+    if op >= 3348 {
+        let temporal = nd_global(mut vm,"Temporal")
+        if val_is_nullish(temporal) { return SLOT_UNDEF }
+        let instant = nd_get(mut vm,temporal,"Instant")
+        let ns = nd_get(mut vm,receiver,"${k}Ns")
+        if val_is_nullish(ns) {
+            let ms = nd_get(mut vm,receiver,"${k}Ms")
+            let big = nd_global(mut vm,"BigInt")
+            let n = bi_core_math_round(nfc_num(mut vm,ms)*1000000.0)
+            ns = nd_call(mut vm,big,SLOT_UNDEF,[val_num(n)])
+        }
+        return nd_invoke(mut vm,instant,"fromEpochNanoseconds",[ns])
+    }
+    let ms = nd_get(mut vm,receiver,"${k}Ms")
+    let date = nd_global(mut vm,"Date")
+    let n = bi_core_math_round(nfc_num(mut vm,ms))
+    let out = nd_new(mut vm,date,[val_num(n)])
+    if !vm.has_exception { nd_set(mut vm,receiver,k,out) }
+    out
+}
+
+priv fn nfc_at(vm: Vm, row: Slot, i: u64) -> Slot {
+    if !val_is_obj(row) { return SLOT_UNDEF }
+    bi_core_array_get(vm,val_as_id(row),i)
+}
+priv fn nfc_big(mut vm: Vm, n: i64) -> Slot {
+    let id = heap_alloc_bigint(mut vm.heap,big_from_i64(n))
+    nd_root(mut vm,val_big(id))
+}
+
+priv fn nfc_stat(mut vm: Vm, op: u64, p: Slot, options: Slot) -> Slot
+    needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    let row = if op == 3410 {
+        let fd = nfc_fd(mut vm,p,"fd")
+        nfc_sys(mut vm,8,"fstat",[SLOT_UNDEF,SLOT_UNDEF,fd])
+    } else {
+        let path = nfc_path(mut vm,p,"path")
+        if op == 3429 { nfc_sys(mut vm,34,"statfs",[path]) }
+        else if op == 3416 { nfc_sys(mut vm,7,"lstat",[path]) }
+        else { nfc_sys(mut vm,6,"stat",[path]) }
+    }
+    if vm.has_exception && (op == 3416 || op == 3428) {
+        let err = nfc_take_error(mut vm)
+        let fail = nfc_get(mut vm,options,"throwIfNoEntry")
+        if val_is_bool(fail) && !val_as_bool(fail) {
+            let code = nd_get(mut vm,err,"code")
+            if nfc_eq(vm,code,"ENOENT") || nfc_eq(vm,code,"ENOTDIR") { return SLOT_UNDEF }
+        }
+        if !vm.has_exception { vm_throw(mut vm,err) }
+    }
+    if vm.has_exception || vm.has_fatal { return SLOT_UNDEF }
+    let flag = nfc_get(mut vm,options,"bigint")
+    let big = ops_truthy(vm,flag)
+    let convert = nd_global(mut vm,"BigInt")
+    if op == 3429 {
+        let out = nfc_instance(mut vm,"StatFs")
+        let fields = ["type","bsize","blocks","bfree","bavail","files","ffree"]
+        for i in 0u64..fields.len() {
+            let v = nfc_at(vm,row,i)
+            if big { v = nd_call(mut vm,convert,SLOT_UNDEF,[v]) }
+            nd_set(mut vm,out,fields[i],v)
+        }
+        return out
+    }
+    let out = nfc_instance(mut vm,if big { "BigIntStats" } else { "Stats" })
+    let order = [0u64,1u64,2u64,3u64,4u64,5u64,8u64,6u64,7u64,9u64]
+    for i in 0u64..10u64 {
+        let v = nfc_at(vm,row,order[i])
+        if big || i == 7 { v = nd_call(mut vm,convert,SLOT_UNDEF,[v]) }
+        if !big { v = val_num(nfc_num(mut vm,v)) }
+        nd_set(mut vm,out,NFC_FIELDS[i],v)
+    }
+    for i in 0u64..4u64 {
+        let sec = nfc_at(vm,row,12u64+2u64*i)
+        let frac = nfc_at(vm,row,13u64+2u64*i)
+        let s = nfc_num(mut vm,sec)
+        let n = nfc_num(mut vm,frac)
+        let ms = if big { nfc_big(mut vm,s.to_i64()*1000i64+n.to_i64()/1000000i64) } else { val_num(s*1000.0+n/1000000.0) }
+        nd_set(mut vm,out,NFC_FIELDS[10u64+i],ms)
+    }
+    if big {
+        for i in 0u64..4u64 {
+            let sec = nfc_at(vm,row,12u64+2u64*i)
+            let frac = nfc_at(vm,row,13u64+2u64*i)
+            let s = nfc_num(mut vm,sec).to_i64()
+            let n = nfc_num(mut vm,frac).to_i64()
+            let seconds = big_mul(big_from_i64(s),big_from_i64(1000000000i64)) ?? big_from_i64(0i64)
+            let ns = ops_big_done(mut vm,big_add(seconds,big_from_i64(n))) ?? SLOT_UNDEF
+            let k = NFC_TIMES[i].clone()
+            nd_set(mut vm,out,"${k}Ns",ns)
+        }
+    }
+    out
+}

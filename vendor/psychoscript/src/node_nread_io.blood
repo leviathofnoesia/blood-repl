@@ -1,0 +1,184 @@
+namespace ps
+
+// The supplied fs implementation owns callback timing. Built-in synchronous
+// operations deliver their results in the next immediate queue.
+priv fn nfrl_io(mut vm: Vm, obj: Slot, name: str, args: Vec<Slot>, done: Slot) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    let custom = nd_get(mut vm,obj,"_fs")
+    let method = nfrl_option(mut vm,custom,name,SLOT_UNDEF)
+    if ops_is_callable(vm,method) {
+        let list = args.clone()
+        list.push(done)
+        let _ = nd_call(mut vm,method,custom,list)
+        return SLOT_UNDEF
+    }
+    let f = nfs_core(mut vm)
+    let value = nd_invoke(mut vm,f,"${name}Sync",args)
+    if vm.has_exception {
+        let error = nfs_error(mut vm)
+        return nfs_later(mut vm,[done,error])
+    }
+    nfs_later(mut vm,[done,SLOT_NULL,value])
+}
+
+priv fn nfrl_context(mut vm: Vm, obj: Slot, cb: Slot) -> Slot {
+    let ctx = nd_obj(mut vm)
+    nd_set(mut vm,ctx,"stream",obj)
+    nd_set(mut vm,ctx,"cb",cb)
+    ctx
+}
+
+priv fn nfrl_construct(mut vm: Vm, obj: Slot, cb: Slot) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    if val_is_num(nd_get(mut vm,obj,"fd")) { return nd_call(mut vm,cb,SLOT_UNDEF,[]) }
+    let path = nd_get(mut vm,obj,"path")
+    let flags = nd_get(mut vm,obj,"flags")
+    let mode = nd_get(mut vm,obj,"mode")
+    let ctx = nfrl_context(mut vm,obj,cb)
+    let done = nd_closure(mut vm,"",4721u64,2u8,ctx)
+    nfrl_io(mut vm,obj,"open",[path,flags,mode],done)
+}
+
+priv fn nfrl_destroy(mut vm: Vm, obj: Slot, err: Slot, cb: Slot) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    let ctx = nfrl_context(mut vm,obj,cb)
+    nd_set(mut vm,ctx,"error",err)
+    if nfrl_flag(mut vm,obj,"_busy") {
+        let done = nd_closure(mut vm,"",4722u64,0u8,ctx)
+        nfrl_event(mut vm,obj,"once","_idle",done)
+        return SLOT_UNDEF
+    }
+    nfrl_shutdown(mut vm,obj,ctx,cb,err)
+}
+
+priv fn nfrl_shutdown(mut vm: Vm, obj: Slot, ctx: Slot, cb: Slot, err: Slot) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    let fd = nd_get(mut vm,obj,"fd")
+    nd_set(mut vm,obj,"fd",SLOT_NULL)
+    let handle = nd_get(mut vm,obj,"_handle")
+    if val_is_nullish(fd) || (val_is_obj(handle) && !nfrl_flag(mut vm,obj,"_autoClose")) {
+        return nd_call(mut vm,cb,SLOT_UNDEF,[err])
+    }
+    let done = nd_closure(mut vm,"",4723u64,1u8,ctx)
+    if val_is_obj(handle) {
+        let closed = nd_invoke(mut vm,handle,"close",[])
+        let _ = nd_invoke(mut vm,closed,"then",[done,done])
+        return SLOT_UNDEF
+    }
+    nfrl_io(mut vm,obj,"close",[fd],done)
+}
+
+priv fn nfrl_close(mut vm: Vm, obj: Slot, cb: Slot, read: bool) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    if read {
+        let stream = nd_load(mut vm,"stream")
+        let done = if val_is_nullish(cb) { nd_func(mut vm,"",4716u64,0u8) } else { cb }
+        let _ = nd_invoke(mut vm,stream,"finished",[obj,done])
+        let _ = nd_invoke(mut vm,obj,"destroy",[])
+    } else {
+        if ops_truthy(vm,cb) {
+            if nfrl_flag(mut vm,obj,"closed") { nfrl_next(mut vm,[cb]); return SLOT_UNDEF }
+            nfrl_event(mut vm,obj,"on","close",cb)
+        }
+        if !nfrl_flag(mut vm,obj,"_autoClose") {
+            let destroy = nd_get(mut vm,obj,"destroy")
+            nfrl_event(mut vm,obj,"on","finish",destroy)
+        }
+        let _ = nd_invoke(mut vm,obj,"end",[])
+    }
+    SLOT_UNDEF
+}
+
+priv fn nfrl_read(mut vm: Vm, obj: Slot, amount: Slot) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    let at = nd_get(mut vm,obj,"pos")
+    let offset = if val_is_nullish(at) { nfrl_number(mut vm,obj,"bytesRead") } else { val_as_num(at) }
+    let last = nfrl_number(mut vm,obj,"end")
+    let requested = ops_to_number(mut vm,amount) ?? 0.0
+    let n = if last - offset + 1.0 < requested { last - offset + 1.0 } else { requested }
+    if n <= 0.0 { let _ = nd_invoke(mut vm,obj,"push",[SLOT_NULL]); return SLOT_UNDEF }
+    let buffer = nd_global(mut vm,"Buffer")
+    let buf = nd_invoke(mut vm,buffer,"allocUnsafeSlow",[val_num(n)])
+    if vm.has_exception { return SLOT_UNDEF }
+    let fd = nd_get(mut vm,obj,"fd")
+    let ctx = nfrl_context(mut vm,obj,SLOT_UNDEF)
+    nd_set(mut vm,ctx,"buffer",buf)
+    let done = nd_closure(mut vm,"",4724u64,2u8,ctx)
+    nd_set(mut vm,obj,"_busy",SLOT_TRUE)
+    nfrl_io(mut vm,obj,"read",[fd,buf,val_num(0.0),val_num(n),at],done)
+}
+
+priv fn nfrl_write(mut vm: Vm, obj: Slot, data: Slot, cb: Slot) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    let at = nd_get(mut vm,obj,"pos")
+    let len = nd_get(mut vm,data,"length")
+    if val_is_num(at) { nd_set(mut vm,obj,"pos",val_num(val_as_num(at)+val_as_num(len))) }
+    let fd = nd_get(mut vm,obj,"fd")
+    let ctx = nfrl_context(mut vm,obj,cb)
+    let done = nd_closure(mut vm,"",4725u64,2u8,ctx)
+    nd_set(mut vm,obj,"_busy",SLOT_TRUE)
+    nfrl_io(mut vm,obj,"write",[fd,data,val_num(0.0),len,at],done)
+}
+
+priv fn nfrl_writev(mut vm: Vm, obj: Slot, chunks: Slot, cb: Slot) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    let buffer = nd_global(mut vm,"Buffer")
+    let values: Vec<Slot> = []
+    for item in nevt_items(vm,chunks) {
+        let v = nd_get(mut vm,item,"chunk")
+        if val_is_str(v) {
+            let enc = nd_get(mut vm,item,"encoding")
+            v = nd_invoke(mut vm,buffer,"from",[v,enc])
+        }
+        values.push(v)
+    }
+    let parts = as_array(mut vm,move values)
+    vm.stack.push(parts)
+    let data = nd_invoke(mut vm,buffer,"concat",[parts])
+    let encoding = nd_str(mut vm,"buffer")
+    nd_invoke(mut vm,obj,"_write",[data,encoding,cb])
+}
+
+priv fn nfrl_complete(mut vm: Vm, op: u64, err: Slot, value: Slot) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    let ctx = nd_env(vm)
+    if op == 4720 { return nd_invoke(mut vm,ctx,"destroy",[]) }
+    let obj = nd_get(mut vm,ctx,"stream")
+    let cb = nd_get(mut vm,ctx,"cb")
+    if op == 4721 {
+        if ops_truthy(vm,err) { return nd_call(mut vm,cb,SLOT_UNDEF,[err]) }
+        nd_set(mut vm,obj,"fd",value)
+        let _ = nd_call(mut vm,cb,SLOT_UNDEF,[])
+        nfrl_emit(mut vm,obj,"open",[value])
+        nfrl_emit(mut vm,obj,"ready",[])
+        return SLOT_UNDEF
+    }
+    if op == 4722 || op == 4723 {
+        let original = nd_get(mut vm,ctx,"error")
+        if op == 4722 { return nfrl_shutdown(mut vm,obj,ctx,cb,original) }
+        return nd_call(mut vm,cb,SLOT_UNDEF,[if ops_truthy(vm,err) { err } else { original }])
+    }
+    nd_set(mut vm,obj,"_busy",SLOT_FALSE)
+    if nfrl_flag(mut vm,obj,"destroyed") {
+        if op == 4725 { let _ = nd_call(mut vm,cb,SLOT_UNDEF,[err]) }
+        nfrl_emit(mut vm,obj,"_idle",[err])
+        return SLOT_UNDEF
+    }
+    if ops_truthy(vm,err) {
+        if op == 4725 { return nd_call(mut vm,cb,SLOT_UNDEF,[err]) }
+        let state = nd_load(mut vm,"internal/stream_state")
+        return nd_invoke(mut vm,state,"errorOrDestroy",[obj,err])
+    }
+    let n = if val_is_num(value) { val_as_num(value) } else { 0.0 }
+    if op == 4725 {
+        let total = nfrl_number(mut vm,obj,"bytesWritten")
+        nd_set(mut vm,obj,"bytesWritten",val_num(total+n))
+        return nd_call(mut vm,cb,SLOT_UNDEF,[])
+    }
+    let chunk = SLOT_NULL
+    if n > 0.0 {
+        let total = nfrl_number(mut vm,obj,"bytesRead")
+        nd_set(mut vm,obj,"bytesRead",val_num(total+n))
+        let at = nd_get(mut vm,obj,"pos")
+        if val_is_num(at) { nd_set(mut vm,obj,"pos",val_num(val_as_num(at)+n)) }
+        chunk = nd_get(mut vm,ctx,"buffer")
+        if n != nfrl_number(mut vm,chunk,"length") {
+            let slice = nd_invoke(mut vm,chunk,"subarray",[val_num(0.0),value])
+            chunk = bi_typed_buf_from(mut vm,[slice])
+            vm.stack.push(chunk)
+        }
+    }
+    let _ = nd_invoke(mut vm,obj,"push",[chunk])
+    SLOT_UNDEF
+}

@@ -1,0 +1,153 @@
+namespace ps
+
+priv fn nweb_strategy(mut vm: Vm, options: Slot, default_h: f64) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    let h = nweb_opt(mut vm,options,"highWaterMark")
+    let size = nweb_opt(mut vm,options,"size")
+    let out = nweb_obj(mut vm,"highWaterMark",if val_is_nullish(h) { val_num(default_h) } else { h })
+    nd_set(mut vm,out,"size",size)
+    out
+}
+
+// The two stream starts share a gate. A pull replaces the pressure gate
+// before any pending transform can re-enter the writer.
+priv fn nweb_transform(mut vm: Vm, obj: Slot, transformer: Slot, ws: Slot, rs: Slot) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    let t = if val_is_nullish(transformer) { nd_obj(mut vm) } else { transformer }
+    for k in ["readableType","writableType"] {
+        let kind = nd_get(mut vm,t,k)
+        if !val_is_undef(kind) { return nweb_badvalue(mut vm,"transformer.$k",kind) }
+    }
+    let o = nweb_obj(mut vm,"transformer",t)
+    let begin = nweb_reset(mut vm,o,"begin")
+    let _ = nweb_reset(mut vm,o,"blocked")
+    let source = nd_obj(mut vm)
+    nweb_bind(mut vm,source,"start",6256u64,o)
+    nweb_bind(mut vm,source,"pull",6257u64,o)
+    nweb_bind(mut vm,source,"cancel",6258u64,o)
+    let r_strategy = nweb_strategy(mut vm,rs,0.0)
+    let readable = nweb_make(mut vm,0u64,[source,r_strategy])
+    if vm.has_exception { return SLOT_UNDEF }
+    nd_set(mut vm,o,"readable",readable)
+    let r = nweb_state(mut vm,readable)
+    nd_set(mut vm,o,"r",r)
+    let sink = nd_obj(mut vm)
+    nweb_bind(mut vm,sink,"start",6256u64,o)
+    nweb_bind(mut vm,sink,"write",6259u64,o)
+    nweb_bind(mut vm,sink,"close",6260u64,o)
+    nweb_bind(mut vm,sink,"abort",6261u64,o)
+    let w_strategy = nweb_strategy(mut vm,ws,1.0)
+    let writable = nweb_make(mut vm,8u64,[sink,w_strategy])
+    if vm.has_exception { return SLOT_UNDEF }
+    nd_set(mut vm,o,"writable",writable)
+    let w = nweb_state(mut vm,writable)
+    nd_set(mut vm,o,"w",w)
+    let c = nweb_instance(mut vm,7u64)
+    nweb_attach(mut vm,c,o)
+    nd_set(mut vm,o,"controller",c)
+    nweb_attach(mut vm,obj,o)
+    let start = nd_get(mut vm,t,"start")
+    let result = if val_is_nullish(start) { SLOT_UNDEF } else { nd_call(mut vm,start,t,[c]) }
+    if vm.has_exception { return SLOT_UNDEF }
+    nweb_done(mut vm,begin,result,false)
+    obj
+}
+
+priv fn nweb_wake(mut vm: Vm, o: Slot) needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    nweb_settle(mut vm,o,"blocked",SLOT_UNDEF,false)
+    let _ = nweb_reset(mut vm,o,"blocked")
+}
+
+priv fn nweb_transform_error(mut vm: Vm, o: Slot, e: Slot) needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    let r = nd_get(mut vm,o,"r")
+    let w = nd_get(mut vm,o,"w")
+    nweb_end(mut vm,r,true,e)
+    nweb_fail_write(mut vm,w,e)
+    nweb_wake(mut vm,o)
+}
+
+priv fn nweb_transform_write(mut vm: Vm, o: Slot, chunk: Slot) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    let r = nd_get(mut vm,o,"r")
+    let w = nd_get(mut vm,o,"w")
+    let room = nweb_room(mut vm,r)
+    let requests = nd_get(mut vm,r,"requests")
+    if val_is_num(room) && val_as_num(room) <= 0.0 && nweb_text(mut vm,r,"state") == "readable" && nweb_len(vm,requests) == 0 {
+        let gate = nd_get(mut vm,o,"blocked")
+        let job = nweb_obj(mut vm,"owner",o)
+        nd_set(mut vm,job,"chunk",chunk)
+        return nweb_then(mut vm,gate,job,6262u64,0u64)
+    }
+    if nweb_text(mut vm,w,"state") == "erroring" {
+        let e = nd_get(mut vm,w,"error")
+        return nweb_throw(mut vm,e)
+    }
+    let t = nd_get(mut vm,o,"transformer")
+    let c = nd_get(mut vm,o,"controller")
+    if nweb_bool(mut vm,t,"transform") {
+        let p = nweb_attempt(mut vm,t,"transform",[chunk,c])
+        return nweb_then(mut vm,p,o,6127u64,6263u64)
+    }
+    let _ = nd_invoke(mut vm,c,"enqueue",[chunk])
+    if vm.has_exception {
+        let e = nweb_catch(mut vm)
+        nweb_transform_error(mut vm,o,e)
+        return nweb_throw(mut vm,e)
+    }
+    SLOT_UNDEF
+}
+
+priv fn nweb_transform_close(mut vm: Vm, r: Slot) needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    if nweb_text(mut vm,r,"state") == "readable" && !nweb_bool(mut vm,r,"closing") {
+        let c = nd_get(mut vm,r,"controller")
+        let _ = nd_invoke(mut vm,c,"close",[])
+    }
+}
+
+priv fn nweb_transform_op(mut vm: Vm, op: u64, target: Slot, env: Slot, a: Slot, b: Slot) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    if op == 6262 {
+        let o = nd_get(mut vm,env,"owner")
+        let chunk = nd_get(mut vm,env,"chunk")
+        return nweb_transform_write(mut vm,o,chunk)
+    }
+    let o = if op <= 6255 { nweb_state(mut vm,target) } else { env }
+    if op == 6250 || op == 6251 { return nd_get(mut vm,o,if op == 6250 { "readable" } else { "writable" }) }
+    if op == 6256 { return nd_get(mut vm,o,"begin") }
+    if op == 6257 { nweb_wake(mut vm,o); return SLOT_UNDEF }
+    if op == 6259 { return nweb_transform_write(mut vm,o,a) }
+    let r = nd_get(mut vm,o,"r")
+    if op == 6252 { return nweb_room(mut vm,r) }
+    if op == 6253 || op == 6264 {
+        if nweb_text(mut vm,r,"state") == "errored" {
+            let e = nd_get(mut vm,r,"error")
+            return nweb_throw(mut vm,e)
+        }
+        if op == 6253 { return nweb_enqueue(mut vm,r,a) }
+        nweb_transform_close(mut vm,r)
+        return SLOT_UNDEF
+    }
+    if op == 6254 || op == 6263 {
+        nweb_transform_error(mut vm,o,a)
+        if op == 6263 { return nweb_throw(mut vm,a) }
+        return SLOT_UNDEF
+    }
+    let w = nd_get(mut vm,o,"w")
+    if op == 6255 {
+        nweb_transform_close(mut vm,r)
+        let e = nweb_invalid(mut vm,"TransformStream terminated")
+        nweb_fail_write(mut vm,w,e)
+        nweb_wake(mut vm,o)
+        return SLOT_UNDEF
+    }
+    let t = nd_get(mut vm,o,"transformer")
+    if op == 6260 {
+        let c = nd_get(mut vm,o,"controller")
+        let p = nweb_attempt(mut vm,t,"flush",[c])
+        return nweb_then(mut vm,p,o,6264u64,6263u64)
+    }
+    let p = nweb_attempt(mut vm,t,"cancel",[a])
+    if op == 6258 {
+        nweb_fail_write(mut vm,w,a)
+        nweb_wake(mut vm,o)
+        return p
+    }
+    nweb_end(mut vm,r,true,a)
+    nweb_then(mut vm,p,o,6127u64,0u64)
+}

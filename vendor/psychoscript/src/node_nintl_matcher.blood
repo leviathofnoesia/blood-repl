@@ -1,0 +1,171 @@
+namespace ps
+
+// Compile one URL component to a regular expression and an ordered list of capture names.
+priv struct NintlMatcher {
+    text: str
+    at: u64
+    re: str
+    names: Vec<str>
+    next: u64
+    has_regex: bool
+    segment: str
+}
+priv fn nintl_quote(s: str, pattern: bool) -> str {
+    let chars = if pattern { "{}()*+?:\\" } else { ".+*?^\x24{}()[]|/\\" }
+    let out = std.text.with_capacity(s.len())
+    let i = 0u64
+    while i < s.len() {
+        if bi_web_find_byte(chars,s.byte(i),0u64) >= 0 { out.push("\\") }
+        i = bi_re_copy_scalar(s,i,mut out)
+    }
+    out
+}
+priv fn nintl_peek(m: NintlMatcher) -> u8 {
+    if m.at < m.text.len() { m.text.byte(m.at) } else { 0u8 }
+}
+priv fn nintl_modifier(mut m: NintlMatcher) -> str {
+    if bi_web_find_byte("?*+",nintl_peek(m),0u64) < 0 { return "" }
+    m.at += 1u64
+    m.text[(m.at-1u64)..m.at].clone()
+}
+priv fn nintl_read_lit(mut m: NintlMatcher) -> str {
+    let out = ""
+    while m.at < m.text.len() && bi_web_find_byte(":(*}",nintl_peek(m),0u64) < 0 {
+        if nintl_peek(m) == 92u8 { m.at += 1u64 }
+        if m.at < m.text.len() { m.at = bi_re_copy_scalar(m.text,m.at,mut out) }
+    }
+    out
+}
+priv fn nintl_token(mut vm: Vm, mut m: NintlMatcher) -> Option<(str,str)> {
+    let name = ""
+    if nintl_peek(m) == 58u8 {
+        let from = m.at+1u64
+        let pos = from
+        while pos < m.text.len() {
+            let scalar = lex_decode_at(m.text,pos)
+            if pos == from && !lex_is_ident_start_scalar(scalar.0) { break }
+            if !lex_is_ident_part_scalar(scalar.0) { break }
+            pos += scalar.1
+        }
+        if pos == from { return .None }
+        name = m.text[from..pos].clone()
+        m.at = pos
+    }
+    let body = m.segment.clone()
+    if nintl_peek(m) == 40u8 {
+        let start = m.at+1u64
+        let i = start
+        let depth = 1u64
+        while i < m.text.len() {
+            let c = m.text.byte(i)
+            if c == 92u8 { i += 2u64; continue }
+            if c == 40u8 {
+                if i+2u64 >= m.text.len() || m.text.byte(i+1u64) != 63u8 || m.text.byte(i+2u64) != 58u8 {
+                    vm_throw_type(mut vm,"Invalid group in URL pattern")
+                    return .None
+                }
+                depth += 1u64
+            }
+            if c == 41u8 {
+                depth -= 1u64
+                if depth == 0 { break }
+            }
+            i += 1u64
+        }
+        if depth != 0 || m.text.byte(start) == 63u8 {
+            vm_throw_type(mut vm,"Invalid URL pattern")
+            return .None
+        }
+        m.has_regex = true
+        m.at = i+1u64
+        body = m.text[start..i].clone()
+    } else if name == "" && nintl_peek(m) == 42u8 {
+        body = ".*"
+        m.at += 1u64
+    } else if name == "" { return .None }
+    if name == "" { name = std.text.show(m.next); m.next += 1u64 }
+    .Some((move name,move body))
+}
+
+priv fn nintl_unit_regex(mut vm: Vm, mut m: NintlMatcher, token: (str,str), prefix: str, suffix: str) {
+    let modifier = nintl_modifier(mut m)
+    if m.names.contains(token.0) { vm_throw_type(mut vm,"Duplicate group name in pattern"); return }
+    m.names.push(token.0.clone())
+    let p = nintl_quote(prefix,false)
+    let s = nintl_quote(suffix,false)
+    let body = token.1.clone()
+    let wrap = p != "" || s != ""
+    if modifier == "" || modifier == "?" {
+        if wrap { m.re.push("(?:$p($body)$s)$modifier") }
+        else { m.re.push("($body)$modifier") }
+    } else if wrap {
+        m.re.push("(?:$p((?:$body)(?:$s$p(?:$body))*)$s)")
+        if modifier == "*" { m.re.push("?") }
+    } else { m.re.push("((?:$body)$modifier)") }
+}
+
+priv fn nintl_compile_part(mut vm: Vm, text: str, part: str, fold: bool) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    let segment = if part == "pathname" { "[^\\/]+?" } else if part == "hostname" { "[^\\.]+?" } else { ".+?" }
+    let m = NintlMatcher { text: text.clone(), at: 0u64, re: "^(?:", names: [], next: 0u64, has_regex: false, segment: segment }
+    let literal = ""
+    while m.at < text.len() && !vm.has_exception {
+        let c = nintl_peek(m)
+        if c == 92u8 {
+            m.at += 1u64
+            if m.at >= text.len() { vm_throw_type(mut vm,"Invalid escape in pattern"); return SLOT_UNDEF }
+            m.at = bi_re_copy_scalar(text,m.at,mut literal)
+            continue
+        }
+        if c == 123u8 {
+            m.re.push(nintl_quote(literal,false))
+            literal = ""
+            m.at += 1u64
+            let before = nintl_read_lit(mut m)
+            let token = nintl_token(mut vm,mut m)
+            if vm.has_exception { return SLOT_UNDEF }
+            let after = nintl_read_lit(mut m)
+            if nintl_peek(m) != 125u8 { vm_throw_type(mut vm,"Unclosed group in pattern: $text"); return SLOT_UNDEF }
+            m.at += 1u64
+            if token is .Some(t) { nintl_unit_regex(mut vm,mut m,t,before,after) }
+            else {
+                let modifier = nintl_modifier(mut m)
+                let quoted = nintl_quote(before,false)
+                m.re.push("(?:$quoted)$modifier")
+            }
+            continue
+        }
+        if c == 58u8 || c == 40u8 || c == 42u8 {
+            if nintl_token(mut vm,mut m) is .Some(token) {
+                let prefix = ""
+                if part == "pathname" && literal.ends_with("/") {
+                    prefix = "/"
+                    literal = literal[0u64..(literal.len()-1u64)].clone()
+                }
+                m.re.push(nintl_quote(literal,false))
+                literal = ""
+                nintl_unit_regex(mut vm,mut m,token,prefix,"")
+                continue
+            }
+            if vm.has_exception { return SLOT_UNDEF }
+        }
+        m.at = bi_re_copy_scalar(text,m.at,mut literal)
+    }
+    if vm.has_exception { return SLOT_UNDEF }
+    m.re.push(nintl_quote(literal,false))
+    m.re.push(")\x24")
+    let re = nd_str(mut vm,m.re)
+    let flags = nd_str(mut vm,if fold { "ui" } else { "u" })
+    let regex_obj = bi_re_ctor(mut vm,[re,flags],true)
+    if vm.has_exception { return SLOT_UNDEF }
+    let out = nd_obj(mut vm)
+    nd_set(mut vm,out,"re",regex_obj)
+    nmime_put(mut vm,out,"text",text)
+    nd_set(mut vm,out,"hasRegex",val_bool(m.has_regex))
+    let names = nintl_array(mut vm)
+    for name in m.names {
+        let value = nd_str(mut vm,name)
+        bi_core_array_push(mut vm,val_as_id(names),value)
+    }
+    nd_set(mut vm,out,"names",names)
+    out
+}

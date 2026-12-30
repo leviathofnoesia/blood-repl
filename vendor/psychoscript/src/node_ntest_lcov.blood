@@ -1,0 +1,53 @@
+namespace ps
+
+// Convert coverage events to LCOV. Coverage collection is separate from reporting.
+priv fn nt_lcov(mut vm: Vm, event: Slot, callback: Slot) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    if nt_text(mut vm,event,"type") != "test:coverage" { return nd_call(mut vm,callback,SLOT_UNDEF,[]) }
+    let data = nd_get(mut vm,event,"data")
+    let summary = nd_get(mut vm,data,"summary")
+    let cwd = nd_get(mut vm,summary,"workingDirectory")
+    let path = nd_load(mut vm,"path")
+    let files = bi_core_array_like(mut vm,nd_get(mut vm,summary,"files")) ?? []
+    let text = ""
+    for file in files {
+        let filename = nd_get(mut vm,file,"path")
+        let relative = nd_text(mut vm,nd_invoke(mut vm,path,"relative",[cwd,filename]))
+        text.push("TN:\nSF:$relative\n")
+        let functions = bi_core_array_like(mut vm,nd_get(mut vm,file,"functions")) ?? []
+        let hits = ""
+        let function_hits = 0u64
+        for item in functions {
+            let name = nt_text(mut vm,item,"name")
+            let line = nd_text(mut vm,nd_get(mut vm,item,"line"))
+            let count = nd_text(mut vm,nd_get(mut vm,item,"count"))
+            text.push("FN:$line,$name\n")
+            hits.push("FNDA:$count,$name\n")
+            if nt_num(mut vm,item,"count") > 0.0 { function_hits += 1 }
+        }
+        text.push(hits)
+        let total = functions.len()
+        text.push("FNF:$total\nFNH:$function_hits\n")
+        let branches = bi_core_array_like(mut vm,nd_get(mut vm,file,"branches")) ?? []
+        let branch_hits = 0u64
+        for i in 0u64..branches.len() {
+            let item = branches[i]
+            let line = nd_text(mut vm,nd_get(mut vm,item,"line"))
+            let count = nd_text(mut vm,nd_get(mut vm,item,"count"))
+            text.push("BRDA:$line,0,$i,$count\n")
+            if nt_num(mut vm,item,"count") > 0.0 { branch_hits += 1 }
+        }
+        let branch_total = branches.len()
+        text.push("BRF:$branch_total\nBRH:$branch_hits\n")
+        let lines = bi_core_array_like(mut vm,nd_get(mut vm,file,"lines")) ?? []
+        let line_hits = 0u64
+        for item in lines {
+            let line = nd_text(mut vm,nd_get(mut vm,item,"line"))
+            let count = nd_text(mut vm,nd_get(mut vm,item,"count"))
+            text.push("DA:$line,$count\n")
+            if nt_num(mut vm,item,"count") > 0.0 { line_hits += 1 }
+        }
+        let line_total = lines.len()
+        text.push("LH:$line_hits\nLF:$line_total\nend_of_record\n")
+    }
+    nd_call(mut vm,callback,SLOT_UNDEF,[SLOT_NULL,nd_str(mut vm,text)])
+}

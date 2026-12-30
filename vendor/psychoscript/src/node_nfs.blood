@@ -1,0 +1,187 @@
+namespace ps
+
+// Callback and promise interfaces share the same descriptor and path operations.
+priv const NFS_NAMES: [str; 40] = [
+    "appendFile","access","chown","chmod","close","copyFile","cp","fchown",
+    "fchmod","fdatasync","fstat","fsync","ftruncate","futimes","lchown","link",
+    "lstat","lutimes","mkdir","mkdtemp","open","readdir","readFile","readlink",
+    "realpath","rename","rm","rmdir","stat","statfs","symlink","truncate",
+    "unlink","utimes","writeFile","opendir","read","write","readv","writev"
+]
+priv const NFS_LAZY: [str; 12] = [
+    "ReadStream","WriteStream","createReadStream","createWriteStream","Utf8Stream",
+    "watch","watchFile","unwatchFile","Dir","FileReadStream","FileWriteStream","promises"
+]
+
+priv fn nfs_module(mut vm: Vm, name: str) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    let core = nd_load(mut vm,"internal/fs_core")
+    let target = nd_obj(mut vm)
+    let obj = nd_global(mut vm,"Object")
+    let c = nd_get(mut vm,core,"C")
+    let copy = nd_invoke(mut vm,obj,"create",[SLOT_NULL])
+    let _ = nd_invoke(mut vm,obj,"assign",[copy,c])
+    let _ = nd_invoke(mut vm,obj,"freeze",[copy])
+    nd_set(mut vm,target,"constants",copy)
+    if name == "fs/promises" {
+        nfs_promises(mut vm,target)
+        return target
+    }
+    let f = nd_get(mut vm,core,"F")
+    let label = nd_str(mut vm,"nodejs.util.promisify.custom")
+    let custom = sym_call(mut vm,1i64,label)
+    for i in 0u64..NFS_NAMES.len() {
+        let n = NFS_NAMES[i].clone()
+        let sync = "${n}Sync"
+        let run = nd_get(mut vm,f,sync)
+        let cb = nd_func(mut vm,n,2200u64 + i,if n == "cp" { 4u8 } else if n == "read" { 3u8 } else { 0u8 })
+        nd_set(mut vm,target,n,cb)
+        nd_set(mut vm,target,sync,run)
+        if n == "realpath" {
+            let native = nd_func(mut vm,n,2224u64,0u8)
+            nd_set(mut vm,cb,"native",native)
+        }
+        if i >= 36 {
+            let promise = nd_func(mut vm,n,2247u64 + i - 36u64,0u8)
+            bi_core_def_sym(mut vm,val_as_id(cb),val_as_id(custom),promise,PROP_WRIT)
+        } else if val_is_obj(run) {
+            let sync_name = nd_str(mut vm,sync)
+            bi_core_def(mut vm,val_as_id(run),"name",sync_name,0u8)
+        }
+    }
+    nd_set(mut vm,target,"lchmod",SLOT_UNDEF)
+    nd_set(mut vm,target,"lchmodSync",SLOT_UNDEF)
+    for n in ["existsSync","mkdtempDisposableSync","globSync"] {
+        let value = nd_get(mut vm,f,n)
+        nd_set(mut vm,target,n,value)
+    }
+    let exists = nd_func(mut vm,"exists",2240u64,2u8)
+    let promise = nd_func(mut vm,"exists",2246u64,1u8)
+    bi_core_def_sym(mut vm,val_as_id(exists),val_as_id(custom),promise,PROP_WRIT)
+    nd_set(mut vm,target,"exists",exists)
+    nd_method(mut vm,target,"glob",2241u64,3u8)
+    nd_method(mut vm,target,"openAsBlob",2242u64,1u8)
+    nd_method(mut vm,target,"openAsBlobSync",2243u64,1u8)
+    let time = nd_get(mut vm,core,"toTime")
+    nd_set(mut vm,target,"_toUnixTimestamp",time)
+    for n in ["Dirent","Stats"] {
+        let value = nd_get(mut vm,core,n)
+        nd_set(mut vm,target,n,value)
+    }
+    for n in ["F_OK","R_OK","W_OK","X_OK"] {
+        let value = nd_get(mut vm,c,n)
+        bi_core_def(mut vm,val_as_id(target),n,value,PROP_FIXED)
+    }
+    for i in 0u64..NFS_LAZY.len() {
+        let key = str_intern(mut vm.strs,NFS_LAZY[i])
+        let get = nd_func(mut vm,"get",2251u64 + i,0u8)
+        vm_define_accessor(mut vm,target,key,false,get,false)
+        if i < 9 {
+            let set = nd_func(mut vm,"set",2263u64 + i,1u8)
+            vm_define_accessor(mut vm,target,key,false,set,true)
+        }
+    }
+    target
+}
+
+priv fn nfs_lazy(mut vm: Vm, op: u64, value: Slot) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    if op == 2262 { return nd_load(mut vm,"fs/promises") }
+    let fs = nd_load(mut vm,"fs")
+    if op == 2260 || op == 2261 { return nd_get(mut vm,fs,NFS_LAZY[op - 2260u64]) }
+    let i = if op < 2263 { op - 2251u64 } else { op - 2263u64 }
+    let name = NFS_LAZY[i].clone()
+    let result = value
+    if op < 2263 {
+        let from = if i < 5 { "internal/fs_streams" } else if i < 8 { "internal/fs_watch" } else { "internal/fs_dir" }
+        let source = nd_load(mut vm,from)
+        result = nd_get(mut vm,source,name)
+    }
+    if !vm.has_exception { nd_set(mut vm,fs,name,result) }
+    result
+}
+
+priv fn nfs_call(mut vm: Vm, op: u64, receiver: Slot, args: Vec<Slot>, ctor: bool) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    let first = bi_core_arg(args,0u64)
+    if op <= 2241 { return nfs_callback(mut vm,op,args) }
+    if op == 2242 || op == 2243 {
+        let value = nfs_blob(mut vm,args)
+        if op == 2243 { return value }
+        return nfs_settle(mut vm,value,false)
+    }
+    if op == 2244 || op == 2245 {
+        return nfs_later(mut vm,[receiver,if op == 2244 { SLOT_NULL } else { first }])
+    }
+    if op < 2251 { return nfs_promisify(mut vm,op,args) }
+    if op < 2272 { return nfs_lazy(mut vm,op,first) }
+    if op == 2275 {
+        let watch = nd_load(mut vm,"internal/fs_watch")
+        return nd_invoke(mut vm,watch,"iterate",args)
+    }
+    if op == 2274 { return nfs_glob(mut vm,args) }
+    if op < 2320 {
+        let value = nfs_promise_op(mut vm,op,args)
+        if vm.has_exception { return nfs_settle(mut vm,SLOT_UNDEF,false) }
+        return value
+    }
+    if op == 2320 {
+        if !ctor { vm_throw_type(mut vm,"Class constructor FileHandle cannot be invoked without 'new'"); return SLOT_UNDEF }
+        return nfs_handle(mut vm,first)
+    }
+    if op <= 2343 { return nfs_handle_op(mut vm,op,receiver,args) }
+    if op < 2360 { return nfs_continue(mut vm,op,receiver,args) }
+    nfs_write_next(mut vm,op,receiver,first)
+}
+
+priv fn nfs_core(mut vm: Vm) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    let core = nd_load(mut vm,"internal/fs_core")
+    nd_get(mut vm,core,"F")
+}
+
+priv fn nfs_error(mut vm: Vm) -> Slot {
+    let err = vm.exception
+    vm.stack.push(err)
+    vm.has_exception = false
+    vm.exception = SLOT_UNDEF
+    err
+}
+
+priv fn nfs_bound(mut vm: Vm, op: u64, context: Slot) -> Slot {
+    let f = nd_func(mut vm,"",op,1u8)
+    let proto = vm.protos.function_proto.to_i32()
+    let bound = val_obj(heap_alloc_bound(mut vm.heap,proto,f,context,[]))
+    vm.stack.push(bound)
+    bound
+}
+
+priv fn nfs_later(mut vm: Vm, args: Vec<Slot>) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    let immediate = nd_global(mut vm,"setImmediate")
+    let _ = nd_call(mut vm,immediate,SLOT_UNDEF,args)
+    SLOT_UNDEF
+}
+
+// Queue settlement on the same immediate queue used by callback operations.
+priv fn nfs_settle(mut vm: Vm, value: Slot, later: bool) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    let failed = vm.has_exception
+    let result = if failed { nfs_error(mut vm) } else { value }
+    let pid = prom_new(mut vm)
+    if pid == PROM_BAD { return SLOT_UNDEF }
+    let p = val_obj(pid)
+    vm.stack.push(p)
+    if later {
+        let pair = prom_make_resolver_pair(mut vm,pid)
+        let callback = if failed { pair.1 } else { pair.0 }
+        vm.stack.push(callback)
+        let _ = nfs_later(mut vm,[callback,result])
+    } else if failed { prom_reject(mut vm,pid,result) }
+    else { prom_resolve(mut vm,pid,result) }
+    p
+}
+
+priv fn nfs_then(mut vm: Vm, promise: Slot, op: u64, context: Slot) -> Slot {
+    if vm.has_exception || !prom_is_promise(vm,promise) { return SLOT_UNDEF }
+    let cb = nfs_bound(mut vm,op,context)
+    let pid = prom_then(mut vm,val_as_id(promise),cb,SLOT_UNDEF)
+    if pid == PROM_BAD { return SLOT_UNDEF }
+    let result = val_obj(pid)
+    vm.stack.push(result)
+    result
+}

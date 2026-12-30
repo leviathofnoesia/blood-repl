@@ -1,0 +1,205 @@
+namespace ps
+
+// HTTP/1.1 uses the same stream prototypes and socket lifetimes as net and tls.
+priv fn nhttp_array(mut vm: Vm, move values: Vec<Slot>) -> Slot {
+    let a = as_array(mut vm,move values)
+    nd_root(mut vm,a)
+}
+priv fn nhttp_dict(mut vm: Vm) -> Slot {
+    let id = bi_core_new_object(mut vm,-1i32)
+    nd_root(mut vm,val_obj(id))
+}
+priv fn nhttp_string(mut vm: Vm, obj: Slot, key: str, text: str) {
+    let s = nd_str(mut vm,text)
+    nd_set(mut vm,obj,key,s)
+}
+priv fn nhttp_text(mut vm: Vm, obj: Slot, key: str) -> str needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    let v = nd_get(mut vm,obj,key)
+    nd_text(mut vm,v)
+}
+priv fn nhttp_flag(mut vm: Vm, obj: Slot, key: str) -> bool needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    let v = nd_get(mut vm,obj,key)
+    ops_truthy(vm,v)
+}
+priv fn nhttp_error(mut vm: Vm, kind: str, code: str, msg: str) -> Slot {
+    let err = vm_make_error(mut vm,kind,msg)
+    vm.stack.push(err)
+    nhttp_string(mut vm,err,"code",code)
+    err
+}
+priv fn nhttp_on(mut vm: Vm, obj: Slot, once: bool, event: str, listener: Slot) needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    let key = nd_str(mut vm,event)
+    let _ = nd_invoke(mut vm,obj,if once { "once" } else { "on" },[key,listener])
+}
+priv fn nhttp_emit(mut vm: Vm, obj: Slot, event: str, args: Vec<Slot>) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    let params: Vec<Slot> = [nd_str(mut vm,event)]
+    for a in args { params.push(a) }
+    nd_invoke(mut vm,obj,"emit",params)
+}
+
+priv fn nhttp_class(mut vm: Vm, state: Slot, name: str, op: u64, arity: u8, base: Slot) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    let packed = ((val_as_id(state).to_u64()+1u64) << 16u64) | op
+    let constructor = nd_ctor(mut vm,name,packed,arity)
+    let proto = nd_obj(mut vm)
+    let parent = nd_get(mut vm,base,"prototype")
+    if !val_is_obj(parent) { return SLOT_UNDEF }
+    vm.heap.objs[val_as_id(proto).to_u64()].proto = val_as_id(parent).to_i32()
+    vm.heap.objs[val_as_id(constructor).to_u64()].proto = val_as_id(base).to_i32()
+    nd_hide(mut vm,constructor,"prototype",proto)
+    nd_hide(mut vm,proto,"constructor",constructor)
+    nd_set(mut vm,state,name,constructor)
+    proto
+}
+priv fn nhttp_instance(mut vm: Vm, state: Slot, name: str, base: str, opts: Slot) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    let constructor = nd_get(mut vm,state,name)
+    let proto = nd_get(mut vm,constructor,"prototype")
+    let parent = nd_get(mut vm,state,base)
+    let obj = nd_new(mut vm,parent,[opts])
+    if !val_is_obj(obj) || !val_is_obj(proto) { return SLOT_UNDEF }
+    vm.heap.objs[val_as_id(obj).to_u64()].proto = val_as_id(proto).to_i32()
+    obj
+}
+
+
+priv fn nhttp_methods(mut vm: Vm) -> Slot {
+    let out: Vec<Slot> = []
+    for value in ["ACL","BIND","CHECKOUT","CONNECT","COPY","DELETE","GET","HEAD","LINK",
+        "LOCK","M-SEARCH","MERGE","MKACTIVITY","MKCALENDAR","MKCOL","MOVE","NOTIFY","OPTIONS",
+        "PATCH","POST","PROPFIND","PROPPATCH","PURGE","PUT","QUERY","REBIND","REPORT","SEARCH",
+        "SOURCE","SUBSCRIBE","TRACE","UNBIND","UNLINK","UNLOCK","UNSUBSCRIBE"] { out.push(nd_str(mut vm,value)) }
+    nhttp_array(mut vm,move out)
+}
+
+priv fn nhttp_module(mut vm: Vm, _name: str) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    let state = nd_obj(mut vm)
+    let codes = nd_obj(mut vm)
+    for entry in [("100","Continue"),("101","Switching Protocols"),("102","Processing"),("103","Early Hints"),
+        ("200","OK"),("201","Created"),("202","Accepted"),("203","Non-Authoritative Information"),
+        ("204","No Content"),("205","Reset Content"),("206","Partial Content"),("207","Multi-Status"),
+        ("208","Already Reported"),("226","IM Used"),("300","Multiple Choices"),("301","Moved Permanently"),
+        ("302","Found"),("303","See Other"),("304","Not Modified"),("305","Use Proxy"),("307","Temporary Redirect"),
+        ("308","Permanent Redirect"),("400","Bad Request"),("401","Unauthorized"),("402","Payment Required"),
+        ("403","Forbidden"),("404","Not Found"),("405","Method Not Allowed"),("406","Not Acceptable"),
+        ("407","Proxy Authentication Required"),("408","Request Timeout"),("409","Conflict"),("410","Gone"),
+        ("411","Length Required"),("412","Precondition Failed"),("413","Payload Too Large"),("414","URI Too Long"),
+        ("415","Unsupported Media Type"),("416","Range Not Satisfiable"),("417","Expectation Failed"),
+        ("418","I'm a Teapot"),("421","Misdirected Request"),("422","Unprocessable Entity"),("423","Locked"),
+        ("424","Failed Dependency"),("425","Too Early"),("426","Upgrade Required"),("428","Precondition Required"),
+        ("429","Too Many Requests"),("431","Request Header Fields Too Large"),("451","Unavailable For Legal Reasons"),
+        ("500","Internal Server Error"),("501","Not Implemented"),("502","Bad Gateway"),("503","Service Unavailable"),
+        ("504","Gateway Timeout"),("505","HTTP Version Not Supported"),("506","Variant Also Negotiates"),
+        ("507","Insufficient Storage"),("508","Loop Detected"),("509","Bandwidth Limit Exceeded"),
+        ("510","Not Extended"),("511","Network Authentication Required")] {
+        nhttp_string(mut vm,codes,entry.0,entry.1)
+    }
+    nd_set(mut vm,state,"STATUS_CODES",codes)
+    nd_method(mut vm,state,"isValidHeaderName",7498u64,1u8)
+    nd_method(mut vm,state,"isValidHeaderValue",7499u64,2u8)
+    nd_method(mut vm,state,"validateHeaderName",4401u64,1u8)
+    nd_method(mut vm,state,"validateHeaderValue",4402u64,2u8)
+    let stream = nd_load(mut vm,"stream")
+    let readable = nd_get(mut vm,stream,"Readable")
+    let writable = nd_get(mut vm,stream,"Writable")
+    nd_set(mut vm,state,"Readable",readable)
+    nd_set(mut vm,state,"Writable",writable)
+    let incoming = nhttp_class(mut vm,state,"IncomingMessage",4407u64,1u8,readable)
+    let timeout = nd_func(mut vm,"setTimeout",4420u64,2u8)
+    nd_hide(mut vm,incoming,"setTimeout",timeout)
+    let outgoing = nhttp_class(mut vm,state,"OutgoingMessage",4408u64,1u8,writable)
+    let methods = [("setHeaders",1u8),("setHeader",2u8),("appendHeader",2u8),("getHeader",1u8),
+        ("hasHeader",1u8),("getHeaderNames",0u8),("getHeaders",0u8),("removeHeader",1u8),
+        ("_write",3u8),("_encode",1u8),("setTimeout",2u8),("_destroy",2u8)]
+    for i in 0u64..methods.len() {
+        let spec = methods[i]
+        let method = nd_func(mut vm,spec.0,4421u64+i,spec.1)
+        nd_hide(mut vm,outgoing,spec.0,method)
+    }
+    let parent = nd_get(mut vm,state,"OutgoingMessage")
+    let response = nhttp_class(mut vm,state,"ServerResponse",4409u64,1u8,parent)
+    let request = nhttp_class(mut vm,state,"ClientRequest",4410u64,2u8,parent)
+    for spec in [(response,"writeHead",4433u64,3u8),(response,"_final",4434u64,1u8),
+                 (request,"abort",4435u64,0u8),(request,"_final",4436u64,1u8)] {
+        let method = nd_closure(mut vm,spec.1,spec.2,spec.3,state)
+        nd_hide(mut vm,spec.0,spec.1,method)
+    }
+    nd_closure(mut vm,"make",4400u64,1u8,state)
+}
+
+priv fn nhttp_make(mut vm: Vm, state: Slot, tls: bool) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    let transport = nd_load(mut vm,if tls { "tls" } else { "net" })
+    let base = nd_get(mut vm,transport,"Server")
+    let config = nd_obj(mut vm)
+    nd_set(mut vm,config,"tls",val_bool(tls))
+    nd_set(mut vm,config,"state",state)
+    nd_set(mut vm,config,"base",base)
+    let _ = nhttp_class(mut vm,config,"Server",4406u64,2u8,base)
+    let server = nd_get(mut vm,config,"Server")
+    let events = nd_load(mut vm,"events")
+    let emitter = nd_get(mut vm,events,"EventEmitter")
+    let agent_proto = nhttp_class(mut vm,config,"Agent",7400u64,1u8,emitter)
+    let agent = nd_get(mut vm,config,"Agent")
+    nd_set(mut vm,agent_proto,"defaultPort",val_num(if tls { 443.0 } else { 80.0 }))
+    nd_set(mut vm,agent_proto,"protocol",nd_str(mut vm,if tls { "https:" } else { "http:" }))
+    for item in [("getName",7401u64,1u8),("addRequest",7402u64,2u8),
+        ("removeSocket",7403u64,2u8),("destroy",7404u64,0u8),
+        ("keepSocketAlive",7405u64,1u8),("reuseSocket",7406u64,2u8),
+        ("createConnection",7407u64,2u8),("getCurrentStatus",7408u64,0u8)] {
+        nd_method(mut vm,agent_proto,item.0,item.1,item.2)
+    }
+    let global_agent = nd_new(mut vm,agent,[])
+    nd_set(mut vm,config,"globalAgent",global_agent)
+    nd_set(mut vm,config,"Agent",agent)
+    nd_set(mut vm,config,"maxIdleHTTPParsers",val_num(1000.0))
+    let out = nd_obj(mut vm)
+    for name in ["ClientRequest","IncomingMessage","ServerResponse","OutgoingMessage","STATUS_CODES","isValidHeaderName","isValidHeaderValue","validateHeaderName","validateHeaderValue"] {
+        let v = nd_get(mut vm,state,name)
+        nd_set(mut vm,out,name,v)
+    }
+    nd_set(mut vm,out,"Server",server)
+    nd_set(mut vm,out,"Agent",agent)
+    nd_set(mut vm,out,"globalAgent",global_agent)
+    for key in ["CloseEvent","MessageEvent"] { nd_set(mut vm,out,key,nd_global(mut vm,key)) }
+    nd_method(mut vm,out,"websocketMask",9512,5)
+    nd_method(mut vm,out,"websocketUnmask",9513,2)
+    nd_set(mut vm,out,"METHODS",nhttp_methods(mut vm))
+    nd_set(mut vm,out,"maxHeaderSize",val_num(16384.0))
+    let websocket = nd_load(mut vm,"internal/websocket")
+    if !vm.has_exception && !vm.has_fatal { nd_set(mut vm,out,"WebSocket",nd_get(mut vm,websocket,"WebSocket")) }
+    for spec in [("request",4403u64,3u8),("get",4404u64,0u8),("createServer",4405u64,0u8)] {
+        let f = nd_closure(mut vm,spec.0,spec.1,spec.2,config)
+        nd_set(mut vm,out,spec.0,f)
+    }
+    let set_idle = nd_closure(mut vm,"setMaxIdleHTTPParsers",7411u64,1u8,config)
+    nd_set(mut vm,out,"setMaxIdleHTTPParsers",set_idle)
+    out
+}
+
+priv fn nhttp_call(mut vm: Vm, op: u64, receiver: Slot, args: Vec<Slot>, ctor: bool) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    let env = nd_env(vm)
+    let a = bi_core_arg(args,0u64)
+    let b = bi_core_arg(args,1u64)
+    if op == 7498 { return val_bool(val_is_str(a) && nhttp_name(nd_text(mut vm,a))) }
+    if op == 7499 {
+        if !val_is_undef(b) && !val_is_obj(b) { vm_throw_type(mut vm,"Expected an options object"); return SLOT_UNDEF }
+        return val_bool(!val_is_undef(a) && nhttp_valid_value(nd_text(mut vm,a)))
+    }
+    if op >= 7400 && op < 7500 { return nhttp_agent_call(mut vm,op,receiver,args,ctor) }
+    if op == 4400 { let secure = ops_truthy(vm,a); return nhttp_make(mut vm,env,secure) }
+    if op == 4401 || op == 4402 {
+        nhttp_validate(mut vm,a,b,op == 4401)
+        return SLOT_UNDEF
+    }
+    if op == 4403 || op == 4404 { return nhttp_request(mut vm,env,args,op == 4404) }
+    if op == 4405 || op == 4406 { return nhttp_server(mut vm,env,a,b) }
+    if op == 4407 { return nhttp_incoming(mut vm,env,a) }
+    if op <= 4410 { return nhttp_outgoing(mut vm,env,op,a,b) }
+    if op <= 4419 { return nhttp_event(mut vm,env,op,a) }
+    if op <= 4432 { return nhttp_output(mut vm,receiver,op,args) }
+    if op <= 4436 { return nhttp_finish(mut vm,receiver,env,op,args) }
+    if op == 4440 || op == 4441 { nhttp_parse(mut vm,env,a,op == 4440); return SLOT_UNDEF }
+    if op == 4442 {
+        let socket = nd_get(mut vm,env,"socket")
+        return nd_invoke(mut vm,socket,"resume",[])
+    }
+    nhttp_emit(mut vm,env,"timeout",[])
+}

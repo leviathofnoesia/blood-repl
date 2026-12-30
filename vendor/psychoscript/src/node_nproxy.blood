@@ -1,0 +1,144 @@
+namespace ps
+
+// Keep the intrinsic methods available after replacing the three reflection
+// entry points which need to consult the proxy registry.
+priv fn nproxy_setup(mut vm: Vm)
+    needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    let internals = vm.hooks[4u64]
+    let weak = nd_global(mut vm,"WeakMap")
+    let registry = nd_new(mut vm,weak,[])
+    nd_set(mut vm,internals,"proxyInfo",registry)
+    let original = nd_obj(mut vm)
+    let reflect = nd_global(mut vm,"Reflect")
+    let object = nd_global(mut vm,"Object")
+    for name in ["get","set","has","deleteProperty","ownKeys"] {
+        let f = nd_get(mut vm,reflect,name)
+        nd_set(mut vm,original,name,f)
+    }
+    for name in ["getOwnPropertyDescriptor","keys","isExtensible","is"] {
+        let f = nd_get(mut vm,object,name)
+        nd_set(mut vm,original,name,f)
+    }
+    nd_hide(mut vm,internals,"proxyIntrinsics",original)
+    let cls = nd_ctor(mut vm,"Proxy",6900u64,2u8)
+    let proto = nd_obj(mut vm)
+    nd_hide(mut vm,cls,"prototype",proto)
+    nd_hide(mut vm,proto,"constructor",cls)
+    let revocable = nd_func(mut vm,"revocable",6901u64,2u8)
+    nd_hide(mut vm,cls,"revocable",revocable)
+    nd_set_global(mut vm,"Proxy",cls)
+    let own_keys = nd_func(mut vm,"ownKeys",6902u64,1u8)
+    nd_hide(mut vm,reflect,"ownKeys",own_keys)
+    let descriptor = nd_func(mut vm,"getOwnPropertyDescriptor",6903u64,2u8)
+    nd_hide(mut vm,object,"getOwnPropertyDescriptor",descriptor)
+    let keys = nd_func(mut vm,"keys",6904u64,1u8)
+    nd_hide(mut vm,object,"keys",keys)
+}
+
+priv fn nproxy_error(mut vm: Vm, message: str) -> Slot {
+    if !vm.has_exception && !vm.has_fatal { vm_throw_type(mut vm,message) }
+    SLOT_UNDEF
+}
+
+priv fn nproxy_create(mut vm: Vm, target: Slot, handler: Slot, revocable: bool) -> Slot
+    needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    if !val_is_obj(target) || !val_is_obj(handler) { return nproxy_error(mut vm,"Proxy requires a target and a handler") }
+    let state = nd_obj(mut vm)
+    nd_set(mut vm,state,"target",target)
+    nd_set(mut vm,state,"handler",handler)
+    let dispatch = nd_closure(mut vm,"dispatch",6905u64,3u8,state)
+    let desc = nd_closure(mut vm,"desc",6906u64,1u8,state)
+    let proxy = if ops_is_callable(vm,target) {
+        let packed = ((val_as_id(state).to_u64()+1u64) << 16u64) | 6908u64
+        let wrapper = nd_ctor(mut vm,"proxy",packed,0u8)
+        let proto = nd_obj(mut vm)
+        nd_hide(mut vm,wrapper,"prototype",proto)
+        nd_hide(mut vm,proto,"constructor",wrapper)
+        wrapper
+    } else {
+        let make = nd_internal(mut vm,"makeProxy")
+        nd_call(mut vm,make,SLOT_UNDEF,[dispatch])
+    }
+    if vm.has_exception || vm.has_fatal { return SLOT_UNDEF }
+    nd_set(mut vm,state,"proxy",proxy)
+    let record = nd_obj(mut vm)
+    nd_set(mut vm,record,"target",target)
+    nd_set(mut vm,record,"handler",handler)
+    nd_set(mut vm,record,"dispatch",dispatch)
+    nd_set(mut vm,record,"desc",desc)
+    let registry = nd_internal(mut vm,"proxyInfo")
+    let _ = nd_invoke(mut vm,registry,"set",[proxy,record])
+    if !revocable { return proxy }
+    let pair = nd_obj(mut vm)
+    let revoke = nd_closure(mut vm,"revoke",6907u64,0u8,state)
+    nd_set(mut vm,pair,"proxy",proxy)
+    nd_set(mut vm,pair,"revoke",revoke)
+    pair
+}
+
+priv fn nproxy_apply(mut vm: Vm, state: Slot, receiver: Slot, args: Vec<Slot>, ctor: bool) -> Slot
+    needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    let handler = std_opt_field(mut vm,state,"handler")
+    let target = std_opt_field(mut vm,state,"target")
+    if !val_is_obj(handler) { return nproxy_error(mut vm,"Cannot call a revoked proxy") }
+    let name = if ctor { "construct" } else { "apply" }
+    let trap = nd_get(mut vm,handler,name)
+    if val_is_nullish(trap) {
+        if ctor { return nd_new(mut vm,target,args) }
+        return nd_call(mut vm,target,receiver,args)
+    }
+    let list = bi_core_new_array(mut vm)
+    vm.stack.push(val_obj(list))
+    for arg in args { bi_core_array_push(mut vm,list,arg) }
+    if ctor {
+        let proxy = std_opt_field(mut vm,state,"proxy")
+        return nd_call(mut vm,trap,handler,[target,val_obj(list),proxy])
+    }
+    nd_call(mut vm,trap,handler,[target,receiver,val_obj(list)])
+}
+
+priv fn nproxy_reflect(mut vm: Vm, op: u64, object: Slot, key: Slot) -> Slot
+    needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    let registry = nd_internal(mut vm,"proxyInfo")
+    let info = nd_invoke(mut vm,registry,"get",[object])
+    if !val_is_obj(info) {
+        let original = nd_internal(mut vm,"proxyIntrinsics")
+        if op == 6903 { return nd_invoke(mut vm,original,"getOwnPropertyDescriptor",[object,key]) }
+        let name = if op == 6902 { "ownKeys" } else { "keys" }
+        return nd_invoke(mut vm,original,name,[object])
+    }
+    if op == 6903 { return nd_invoke(mut vm,info,"desc",[key]) }
+    let name = nd_str(mut vm,"ownKeys")
+    let keys = nd_invoke(mut vm,info,"dispatch",[name])
+    if op == 6902 || vm.has_exception || vm.has_fatal { return keys }
+    nproxy_filter(mut vm,info,keys,true)
+}
+
+priv fn nproxy_call(mut vm: Vm, op: u64, receiver: Slot, args: Vec<Slot>, ctor: bool) -> Slot
+    needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    let first = bi_core_arg(args,0u64)
+    let second = bi_core_arg(args,1u64)
+    if op == 6900 && !ctor { return nproxy_error(mut vm,"Constructor Proxy requires 'new'") }
+    if op <= 6901 { return nproxy_create(mut vm,first,second,op == 6901) }
+    if op <= 6904 { return nproxy_reflect(mut vm,op,first,second) }
+    let state = nd_env(vm)
+    if op == 6907 {
+        nd_set(mut vm,state,"handler",SLOT_NULL)
+        nd_set(mut vm,state,"target",SLOT_NULL)
+        return SLOT_UNDEF
+    }
+    if op == 6908 { return nproxy_apply(mut vm,state,receiver,args,ctor) }
+    let handler = std_opt_field(mut vm,state,"handler")
+    let target = std_opt_field(mut vm,state,"target")
+    if op == 6906 {
+        if !val_is_obj(handler) { return nproxy_error(mut vm,"Revoked proxy") }
+        let trap = nd_get(mut vm,handler,"getOwnPropertyDescriptor")
+        if !val_is_nullish(trap) { return nd_call(mut vm,trap,handler,[target,first]) }
+        let original = nd_internal(mut vm,"proxyIntrinsics")
+        return nd_invoke(mut vm,original,"getOwnPropertyDescriptor",[target,first])
+    }
+    if !val_is_obj(handler) { return nproxy_error(mut vm,"Cannot use a revoked proxy") }
+    let name = nd_text(mut vm,first)
+    let proxy = std_opt_field(mut vm,state,"proxy")
+    nproxy_dispatch(mut vm,proxy,target,handler,name,second,bi_core_arg(args,2u64))
+}

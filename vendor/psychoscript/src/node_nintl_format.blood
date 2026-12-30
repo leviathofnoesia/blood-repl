@@ -1,0 +1,139 @@
+namespace ps
+
+priv fn nintl_date_pattern(mut vm: Vm, o: Slot) -> str needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    let hour12 = nd_get(mut vm,o,"hour12")
+    let hour = if hour12.raw == SLOT_TRUE.raw { "h" } else if hour12.raw == SLOT_FALSE.raw { "H" } else { "j" }
+    let out = ""
+    let names = ["weekday","era","year","month","day","hour","minute","second","timeZoneName"]
+    let letters = ["E","G","y","M","d",hour,"m","s","z"]
+    for i in 0u64..names.len() {
+        let style = nmime_field(mut vm,o,names[i])
+        if style == "" { continue }
+        let n = match style { "2-digit" => 2u64, "short" => 3u64, "long" => 4u64, "narrow" => 5u64, _ => 1u64 }
+        for _j in 0u64..n { out.push(letters[i]) }
+    }
+    if out == "" && nmime_field(mut vm,o,"dateStyle") == "" && nmime_field(mut vm,o,"timeStyle") == "" { return "yMd" }
+    out
+}
+priv fn nintl_date(mut vm: Vm, obj: Slot, locale: Slot, o: Slot, v: Slot) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    let ms = if val_is_undef(v) { vm_now_ms().to_f64() } else { ops_to_number(mut vm,v) ?? std.f64.NAN }
+    if !std.f64.is_finite(ms) { vm_throw_range(mut vm,"Invalid date"); return SLOT_UNDEF }
+    let styles: Vec<str> = ["full","long","medium","short"]
+    let ts = nintl_index(styles,nmime_field(mut vm,o,"timeStyle"))
+    let ds = nintl_index(styles,nmime_field(mut vm,o,"dateStyle"))
+    let zone = nd_get(mut vm,o,"timeZone")
+    if !ops_truthy(vm,zone) {
+        let intl = nd_load(mut vm,"internal/intl")
+        zone = nd_get(mut vm,intl,"!systemZone")
+    }
+    let pattern = nd_get(mut vm,obj,"!datePattern")
+    let val = nintl_icu(mut vm,"date",locale,[pattern,zone,val_num(ms),val_num(ts.to_f64()),val_num(ds.to_f64())])
+    let text = nd_text(mut vm,val)
+    nd_str(mut vm,std.text.replace(text," "," "))
+}
+priv fn nintl_relative(mut vm: Vm, locale: Slot, o: Slot, v: Slot, unit: Slot) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    let name = nd_text(mut vm,unit)
+    if name.ends_with("s") { name = name[0u64..(name.len()-1u64)].clone() }
+    let index = nintl_index(["year","quarter","month","week","day","hour","minute","second"],name)
+    if index < 0 { vm_throw_range(mut vm,"Invalid unit"); return SLOT_UNDEF }
+    let mode = nintl_option(mut vm,o,"numeric","always")
+    let numeric = nd_str(mut vm,mode)
+    let n = ops_to_number(mut vm,v) ?? std.f64.NAN
+    let style = nintl_index(["long","short","narrow"],nmime_field(mut vm,o,"style"))
+    nintl_icu(mut vm,"relative",locale,[numeric,val_num(n),val_num(index.to_f64()),val_num(if style > 0 { style.to_f64() } else { 0.0 })])
+}
+priv fn nintl_locale_method(mut vm: Vm, op: u64, receiver: Slot, args: Vec<Slot>) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    let at = if op == 5141 { 1u64 } else { 0u64 }
+    let locale = bi_core_arg(args,at)
+    let opts = bi_core_arg(args,at+1u64)
+    if op == 5143 && !ops_truthy(vm,opts) {
+        opts = nd_obj(mut vm)
+        nmime_put(mut vm,opts,"hour","numeric")
+        nmime_put(mut vm,opts,"minute","2-digit")
+        nmime_put(mut vm,opts,"second","2-digit")
+    }
+    let kind = if op == 5140 { 5100u64 } else if op == 5141 { 5101u64 } else { 5103u64 }
+    let obj = nintl_create(mut vm,kind,locale,opts)
+    if op == 5141 {
+        let left = nintl_string(mut vm,receiver)
+        return nd_invoke(mut vm,obj,"compare",[left,bi_core_arg(args,0u64)])
+    }
+    let v = if op == 5140 { nd_invoke(mut vm,receiver,"valueOf",[]) } else { receiver }
+    nd_invoke(mut vm,obj,"format",[v])
+}
+
+priv fn nintl_segments(mut vm: Vm, locale: Slot, o: Slot, v: Slot) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    let text = nintl_string(mut vm,v)
+    let gran = nintl_option(mut vm,o,"granularity","grapheme")
+    let kind = nintl_index(["grapheme","word","","sentence"],gran)
+    if kind < 0 { vm_throw_range(mut vm,"Invalid granularity"); return SLOT_UNDEF }
+    let ends = nintl_icu(mut vm,"segments",locale,[text,val_num(kind.to_f64())])
+    if vm.has_exception || !val_is_obj(ends) { return SLOT_UNDEF }
+    let list = nintl_array(mut vm)
+    let at = 0u64
+    for i in 0u64..bi_core_array_len(vm,val_as_id(ends)) {
+        let raw = val_as_num(bi_core_array_get(vm,val_as_id(ends),i))
+        let end = raw.abs().to_u64()
+        let part = nd_obj(mut vm)
+        let s = val_str(str_slice_utf16(mut vm.strs,val_as_id(text),at,end))
+        nd_set(mut vm,part,"segment",s)
+        nd_set(mut vm,part,"index",val_num(at.to_f64()))
+        nd_set(mut vm,part,"input",text)
+        if kind == 1 { nd_set(mut vm,part,"isWordLike",val_bool(raw < 0.0)) }
+        bi_core_array_push(mut vm,val_as_id(list),part)
+        at = end
+    }
+    let containing = nd_closure(mut vm,"containing",5129u64,1u8,list)
+    nd_set(mut vm,list,"containing",containing)
+    list
+}
+priv fn nintl_containing(mut vm: Vm, list: Slot, value: Slot) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    let n = ops_to_number(mut vm,value) ?? std.f64.NAN
+    for i in 0u64..bi_core_array_len(vm,val_as_id(list)) {
+        let part = bi_core_array_get(vm,val_as_id(list),i)
+        let index = nd_get(mut vm,part,"index")
+        let s = nd_get(mut vm,part,"segment")
+        if val_is_num(index) && val_is_str(s) {
+            let at = val_as_num(index)
+            if n >= at && n < at + str_len_utf16(vm.strs,val_as_id(s)).to_f64() { return part }
+        }
+    }
+    SLOT_UNDEF
+}
+
+priv fn nintl_list(mut vm: Vm, locale: Slot, o: Slot, v: Slot, split: bool) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    let kind = nintl_index(["conjunction","disjunction","unit"],nintl_option(mut vm,o,"type","conjunction"))
+    let style = nintl_index(["long","short","narrow"],nintl_option(mut vm,o,"style","long"))
+    if kind < 0 || style < 0 { vm_throw_range(mut vm,"Invalid list options"); return SLOT_UNDEF }
+    let args: Vec<Slot> = [val_num(kind.to_f64()),val_num(style.to_f64())]
+    if !val_is_undef(v) {
+        let array = bi_arr_static_from(mut vm,[v])
+        if !val_is_obj(array) { return SLOT_UNDEF }
+        let _ = nd_root(mut vm,array)
+        for i in 0u64..bi_core_array_len(vm,val_as_id(array)) {
+            let item = bi_core_array_get(vm,val_as_id(array),i)
+            if !val_is_str(item) { vm_throw_type(mut vm,"Expected strings"); return SLOT_UNDEF }
+            args.push(item)
+        }
+    }
+    let val = nintl_icu(mut vm,"list",locale,args)
+    if !split || vm.has_exception { return val }
+    let text = nd_text(mut vm,val)
+    let parts = nintl_array(mut vm)
+    let at = 0u64
+    for i in 2u64..args.len() {
+        let item = nd_text(mut vm,args[i])
+        let idx = std_find_subslice(text,item,at) ?? at
+        if idx > at {
+            let literal = nd_str(mut vm,text[at..idx].clone())
+            nintl_part(mut vm,parts,"literal",literal)
+        }
+        nintl_part(mut vm,parts,"element",args[i])
+        at = idx + item.len()
+    }
+    if at < text.len() {
+        let literal = nd_str(mut vm,text[at..text.len()].clone())
+        nintl_part(mut vm,parts,"literal",literal)
+    }
+    parts
+}

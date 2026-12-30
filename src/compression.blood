@@ -1,0 +1,27 @@
+namespace blood_repl
+
+/// Node zlib operations share the Blood standard library codecs and a bounded output budget.
+priv fn compression(args: Vec<ps.Value>) -> ps.Return {
+    if args.len() < 4 { return fault("Missing codec arguments") }
+    let .Bytes { data } = args[1u64] else { return fault("Expected compressed or uncompressed bytes") }
+    let op = arg_text(args,0)
+    let limit = number_arg(args,3).to_u64()
+    if data.len() > FILE_MAX || limit > FILE_MAX { return fault("Compression is limited to 64 MiB") }
+    let option = number_arg(args,2).to_u32()
+    if op == "crc32" { return number_return(std.hash.crc32_from(option,data).to_f64()) }
+    let level = option.to_u8()
+    let options = std.compress.deflate.Options { max_out: limit }
+    let bytes = match op {
+        "gzip" => std.compress.gzip.compress_level(data,level),
+        "gunzip" => std.compress.gzip.decompress(data,limit) catch { err => return fault("gzip: ${std.text.show(err)}") },
+        "deflate" => std.compress.deflate.deflate_zlib_level(data,level),
+        "inflate" => std.compress.deflate.inflate_zlib(data,options) catch { err => return fault("zlib: ${std.text.show(err)}") },
+        "deflateRaw" => std.compress.deflate.deflate_level(data,level),
+        "inflateRaw" => std.compress.deflate.inflate_raw(data,limit) catch { err => return fault("deflate: ${std.text.show(err)}") },
+        "zstdCompress" => std.compress.zstd.compress(data),
+        "zstdDecompress" => std.compress.zstd.decompress(data,limit) catch { err => return fault("zstd: ${std.text.show(err)}") },
+        _ => return fault("Unknown compression format")
+    }
+    if bytes.len() > limit { return fault("Compressed output too large") }
+    .Value { value: .Bytes { data: move bytes } }
+}

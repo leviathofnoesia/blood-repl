@@ -1,0 +1,90 @@
+namespace ps
+
+priv fn np_failed(mut vm: Vm, value: Slot) -> bool needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    let failed = nd_internal(mut vm,"failed")
+    let result = nd_call(mut vm,failed,SLOT_UNDEF,[value])
+    ops_truthy(vm,result)
+}
+
+priv fn np_io_error(mut vm: Vm, status: Slot, op: str, path: Slot) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    let module = nd_load(mut vm,"internal/socket")
+    let label = nd_str(mut vm,op)
+    nd_invoke(mut vm,module,"error",[status,label,path])
+}
+
+priv fn np_loop(mut vm: Vm, method: str, values: Vec<Slot>) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    let event_loop = nd_load(mut vm,"internal/loop")
+    nd_invoke(mut vm,event_loop,method,values)
+}
+
+priv fn np_pipe(mut vm: Vm, child: Slot, handle: Slot, input: bool, bad: bool) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    if !ops_truthy(vm,handle) && !bad { return SLOT_NULL }
+    let state = nd_obj(mut vm)
+    nd_set(mut vm,state,"handle",handle)
+    let opts = nd_obj(mut vm)
+    let destroy = nd_closure(mut vm,"destroy",2431u64,2u8,state)
+    nd_set(mut vm,opts,"destroy",destroy)
+    if input {
+        let writer = nd_closure(mut vm,"write",2433u64,3u8,state)
+        nd_set(mut vm,opts,"write",writer)
+        return np_stream(mut vm,"Writable",opts)
+    }
+    let reader = nd_closure(mut vm,"read",2430u64,0u8,state)
+    nd_set(mut vm,opts,"read",reader)
+    let stream = np_stream(mut vm,"Readable",opts)
+    if ops_truthy(vm,handle) {
+        nd_set(mut vm,state,"stream",stream)
+        let waiting = np_number(mut vm,child,"_waiting",0.0)
+        nd_set(mut vm,child,"_waiting",val_num(waiting+1.0))
+        np_listen(mut vm,stream,"close",2434u64,child)
+        let deliver = nd_closure(mut vm,"",2432u64,3u8,state)
+        let _ = np_loop(mut vm,"adopt",[handle,deliver])
+        let _ = nd_invoke(mut vm,stream,"read",[val_num(0.0)])
+    }
+    stream
+}
+
+priv fn np_io_event(mut vm: Vm, op: u64, args: Vec<Slot>) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    let state = nd_env(vm)
+    if op == 2434 { return nd_invoke(mut vm,state,"_done",[]) }
+    let handle = nd_get(mut vm,state,"handle")
+    let a = bi_core_arg(args,0u64)
+    let b = bi_core_arg(args,1u64)
+    let c = bi_core_arg(args,2u64)
+    if op == 2430 {
+        if ops_truthy(vm,handle) {
+            let label = nd_str(mut vm,"read")
+            let _ = np_loop(mut vm,"call",[label,handle,val_num(1.0)])
+        }
+        return SLOT_UNDEF
+    }
+    if op == 2431 {
+        if ops_truthy(vm,handle) { let _ = np_loop(mut vm,"close",[handle]) }
+        return nd_call(mut vm,b,SLOT_UNDEF,[a])
+    }
+    if op == 2433 {
+        if !np_flag(mut vm,a,"length") { return nd_call(mut vm,c,SLOT_UNDEF,[]) }
+        let module = nd_load(mut vm,"internal/socket")
+        let write = nd_str(mut vm,"write")
+        let chunks = np_array(mut vm,[a])
+        let done = nd_closure(mut vm,"",2441u64,1u8,c)
+        return nd_invoke(mut vm,module,"request",[write,handle,chunks,done])
+    }
+    let stream = nd_get(mut vm,state,"stream")
+    if !val_is_num(a) || val_as_num(a) != 1.0 || np_flag(mut vm,stream,"destroyed") { return SLOT_UNDEF }
+    let status = val_as_num(b)
+    if status == -4095.0 || status == -4047.0 {
+        let _ = nd_invoke(mut vm,stream,"push",[SLOT_NULL])
+    } else if status < 0.0 {
+        let err = np_io_error(mut vm,b,"read",SLOT_UNDEF)
+        let _ = nd_invoke(mut vm,stream,"destroy",[err])
+    } else {
+        let chunk = np_buf(mut vm,c)
+        let accepted = nd_invoke(mut vm,stream,"push",[chunk])
+        if !ops_truthy(vm,accepted) {
+            let label = nd_str(mut vm,"read")
+            let _ = np_loop(mut vm,"call",[label,handle,val_num(0.0)])
+        }
+    }
+    SLOT_UNDEF
+}

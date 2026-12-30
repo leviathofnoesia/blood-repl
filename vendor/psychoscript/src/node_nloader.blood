@@ -1,0 +1,206 @@
+namespace ps
+
+// State is per session. A require function captures its own base and parent.
+priv fn nl_state(vm: Vm) -> Slot { vm.modules_loaded.lookup_str("!nloader") ?? SLOT_UNDEF }
+priv fn nl_field(mut vm: Vm, key: str) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    let state = nl_state(vm)
+    nd_get(mut vm,state,key)
+}
+priv fn nl_dict(mut vm: Vm) -> Slot {
+    let obj = val_obj(bi_core_new_object(mut vm,-1i32))
+    nd_root(mut vm,obj)
+}
+priv fn nl_list(mut vm: Vm, move items: Vec<Slot>) -> Slot {
+    let a = as_array(mut vm,move items)
+    nd_root(mut vm,a)
+}
+priv fn nl_strings(mut vm: Vm, words: str) -> Slot {
+    let out: Vec<Slot> = []
+    for word in words.split(" ") { out.push(nd_str(mut vm,word)) }
+    nl_list(mut vm,move out)
+}
+priv fn nl_kv(mut vm: Vm, obj: Slot, key: str, text: str) {
+    let s = nd_str(mut vm,text)
+    nd_set(mut vm,obj,key,s)
+}
+priv fn nl_opt(mut vm: Vm, obj: Slot, key: str) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    if val_is_nullish(obj) { return SLOT_UNDEF }
+    nd_get(mut vm,obj,key)
+}
+priv fn nl_text(mut vm: Vm, obj: Slot, key: str) -> str needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    let v = nl_opt(mut vm,obj,key)
+    nd_text(mut vm,v)
+}
+priv fn nl_take(mut vm: Vm) -> Slot {
+    let e = vm.exception
+    vm.has_exception = false
+    vm.exception = SLOT_UNDEF
+    nd_root(mut vm,e)
+}
+priv fn nl_fail(mut vm: Vm, typ: str, code: str, msg: str, extra: Slot) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    if vm.has_exception { return SLOT_UNDEF }
+    let f = nd_internal(mut vm,"coded")
+    let t = nd_global(mut vm,typ)
+    let c = nd_str(mut vm,code)
+    let s = nd_str(mut vm,msg)
+    let e = nd_call(mut vm,f,SLOT_UNDEF,[t,c,s,extra])
+    vm_throw(mut vm,e)
+    SLOT_UNDEF
+}
+priv fn nl_error(mut vm: Vm, code: str, msg: str) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    nl_fail(mut vm,"Error",code,msg,SLOT_UNDEF)
+}
+priv fn nl_check(mut vm: Vm, typ: str, val: Slot, key: str) -> bool needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    let need = nd_internal(mut vm,"need")
+    let k = nd_str(mut vm,key)
+    let _ = nd_invoke(mut vm,need,typ,[val,k])
+    !vm.has_exception
+}
+priv fn nl_bad(mut vm: Vm, key: str, val: Slot, msg: str) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    let f = nd_internal(mut vm,"badValue")
+    let k = nd_str(mut vm,key)
+    let s = nd_str(mut vm,msg)
+    let e = nd_call(mut vm,f,SLOT_UNDEF,[k,val,s])
+    vm_throw(mut vm,e)
+    SLOT_UNDEF
+}
+priv fn nl_path(mut vm: Vm, method: str, args: Vec<Slot>) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    let path = nd_internal(mut vm,"win32")
+    nd_invoke(mut vm,path,method,args)
+}
+priv fn nl_join(mut vm: Vm, dir: Slot, leaf: str) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    let part = nd_str(mut vm,leaf)
+    nl_path(mut vm,"join",[dir,part])
+}
+priv fn nl_cwd(mut vm: Vm, leaf: str) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    let f = nd_internal(mut vm,"cwd")
+    let d = nd_call(mut vm,f,SLOT_UNDEF,[])
+    nl_join(mut vm,d,leaf)
+}
+priv fn nl_fs(mut vm: Vm, method: str, args: Vec<Slot>) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    let fs = nd_load(mut vm,"fs")
+    nd_invoke(mut vm,fs,method,args)
+}
+priv fn nl_keys(mut vm: Vm, obj: Slot) -> Vec<Slot> needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    let object = nd_global(mut vm,"Object")
+    let keys = nd_invoke(mut vm,object,"keys",[obj])
+    bi_core_array_like(mut vm,keys) ?? []
+}
+priv fn nl_builtin_name(n: str) -> str {
+    if n.starts_with("node:") { return n[5u64..n.len()].clone() }
+    n.clone()
+}
+priv fn nl_names() -> str {
+    "assert assert/strict async_hooks buffer child_process console constants crypto dgram diagnostics_channel domain dns dns/promises events fs fs/promises http http2 https module net os path path/posix path/win32 perf_hooks process punycode querystring readline readline/promises repl stream stream/consumers stream/promises stream/web string_decoder sys timers timers/promises tls trace_events url util util/types worker_threads zlib tty vm node:ffi node:sea cluster inspector inspector/promises wasi v8 node:sqlite node:test node:test/reporters"
+}
+priv fn nl_builtin(n: str) -> bool {
+    let bare = nl_builtin_name(n)
+    for name in nl_names().split(" ") { if n == name || (!name.starts_with("node:") && bare == name) { return true } }
+    false
+}
+priv fn nl_load_builtin(mut vm: Vm, n: str) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    if !nl_builtin(n) { return SLOT_UNDEF }
+    let key = nl_builtin_name(n)
+    let value = nd_load(mut vm,key)
+    if val_is_undef(value) { return nl_error(mut vm,"ERR_UNKNOWN_BUILTIN_MODULE","No such built-in module: ${n}") }
+    value
+}
+priv fn nl_class(mut vm: Vm, key: str, op: u64, arity: u8) -> Slot {
+    let f = nd_ctor(mut vm,key,op,arity)
+    let p = nd_obj(mut vm)
+    nd_hide(mut vm,f,"prototype",p)
+    nd_hide(mut vm,p,"constructor",f)
+    f
+}
+priv fn nl_instance(mut vm: Vm, f: Slot) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    let obj = nd_obj(mut vm)
+    let p = nd_get(mut vm,f,"prototype")
+    let _ = bi_core_set_proto_of(mut vm,[obj,p])
+    obj
+}
+priv fn nloader_module(mut vm: Vm, name: str) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    if name == "module" {
+        let l = nd_load(mut vm,"internal/loader")
+        return nl_public(mut vm,l)
+    }
+    let state = nd_obj(mut vm)
+    vm.modules_loaded.insert("!nloader",state)
+    vm.module_roots.push(state)
+    let l = nd_obj(mut vm)
+    for key in ["cache","pathCache","handlers","packages"] {
+        let obj = nl_dict(mut vm)
+        nd_set(mut vm,state,key,obj)
+        if key != "packages" { nd_set(mut vm,l,key,obj) }
+    }
+    for item in [("spaces","WeakMap"),("esModules","WeakSet")] {
+        let ctor = nd_global(mut vm,item.1)
+        let obj = nd_new(mut vm,ctor,[])
+        nd_set(mut vm,state,item.0,obj)
+    }
+    let handlers = nd_get(mut vm,state,"handlers")
+    nd_method(mut vm,handlers,".js",6417u64,2u8)
+    nd_method(mut vm,handlers,".json",6418u64,2u8)
+    nd_method(mut vm,handlers,".node",6419u64,2u8)
+    let names = nl_strings(mut vm,nl_names())
+    nd_set(mut vm,l,"names",names)
+    let prefixed = nl_list(mut vm,[])
+    nd_set(mut vm,l,"prefixed",prefixed)
+    let dirs = nl_list(mut vm,[])
+    nd_set(mut vm,l,"dirs",dirs)
+    nd_set(mut vm,state,"dirs",dirs)
+    let f = nl_class(mut vm,"Module",6400u64,0u8)
+    let p = nd_get(mut vm,f,"prototype")
+    nd_method(mut vm,p,"load",6414u64,1u8)
+    nd_method(mut vm,p,"_compile",6415u64,3u8)
+    nd_method(mut vm,p,"require",6416u64,1u8)
+    let standard = nd_func(mut vm,"standard",6413u64,2u8)
+    nd_set(mut vm,f,"_load",standard)
+    nd_set(mut vm,state,"standard",standard)
+    nd_set(mut vm,l,"Module",f)
+    nd_set(mut vm,state,"Module",f)
+    for t in [("isBuiltin",6401u64,1u8),("builtin",6402u64,1u8),("manifest",6403u64,1u8),
+              ("scope",6404u64,1u8),("lookup",6405u64,1u8),("resolve",6406u64,2u8),
+              ("requireFrom",6407u64,2u8),("open",6408u64,3u8),("later",6409u64,2u8),
+              ("namespace",6410u64,2u8),("fromTop",6411u64,1u8),("topIsEsm",6412u64,1u8)] {
+        nd_method(mut vm,l,t.0,t.1,t.2)
+    }
+    l
+}
+
+priv fn nloader_call(mut vm: Vm, op: u64, receiver: Slot, args: Vec<Slot>, ctor: bool) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    let a = bi_core_arg(args,0u64)
+    let b = bi_core_arg(args,1u64)
+    let c = bi_core_arg(args,2u64)
+    let d = bi_core_arg(args,3u64)
+    let env = nd_env(vm)
+    if op == 6400 { return nl_new_module(mut vm,a,b,if ctor { SLOT_UNDEF } else { receiver }) }
+    if op == 6401 { return val_bool(nl_builtin(nd_text(mut vm,a))) }
+    if op == 6402 {
+        let n = nd_text(mut vm,a)
+        return nl_load_builtin(mut vm,n)
+    }
+    if op == 6403 { return nl_manifest(mut vm,a) }
+    if op == 6404 { return nl_scope(mut vm,a) }
+    if op == 6405 { return nl_lookup(mut vm,a) }
+    if op == 6406 { return nl_resolve(mut vm,a,b,c,d,0u64) }
+    if op == 6407 { return nl_require_from(mut vm,a,b) }
+    if op == 6408 { return nl_open(mut vm,a,b) }
+    if op == 6409 { return nl_later(mut vm,a,b) }
+    if op == 6410 { return nl_namespace(mut vm,a,ops_truthy(vm,b)) }
+    if op == 6411 || op == 6413 { return nl_standard(mut vm,a,b,op == 6411) }
+    if op == 6412 { return val_bool(nl_is_esm(mut vm,a)) }
+    if op == 6414 { return nl_module_load(mut vm,receiver,a) }
+    if op == 6415 { return nl_run(mut vm,receiver,a,b,c) }
+    if op == 6416 {
+        let file = nd_get(mut vm,receiver,"filename")
+        let at = if val_is_nullish(file) { nl_cwd(mut vm,"x") } else { file }
+        let req = nl_require_from(mut vm,at,receiver)
+        return nd_call(mut vm,req,SLOT_UNDEF,[a])
+    }
+    if op <= 6419 { return nl_handler(mut vm,op,a,b) }
+    if op <= 6423 { return nl_request(mut vm,env,op,a,b) }
+    if op <= 6449 { return nl_run_call(mut vm,op,env,a) }
+    if op < 6500 { return nl_public_call(mut vm,op,a,b,d) }
+    if op < 6550 { return nl_hook_call(mut vm,op,env,a,b) }
+    nl_map_call(mut vm,op,receiver,a,b,ctor)
+}

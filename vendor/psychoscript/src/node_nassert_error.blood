@@ -1,0 +1,185 @@
+namespace ps
+
+priv fn na_field(mut vm: Vm, obj: Slot, field: str) -> str needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    let value = nd_get(mut vm,obj,field)
+    nd_text(mut vm,value)
+}
+
+priv fn na_bad(mut vm: Vm, code: str, msg: str) -> Slot {
+    let err = vm_make_error(mut vm,"TypeError",msg)
+    vm.stack.push(err)
+    let id = nd_str(mut vm,code)
+    nd_set(mut vm,err,"code",id)
+    vm_throw(mut vm,err)
+    SLOT_UNDEF
+}
+
+priv fn na_bad_type(mut vm: Vm, key: str, type_name: str, value: Slot) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    let bad = nd_internal(mut vm,"badType")
+    let name = nd_str(mut vm,key)
+    let label = nd_str(mut vm,type_name)
+    let err = nd_call(mut vm,bad,SLOT_UNDEF,[name,label,value])
+    if !vm.has_exception { vm_throw(mut vm,err) }
+    SLOT_UNDEF
+}
+
+priv fn na_error_value(mut vm: Vm, obj: Slot) -> bool needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    if !val_is_obj(obj) { return false }
+    let ctor = nd_global(mut vm,"Error")
+    ops_instanceof(mut vm,obj,ctor) ?? false
+}
+
+priv fn na_error_options(mut vm: Vm, options: Slot) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    let check = nd_internal(mut vm,"need")
+    let key = nd_str(mut vm,"options")
+    let _ = nd_invoke(mut vm,check,"object",[options,key])
+    if vm.has_exception { return SLOT_UNDEF }
+    let message = nd_get(mut vm,options,"message")
+    let op = nd_get(mut vm,options,"operator")
+    let actual = nd_get(mut vm,options,"actual")
+    let expected = nd_get(mut vm,options,"expected")
+    let diff = nd_get(mut vm,options,"diff")
+    na_make_error(mut vm,actual,expected,op,message,diff)
+}
+
+priv fn na_make_error(mut vm: Vm, a: Slot, b: Slot, op: Slot, message: Slot, diff: Slot) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    if vm.has_exception || vm.has_fatal { return SLOT_UNDEF }
+    let text = if val_is_nullish(message) {
+        let label = nd_text(mut vm,op)
+        na_explain(mut vm,a,b,label)
+    } else { nd_text(mut vm,message) }
+    if vm.has_exception || vm.has_fatal { return SLOT_UNDEF }
+    let base = nd_load(mut vm,"assert")
+    let ctor = nd_get(mut vm,base,"AssertionError")
+    let prototype = nd_get(mut vm,ctor,"prototype")
+    let err = vm_make_error(mut vm,"Error",text)
+    vm.stack.push(err)
+    na_inherit(mut vm,err,prototype)
+    let generated = !ops_truthy(vm,message)
+    nd_set(mut vm,err,"generatedMessage",val_bool(generated))
+    let name = nd_str(mut vm,"AssertionError")
+    nd_hide(mut vm,err,"name",name)
+    let code = nd_str(mut vm,"ERR_ASSERTION")
+    nd_set(mut vm,err,"code",code)
+    nd_set(mut vm,err,"actual",a)
+    nd_set(mut vm,err,"expected",b)
+    nd_set(mut vm,err,"operator",op)
+    let style = if val_is_nullish(diff) { nd_str(mut vm,"simple") } else { diff }
+    nd_set(mut vm,err,"diff",style)
+    err
+}
+
+priv fn na_raise(mut vm: Vm, a: Slot, b: Slot, operator: str, message: Slot, generated: Slot) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    let op = nd_str(mut vm,operator)
+    let err = na_make_error(mut vm,a,b,op,message,SLOT_UNDEF)
+    if !vm.has_exception && val_is_obj(err) {
+        if !val_is_undef(generated) { nd_set(mut vm,err,"generatedMessage",generated) }
+        vm_throw(mut vm,err)
+    }
+    SLOT_UNDEF
+}
+
+priv fn na_fail(mut vm: Vm, a: Slot, b: Slot, operator: str, msg: Slot, args: Vec<Slot>) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    if na_error_value(mut vm,msg) { vm_throw(mut vm,msg); return SLOT_UNDEF }
+    let message = if ops_is_callable(vm,msg) { nd_call(mut vm,msg,SLOT_UNDEF,[a,b]) } else { na_format(mut vm,msg,args,3u64) }
+    na_raise(mut vm,a,b,operator,message,SLOT_UNDEF)
+}
+
+priv fn na_format(mut vm: Vm, msg: Slot, args: Vec<Slot>, start: u64) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    if args.len() <= start { return msg }
+    let format_args: Vec<Slot> = [msg]
+    for i in start..args.len() { format_args.push(args[i]) }
+    let module = nd_load(mut vm,"internal/inspect")
+    nd_invoke(mut vm,module,"format",format_args)
+}
+
+priv fn na_inspect(mut vm: Vm, value: Slot, options: Slot) -> str needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    let module = nd_load(mut vm,"internal/inspect")
+    let result = nd_invoke(mut vm,module,"inspect",[value,options])
+    nd_text(mut vm,result)
+}
+
+priv fn na_show(mut vm: Vm, value: Slot) -> str needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    let options = nd_obj(mut vm)
+    for k in ["compact","customInspect","showHidden","showProxy"] { nd_set(mut vm,options,k,SLOT_FALSE) }
+    for k in ["sorted","getters"] { nd_set(mut vm,options,k,SLOT_TRUE) }
+    nd_set(mut vm,options,"depth",val_int(1000i32))
+    let inf = nd_global(mut vm,"Infinity")
+    nd_set(mut vm,options,"maxArrayLength",inf)
+    nd_set(mut vm,options,"breakLength",inf)
+    na_inspect(mut vm,value,options)
+}
+
+priv fn na_head(op: str) -> str {
+    if op == "strictEqual" { return "Expected values to be strictly equal:" }
+    if op == "deepStrictEqual" { return "Expected values to be strictly deep-equal:" }
+    if op == "partialDeepStrictEqual" { return "Expected values to be partially and strictly deep-equal:" }
+    if op == "strictEqualObject" { return "Expected \"actual\" to be reference-equal to \"expected\":" }
+    if op == "notStrictEqual" { return "Expected \"actual\" to be strictly unequal to:" }
+    if op == "notStrictEqualObject" { return "Expected \"actual\" not to be reference-equal to \"expected\":" }
+    if op == "notDeepStrictEqual" { return "Expected \"actual\" not to be strictly deep-equal to:" }
+    if op == "deepEqual" { return "Expected values to be loosely deep-equal:" }
+    "Expected \"actual\" not to be loosely deep-equal to:"
+}
+
+priv fn na_clip(mut vm: Vm, s: str, limit: u64) -> str needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    let value = nd_str(mut vm,s)
+    if str_len_utf16(vm.strs,val_as_id(value)) <= limit { return s.clone() }
+    let clipped = nd_invoke(mut vm,value,"slice",[val_int(0i32),val_num((limit-3u64).to_f64())])
+    let prefix = nd_text(mut vm,clipped)
+    "$prefix..."
+}
+
+priv fn na_width(mut vm: Vm, s: str) -> u64 {
+    let id = str_intern(mut vm.strs,s)
+    str_len_utf16(vm.strs,id)
+}
+
+priv fn na_lines(value: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for line in value.split("\n") { out.push(line.clone()) }
+    out
+}
+
+priv fn na_truncate(lines: Vec<str>, original: str) -> str {
+    if lines.len() <= 50 { return original.clone() }
+    let text = ""
+    for i in 0u64..46u64 { text.push(lines[i]); text.push("\n") }
+    "$text..."
+}
+
+priv fn na_explain(mut vm: Vm, actual: Slot, expected: Slot, op: str) -> str needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    let a = na_show(mut vm,actual)
+    let head = na_head(op)
+    if op == "notStrictEqual" || op == "notDeepStrictEqual" {
+        if op == "notStrictEqual" && val_is_obj(actual) { head = na_head("notStrictEqualObject") }
+        let lines = na_lines(a)
+        if lines.len() == 1 { return if na_width(mut vm,a) > 5 { "$head\n\n$a" } else { "$head $a" } }
+        let clipped = na_truncate(lines,a)
+        return "$head\n\n$clipped\n"
+    }
+    let b = na_show(mut vm,expected)
+    if op == "strictEqual" || op == "deepStrictEqual" || op == "partialDeepStrictEqual" {
+        if op == "strictEqual" && val_is_obj(actual) && val_is_obj(expected) && ops_is_callable(vm,actual) == ops_is_callable(vm,expected) {
+            head = na_head("strictEqualObject")
+        }
+        let x = na_lines(a)
+        let y = na_lines(b)
+        if a == b {
+            let text = na_truncate(x,a)
+            return "Values identical but not reference-equal:\n\n$text\n"
+        }
+        let zeros = val_is_num(actual) && val_is_num(expected) && val_as_num(actual) == 0.0 && val_as_num(expected) == 0.0
+        if !zeros && x.len() == 1 && y.len() == 1 && !val_is_obj(actual) && !val_is_obj(expected) && na_width(mut vm,a)+na_width(mut vm,b) <= 12 {
+            return "$head\n\n$a !== $b\n"
+        }
+        let diff = na_render_diff(mut vm,x,y)
+        return "$head$diff"
+    }
+    if op == "notDeepEqual" && a == b { return na_clip(mut vm,"$head\n\n$a",1024u64) }
+    let left = na_clip(mut vm,a,512u64)
+    let right = na_clip(mut vm,b,512u64)
+    if op == "deepEqual" { return "$head\n\n$left\n\nshould loosely deep-equal\n\n$right" }
+    if op == "notDeepEqual" { return "Expected values not to be loosely deep-equal:\n\n$left\n\nshould not loosely deep-equal\n\n$right" }
+    "$left $op $right"
+}

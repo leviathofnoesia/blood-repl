@@ -1,0 +1,168 @@
+namespace ps
+
+// Stream-backed REPL sessions use the same context evaluator as node:vm.
+priv fn nrepl_module(mut vm: Vm, _name: str) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    let api = nd_obj(mut vm)
+    let line = nd_load(mut vm,"readline")
+    let base = nd_get(mut vm,line,"Interface")
+    let parent = nd_get(mut vm,base,"prototype")
+    let cls = nd_ctor(mut vm,"REPLServer",9300,1)
+    let proto = nd_obj(mut vm)
+    vm.heap.objs[val_as_id(proto)].proto = val_as_id(parent).to_i32()
+    nd_hide(mut vm,cls,"prototype",proto)
+    nd_hide(mut vm,proto,"constructor",cls)
+    nd_method(mut vm,proto,"displayPrompt",9301,0)
+    nd_method(mut vm,proto,"defineCommand",9302,2)
+    nd_method(mut vm,proto,"resetContext",9303,0)
+    nd_set(mut vm,api,"REPLServer",cls)
+    nd_method(mut vm,api,"start",9300,1)
+    nd_method(mut vm,api,"writer",9304,1)
+    let recoverable = nd_ctor(mut vm,"Recoverable",9510,1)
+    let proto_error = nd_obj(mut vm)
+    let syntax = nd_get(mut vm,nd_global(mut vm,"SyntaxError"),"prototype")
+    if val_is_obj(syntax) { vm.heap.objs[val_as_id(proto_error)].proto = val_as_id(syntax).to_i32() }
+    nd_hide(mut vm,proto_error,"constructor",recoverable)
+    nd_hide(mut vm,recoverable,"prototype",proto_error)
+    nd_set(mut vm,api,"Recoverable",recoverable)
+    nd_method(mut vm,api,"isValidSyntax",9305,1)
+    let sloppy = sym_new(mut vm,.Some("repl-sloppy"))
+    let strict = sym_new(mut vm,.Some("repl-strict"))
+    nd_set(mut vm,api,"REPL_MODE_SLOPPY",sloppy)
+    nd_set(mut vm,api,"REPL_MODE_STRICT",strict)
+    api
+}
+
+priv fn nrepl_open(mut vm: Vm, options: Slot) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    let api = nd_load(mut vm,"repl")
+    let opts = nd_obj(mut vm)
+    let process = nd_load(mut vm,"process")
+    for key in ["input","output","prompt"] {
+        let value = nl_opt(mut vm,options,key)
+        if key == "prompt" && val_is_str(options) { value = options }
+        if val_is_undef(value) && key != "prompt" {
+            value = nd_get(mut vm,process,if key == "input" { "stdin" } else { "stdout" })
+        }
+        nd_set(mut vm,opts,key,value)
+    }
+    let line = nd_load(mut vm,"readline")
+    let repl = nd_invoke(mut vm,line,"createInterface",[opts])
+    if !val_is_obj(repl) { return SLOT_UNDEF }
+    let cls = nd_get(mut vm,api,"REPLServer")
+    let proto = nd_get(mut vm,cls,"prototype")
+    vm.heap.objs[val_as_id(repl)].proto = val_as_id(proto).to_i32()
+    let commands = nl_dict(mut vm)
+    nd_set(mut vm,repl,"commands",commands)
+    for key in ["writer","eval","ignoreUndefined","replMode"] {
+        let value = nl_opt(mut vm,options,key)
+        if key == "writer" && val_is_undef(value) { value = nd_get(mut vm,api,key) }
+        if key == "eval" && val_is_undef(value) { value = nd_func(mut vm,"defaultEval",9309,4) }
+        nd_set(mut vm,repl,key,value)
+    }
+    let _ = nd_invoke(mut vm,repl,"resetContext",[])
+    for item in [("line",9306u64),("close",9307u64)] {
+        let event = nd_str(mut vm,item.0)
+        let hook = nd_closure(mut vm,"",item.1,1u8,repl)
+        let _ = nd_invoke(mut vm,repl,"on",[event,hook])
+    }
+    let _ = nd_invoke(mut vm,repl,"displayPrompt",[])
+    repl
+}
+
+priv fn nrepl_line(mut vm: Vm, repl: Slot, line: Slot) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    let text = nd_text(mut vm,line)
+    let trimmed = text.trim()
+    if trimmed == ".exit" { return nd_invoke(mut vm,repl,"close",[]) }
+    if trimmed == ".clear" {
+        let _ = nd_invoke(mut vm,repl,"resetContext",[])
+        return nd_invoke(mut vm,repl,"displayPrompt",[])
+    }
+    if trimmed.starts_with(".") {
+        let commands = nd_get(mut vm,repl,"commands")
+        for name in trimmed[1u64..trimmed.len()].clone().split(" ") {
+            let command = nd_get(mut vm,commands,name)
+            if val_is_obj(command) {
+                let action = if ops_is_callable(vm,command) { command } else { nd_get(mut vm,command,"action") }
+                let rest = nd_str(mut vm,trimmed[(name.len()+1u64)..trimmed.len()].clone().trim())
+                return nd_call(mut vm,action,repl,[rest])
+            }
+            break
+        }
+    }
+    let done = nd_closure(mut vm,"finish",9308,2,repl)
+    let context = nd_get(mut vm,repl,"context")
+    let source = nd_str(mut vm,"$text\n")
+    let file = nd_str(mut vm,"REPL")
+    nd_invoke(mut vm,repl,"eval",[source,context,file,done])
+}
+
+priv fn nrepl_call(mut vm: Vm, op: u64, receiver: Slot, args: Vec<Slot>, _ctor: bool) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    let a = bi_core_arg(args,0u64)
+    let b = bi_core_arg(args,1u64)
+    if op == 9300 { return nrepl_open(mut vm,a) }
+    if op == 9301 { return nd_invoke(mut vm,receiver,"prompt",[]) }
+    if op == 9302 {
+        let commands = nd_get(mut vm,receiver,"commands")
+        let key = nd_text(mut vm,a)
+        nd_set(mut vm,commands,key,b)
+        return SLOT_UNDEF
+    }
+    if op == 9303 {
+        let engine = nd_load(mut vm,"vm")
+        let obj = nd_obj(mut vm)
+        for key in ["require","console","Buffer","process"] {
+            let value = nd_global(mut vm,key)
+            nd_set(mut vm,obj,key,value)
+        }
+        let context = nd_invoke(mut vm,engine,"createContext",[obj])
+        nd_set(mut vm,receiver,"context",context)
+        let reset = nd_str(mut vm,"reset")
+        let _ = nd_invoke(mut vm,receiver,"emit",[reset,context])
+        return context
+    }
+    if op == 9304 {
+        let util = nd_load(mut vm,"util")
+        return nd_invoke(mut vm,util,"inspect",[a])
+    }
+    if op == 9305 {
+        let engine = nd_load(mut vm,"vm")
+        let script = nd_get(mut vm,engine,"Script")
+        let _ = nd_new(mut vm,script,[a])
+        let valid = !vm.has_exception
+        vm.has_exception = false
+        vm.exception = SLOT_UNDEF
+        return val_bool(valid)
+    }
+    if op == 9309 {
+        let engine = nd_load(mut vm,"vm")
+        let api = nd_load(mut vm,"repl")
+        let strict = nd_get(mut vm,api,"REPL_MODE_STRICT")
+        let mode = nl_opt(mut vm,receiver,"replMode")
+        let code = a
+        if mode.raw == strict.raw {
+            let text = nd_text(mut vm,a)
+            code = nd_str(mut vm,"'use strict';\n$text")
+        }
+        let value = nd_invoke(mut vm,engine,"runInContext",[code,b])
+        if vm.has_fatal { return SLOT_UNDEF }
+        let err = if vm.has_exception { vm.exception } else { SLOT_NULL }
+        vm.has_exception = false
+        vm.exception = SLOT_UNDEF
+        return nd_call(mut vm,bi_core_arg(args,3u64),SLOT_UNDEF,[err,value])
+    }
+    let repl = nd_env(vm)
+    if op == 9306 { return nrepl_line(mut vm,repl,a) }
+    if op == 9307 {
+        let exit = nd_str(mut vm,"exit")
+        return nd_invoke(mut vm,repl,"emit",[exit])
+    }
+    let ignore = nd_get(mut vm,repl,"ignoreUndefined")
+    if !val_is_nullish(a) || !val_is_undef(b) || !ops_truthy(vm,ignore) {
+        let output = nd_get(mut vm,repl,"output")
+        let result = if !val_is_nullish(a) { a } else { b }
+        let rendered = nd_invoke(mut vm,repl,"writer",[result])
+        let text = nd_text(mut vm,rendered)
+        let chunk = nd_str(mut vm,"$text\n")
+        let _ = nd_invoke(mut vm,output,"write",[chunk])
+    }
+    nd_invoke(mut vm,repl,"displayPrompt",[])
+}

@@ -1,0 +1,159 @@
+namespace ps
+
+priv fn nh_trace_new(mut vm: Vm, name: Slot, bounded: bool) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    let trace = nh_instance(mut vm,if bounded { "BoundedChannel" } else { "TracingChannel" })
+    nd_hide(mut vm,trace,"_bounded",val_bool(bounded))
+    for key in ["start","end","asyncStart","asyncEnd","error"] {
+        if bounded && key == "asyncStart" { break }
+        let channel = if val_is_str(name) {
+            let label = nd_text(mut vm,name)
+            let event = nd_str(mut vm,"tracing:${label}:${key}")
+            nh_channel(mut vm,event,true)
+        } else { nd_get(mut vm,name,key) }
+        nd_set(mut vm,trace,key,channel)
+    }
+    trace
+}
+
+priv fn nh_trace_publish(mut vm: Vm, trace: Slot, event: str, ctx: Slot) needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    let ch = nd_get(mut vm,trace,event)
+    let _ = nd_invoke(mut vm,ch,"publish",[ctx])
+}
+
+priv fn nh_trace_wrap(mut vm: Vm, trace: Slot, ctx: Slot, mode: u64, f: Slot, receiver: Slot, args: Vec<Slot>) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    let field = if mode == 1988 { "asyncStart" } else { "start" }
+    let channel = nd_get(mut vm,trace,field)
+    let env = nd_obj(mut vm)
+    nd_set(mut vm,env,"trace",trace)
+    nd_set(mut vm,env,"ctx",ctx)
+    nd_set(mut vm,env,"fn",f)
+    nd_set(mut vm,env,"receiver",receiver)
+    let array = vm_args_array(mut vm,args,0)
+    nd_set(mut vm,env,"args",array)
+    let invoke = nd_closure(mut vm,"",mode,0,env)
+    nd_invoke(mut vm,channel,"runStores",[ctx,invoke])
+}
+
+priv fn nh_trace_settle(mut vm: Vm, trace: Slot, ctx: Slot, v: Slot, bad: bool) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    nd_set(mut vm,ctx,if bad { "error" } else { "result" },v)
+    if bad { nh_trace_publish(mut vm,trace,"error",ctx) }
+    nh_trace_publish(mut vm,trace,"asyncStart",ctx)
+    nh_trace_publish(mut vm,trace,"asyncEnd",ctx)
+    if bad { vm_throw(mut vm,v) }
+    v
+}
+
+priv fn nh_trace_invoke(mut vm: Vm, op: u64, owner: Slot, args: Vec<Slot>) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    let env = nd_env(vm)
+    let trace = nd_get(mut vm,env,"trace")
+    let ctx = nd_get(mut vm,env,"ctx")
+    let a = bi_core_arg(args,0)
+    if op == 1982 || op == 1983 { return nh_trace_settle(mut vm,trace,ctx,a,op == 1983) }
+    if op == 1990 {
+        nh_trace_publish(mut vm,trace,"end",ctx)
+        let scope = nd_get(mut vm,env,"scope")
+        let dispose = ops_get_prop(mut vm,scope,13u32,true) ?? SLOT_UNDEF
+        return nd_call(mut vm,dispose,scope,[])
+    }
+    let f = nd_get(mut vm,env,"fn")
+    if op == 1989 {
+        if ops_truthy(vm,a) {
+            nd_set(mut vm,ctx,"error",a)
+            nh_trace_publish(mut vm,trace,"error",ctx)
+        } else { nd_set(mut vm,ctx,"result",bi_core_arg(args,1)) }
+        let _ = nh_trace_wrap(mut vm,trace,ctx,1988,f,owner,args)
+        return SLOT_UNDEF
+    }
+    let receiver = nd_get(mut vm,env,"receiver")
+    let values = nd_get(mut vm,env,"args")
+    let tail = bi_core_array_like(mut vm,values) ?? []
+    let result = nd_call(mut vm,f,receiver,tail)
+    if !vm.has_exception {
+        if op == 1985 {
+            let promise = prom_is_promise(vm,result)
+            let then_fn = if promise || val_is_nullish(result) { SLOT_UNDEF } else { nd_get(mut vm,result,"then") }
+            if promise || ops_is_callable(vm,then_fn) {
+                let ok = nd_closure(mut vm,"",1982,1,env)
+                let bad = nd_closure(mut vm,"",1983,1,env)
+                if promise {
+                    let child = prom_then_call(mut vm,result,[ok,bad],false)
+                    result = nd_root(mut vm,child)
+                } else { result = nd_call(mut vm,then_fn,result,[ok,bad]) }
+            } else if !vm.has_exception { nd_set(mut vm,ctx,"result",result) }
+        } else if op == 1984 || op == 1987 { nd_set(mut vm,ctx,"result",result) }
+    }
+    let threw = vm.has_exception
+    let err = if threw { nh_catch(mut vm) } else { SLOT_UNDEF }
+    if threw && op != 1988 {
+        nd_set(mut vm,ctx,"error",err)
+        if op != 1987 { nh_trace_publish(mut vm,trace,"error",ctx) }
+    }
+    nh_trace_publish(mut vm,trace,if op == 1988 { "asyncEnd" } else { "end" },ctx)
+    if threw { vm_throw(mut vm,err) }
+    result
+}
+
+priv fn nh_trace_call(mut vm: Vm, op: u64, owner: Slot, args: Vec<Slot>, ctor: bool) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    let a = bi_core_arg(args,0)
+    let b = bi_core_arg(args,1)
+    if op >= 1982 { return nh_trace_invoke(mut vm,op,owner,args) }
+    if op <= 1971 || op >= 1980 {
+        if op <= 1971 && !ctor { vm_throw_type(mut vm,"Channel constructor requires new"); return SLOT_UNDEF }
+        return nh_trace_new(mut vm,a,op == 1971 || op == 1981)
+    }
+    if op == 1972 || op == 1973 || op == 1979 {
+        let kind = nd_get(mut vm,owner,"_bounded")
+        let ok = true
+        for event in ["start","end","asyncStart","asyncEnd","error"] {
+            if ops_truthy(vm,kind) && event == "asyncStart" { break }
+            let channel = nd_get(mut vm,owner,event)
+            if op == 1979 {
+                let has = nd_get(mut vm,channel,"hasSubscribers")
+                if ops_truthy(vm,has) { return SLOT_TRUE }
+            } else {
+                let listener = nd_get(mut vm,a,event)
+                if !ops_truthy(vm,listener) { continue }
+                let result = nd_invoke(mut vm,channel,if op == 1972 { "subscribe" } else { "unsubscribe" },[listener])
+                if !ops_truthy(vm,result) { ok = false }
+            }
+        }
+        return if op == 1979 { SLOT_FALSE } else if op == 1973 { val_bool(ok) } else { SLOT_UNDEF }
+    }
+    if op == 1978 {
+        let ch = nd_get(mut vm,owner,"start")
+        let scope = nd_invoke(mut vm,ch,"withStoreScope",[a])
+        let env = nd_obj(mut vm)
+        nd_set(mut vm,env,"trace",owner)
+        nd_set(mut vm,env,"ctx",a)
+        nd_set(mut vm,env,"scope",scope)
+        return nh_scope(mut vm,1990,env)
+    }
+    let index = if op == 1976 { 2u64 } else { 1u64 }
+    let ctx = if op == 1977 { a } else { bi_core_arg(args,index) }
+    if val_is_undef(ctx) && op != 1977 { ctx = nd_obj(mut vm) }
+    let f = if op == 1977 { b } else { a }
+    let receiver = bi_core_arg(args,index+1u64)
+    let tail = nh_tail(args,index+2u64)
+    if op != 1977 {
+        let has = nd_get(mut vm,owner,"hasSubscribers")
+        if !ops_truthy(vm,has) { return nd_call(mut vm,f,receiver,tail) }
+    }
+    if op == 1976 {
+        let at = if val_is_undef(b) { -1.0 } else { ops_to_number(mut vm,b) ?? 0.0 }
+        if std.f64.is_nan(at) { at = 0.0 }
+        at = at.trunc()
+        if at < 0.0 { at += tail.len().to_f64() }
+        if !(at >= 0.0 && at < tail.len().to_f64()) {
+            let _ = nh_check(mut vm,SLOT_UNDEF,"callback")
+            return SLOT_UNDEF
+        }
+        let i = at.to_u64()
+        if !nh_check(mut vm,tail[i],"callback") { return SLOT_UNDEF }
+        let env = nd_obj(mut vm)
+        nd_set(mut vm,env,"trace",owner)
+        nd_set(mut vm,env,"ctx",ctx)
+        nd_set(mut vm,env,"fn",tail[i])
+        tail[i] = nd_closure(mut vm,"",1989,2,env)
+    }
+    nh_trace_wrap(mut vm,owner,ctx,op+10u64,f,receiver,tail)
+}

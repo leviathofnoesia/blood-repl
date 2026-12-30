@@ -1,0 +1,116 @@
+namespace ps
+
+priv fn nt_reporters_module(mut vm: Vm) -> Slot {
+    let out = nd_obj(mut vm)
+    nd_set(mut vm,out,"lcov",nd_ctor(mut vm,"lcov",8584,0))
+    for item in [("spec",8580u64),("dot",8581u64),("tap",8582u64),("junit",8583u64),("pretty",8585u64)] {
+        nd_set(mut vm,out,item.0,nd_func(mut vm,item.0,item.1,1u8))
+    }
+    out
+}
+
+priv fn nt_reporter_list(mut vm: Vm, input: Slot) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    if bi_arr_is_array(vm,input) { return input }
+    if val_is_obj(input) {
+        let list = nd_get(mut vm,input,"tests")
+        if bi_arr_is_array(vm,list) { return list }
+        let list2 = nd_get(mut vm,input,"results")
+        if bi_arr_is_array(vm,list2) { return list2 }
+    }
+    nd_get(mut vm,nt_state(mut vm),"results")
+}
+
+priv fn nt_reporter_xml(mut vm: Vm, text: str) -> str {
+    let a = std.text.replace(text,"&","&amp;")
+    let b = std.text.replace(a,"<","&lt;")
+    let c = std.text.replace(b,">","&gt;")
+    std.text.replace(c,"\"","&quot;")
+}
+
+priv fn nt_reporter_format(mut vm: Vm, mode: str, input: Slot) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    let list = nt_reporter_list(mut vm,input)
+    let n = if bi_arr_is_array(vm,list) { bi_core_array_len(vm,val_as_id(list)) } else { 0u64 }
+    if mode == "dot" {
+        let out = ""
+        for i in 0u64..n {
+            let item = bi_core_array_get(vm,val_as_id(list),i)
+            let status = nd_text(mut vm,nd_get(mut vm,item,"status"))
+            out.push(if status == "failed" { "F" } else if status == "skipped" { "S" } else if status == "todo" { "T" } else { "." })
+        }
+        return nd_str(mut vm,"${out}\n")
+    }
+    if mode == "tap" {
+        let out = "TAP version 13\n"
+        for i in 0u64..n {
+            let item = bi_core_array_get(vm,val_as_id(list),i)
+            let status = nd_text(mut vm,nd_get(mut vm,item,"status"))
+            let name = nd_text(mut vm,nd_get(mut vm,item,"fullName"))
+            let line = if status == "failed" { "not ok" } else { "ok" }
+            out = "${out}${line} ${i+1u64} - ${name}"
+            if status == "skipped" { out = "${out} # SKIP" }
+            else if status == "todo" { out = "${out} # TODO" }
+            out = "${out}\n"
+        }
+        return nd_str(mut vm,"${out}1..${n}\n")
+    }
+    if mode == "junit" {
+        let failed = 0u64
+        let skipped = 0u64
+        for i in 0u64..n {
+            let item = bi_core_array_get(vm,val_as_id(list),i)
+            let status = nd_text(mut vm,nd_get(mut vm,item,"status"))
+            if status == "failed" { failed += 1u64 }
+            if status == "skipped" || status == "todo" { skipped += 1u64 }
+        }
+        let out = "<testsuite tests=\"${n}\" failures=\"${failed}\" skipped=\"${skipped}\">"
+        for i in 0u64..n {
+            let item = bi_core_array_get(vm,val_as_id(list),i)
+            let name = nt_reporter_xml(mut vm,nd_text(mut vm,nd_get(mut vm,item,"fullName")))
+            let status = nd_text(mut vm,nd_get(mut vm,item,"status"))
+            out = "${out}<testcase name=\"${name}\">"
+            if status == "failed" {
+                let message = nt_reporter_xml(mut vm,nt_error_text(mut vm,nd_get(mut vm,item,"error")))
+                out = "${out}<failure message=\"${message}\"/>"
+            }
+            else if status == "skipped" || status == "todo" { out = "${out}<skipped/>" }
+            out = "${out}</testcase>"
+        }
+        return nd_str(mut vm,"${out}</testsuite>\n")
+    }
+    let out = ""
+    let failed = 0u64
+    for i in 0u64..n {
+        let item = bi_core_array_get(vm,val_as_id(list),i)
+        let status = nd_text(mut vm,nd_get(mut vm,item,"status"))
+        let name = nd_text(mut vm,nd_get(mut vm,item,"fullName"))
+        if status == "failed" { failed += 1u64 }
+        let icon = if status == "failed" { "✖" } else if status == "skipped" { "◌" } else if status == "todo" { "○" } else { "✔" }
+        out = "${out}${icon} ${name} (${status})\n"
+        if status == "failed" {
+            let message = nt_error_text(mut vm,nd_get(mut vm,item,"error"))
+            out = "${out}  ${message}\n"
+        }
+    }
+    out = "${out}\n${n} test(s), ${failed} failed\n"
+    nd_str(mut vm,out)
+}
+
+priv fn nt_reporter_call(mut vm: Vm, op: u64, args: Vec<Slot>) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    let mode = if op == 8581u64 { "dot" } else if op == 8582u64 { "tap" } else if op == 8583u64 { "junit" } else { "spec" }
+    let input = bi_core_arg(args,0u64)
+    if prom_is_promise(vm,input) {
+        let env = nd_obj(mut vm)
+        nd_set(mut vm,env,"mode",nd_str(mut vm,mode))
+        let done = nd_closure(mut vm,"report",8586u64,1u8,env)
+        return nd_invoke(mut vm,input,"then",[done])
+    }
+    nt_reporter_format(mut vm,mode,input)
+}
+
+priv fn ntest_reporter_call(mut vm: Vm, op: u64, _receiver: Slot, args: Vec<Slot>, _ctor: bool) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    if op == 8586u64 {
+        let env = nd_env(vm)
+        return nt_reporter_format(mut vm,nd_text(mut vm,nd_get(mut vm,env,"mode")),bi_core_arg(args,0u64))
+    }
+    nt_reporter_call(mut vm,op,args)
+}

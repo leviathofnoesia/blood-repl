@@ -1,0 +1,158 @@
+namespace ps
+
+priv const NS_DB_CTOR: u64 = 8800u64
+priv const NS_DB_EXEC: u64 = 8801u64
+priv const NS_DB_PREPARE: u64 = 8802u64
+priv const NS_DB_CLOSE: u64 = 8803u64
+priv const NS_DB_OPEN: u64 = 8804u64
+priv const NS_DB_LOCATION: u64 = 8805u64
+priv const NS_DB_LOAD_EXTENSION: u64 = 8806u64
+priv const NS_STMT_CTOR: u64 = 8810u64
+priv const NS_STMT_RUN: u64 = 8811u64
+priv const NS_STMT_GET: u64 = 8812u64
+priv const NS_STMT_ALL: u64 = 8813u64
+priv const NS_STMT_ITERATE: u64 = 8814u64
+priv const NS_STMT_COLUMNS: u64 = 8815u64
+priv const NS_STMT_SOURCE: u64 = 8816u64
+priv const NS_STMT_EXPANDED: u64 = 8817u64
+priv const NS_STMT_BIGINTS: u64 = 8818u64
+priv const NS_STMT_ARRAYS: u64 = 8819u64
+priv const NS_STMT_BARE: u64 = 8820u64
+priv const NS_STMT_UNKNOWN: u64 = 8821u64
+priv const NS_STMT_FINALIZE: u64 = 8822u64
+
+priv fn nssql_method(mut vm: Vm, proto: Slot, name: str, op: u64, length: u8) {
+    nd_hide(mut vm,proto,name,nd_func(mut vm,name,op,length))
+}
+
+priv fn nssql_getter(mut vm: Vm, proto: Slot, name: str, op: u64) {
+    bi_core_getter(mut vm,val_as_id(proto),name,BI_GLOBAL_FN,op.to_i64(),0u32,0i64)
+}
+
+priv fn nssql_class(mut vm: Vm, exports: Slot, name: str, op: u64, length: u8) -> Slot {
+    let ctor = nd_ctor(mut vm,name,op,length)
+    let proto = nd_obj(mut vm)
+    nd_hide(mut vm,ctor,"prototype",proto)
+    nd_hide(mut vm,proto,"constructor",ctor)
+    nd_set(mut vm,exports,name,ctor)
+    if name == "DatabaseSync" { nd_set(mut vm,exports,"Database",ctor) }
+    if name == "StatementSync" { nd_set(mut vm,exports,"Statement",ctor) }
+    proto
+}
+
+priv fn nsqlite_module(mut vm: Vm, _name: str) -> Slot {
+    let exports = nd_obj(mut vm)
+    nd_set(mut vm,exports,"constants",nx_values1(mut vm))
+    nd_method(mut vm,exports,"backup",8890,2)
+    let db = nssql_class(mut vm,exports,"DatabaseSync",NS_DB_CTOR,2u8)
+    nssql_getter(mut vm,db,"isOpen",NS_DB_OPEN)
+    nssql_getter(mut vm,db,"location",NS_DB_LOCATION)
+    nssql_method(mut vm,db,"exec",NS_DB_EXEC,1u8)
+    nssql_method(mut vm,db,"prepare",NS_DB_PREPARE,1u8)
+    nssql_method(mut vm,db,"close",NS_DB_CLOSE,0u8)
+    nssql_method(mut vm,db,"loadExtension",NS_DB_LOAD_EXTENSION,1u8)
+    nssql_method(mut vm,db,"enableLoadExtension",NS_DB_LOAD_EXTENSION,1u8)
+    bi_core_def_sym(mut vm,val_as_id(db),14u32,nd_func(mut vm,"[Symbol.dispose]",NS_DB_CLOSE,0u8),PROP_HIDDEN)
+
+    let stmt = nssql_class(mut vm,exports,"StatementSync",NS_STMT_CTOR,1u8)
+    nssql_method(mut vm,stmt,"run",NS_STMT_RUN,0u8)
+    nssql_method(mut vm,stmt,"get",NS_STMT_GET,0u8)
+    nssql_method(mut vm,stmt,"all",NS_STMT_ALL,0u8)
+    nssql_method(mut vm,stmt,"iterate",NS_STMT_ITERATE,0u8)
+    nssql_method(mut vm,stmt,"columns",NS_STMT_COLUMNS,0u8)
+    nssql_method(mut vm,stmt,"setReadBigInts",NS_STMT_BIGINTS,1u8)
+    nssql_method(mut vm,stmt,"setReturnArrays",NS_STMT_ARRAYS,1u8)
+    nssql_method(mut vm,stmt,"setAllowBareNamedParameters",NS_STMT_BARE,1u8)
+    nssql_method(mut vm,stmt,"setAllowUnknownNamedParameters",NS_STMT_UNKNOWN,1u8)
+    nssql_getter(mut vm,stmt,"sourceSQL",NS_STMT_SOURCE)
+    nssql_getter(mut vm,stmt,"expandedSQL",NS_STMT_EXPANDED)
+    nssql_method(mut vm,stmt,"finalize",NS_STMT_FINALIZE,0u8)
+    bi_core_def_sym(mut vm,val_as_id(stmt),14u32,nd_func(mut vm,"[Symbol.dispose]",NS_STMT_FINALIZE,0u8),PROP_HIDDEN)
+    exports
+}
+
+priv fn nssql_error(mut vm: Vm, kind: str, message: str) -> Slot {
+    vm_make_error(mut vm,kind,message)
+}
+
+priv fn nssql_arg_bool(mut vm: Vm, object: Slot, name: str, fallback: bool) -> bool
+    needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    if !val_is_obj(object) { return fallback }
+    let value = nd_get(mut vm,object,name)
+    if val_is_undef(value) { fallback } else { ops_truthy(vm,value) }
+}
+
+priv fn nssql_arg_number(mut vm: Vm, object: Slot, name: str, fallback: f64) -> f64
+    needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    if !val_is_obj(object) { return fallback }
+    let value = nd_get(mut vm,object,name)
+    if val_is_num(value) { val_as_num(value) } else { fallback }
+}
+
+priv fn nssql_db_open(mut vm: Vm, db: Slot) -> bool
+    needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    if !val_is_obj(db) { return false }
+    let closed = nd_get(mut vm,db,"_closed")
+    !ops_truthy(vm,closed)
+}
+
+priv fn nssql_require_db(mut vm: Vm, db: Slot) -> Slot
+    needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    if !nssql_db_open(mut vm,db) {
+        vm_throw_err(mut vm,"Error","The database is not open")
+        return SLOT_UNDEF
+    }
+    nd_get(mut vm,db,"_id")
+}
+
+priv fn nssql_database(mut vm: Vm, args: Vec<Slot>, ctor: bool) -> Slot
+    needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    if !ctor { vm_throw_type(mut vm,"Class constructor DatabaseSync cannot be invoked without 'new'"); return SLOT_UNDEF }
+    let filename = bi_core_arg(args,0u64)
+    if val_is_undef(filename) { filename = nd_str(mut vm,":memory:") }
+    if !val_is_str(filename) { vm_throw_type(mut vm,"The database filename must be a string"); return SLOT_UNDEF }
+    let options = bi_core_arg(args,1u64)
+    if nssql_arg_bool(mut vm,options,"allowExtension",false) {
+        vm_throw_err(mut vm,"Error","SQLite extension loading is disabled")
+        return SLOT_UNDEF
+    }
+    let read_only = nssql_arg_bool(mut vm,options,"readOnly",false)
+    let timeout = nssql_arg_number(mut vm,options,"timeout",0.0)
+    let id = nd_host(mut vm,"sqlite",[nd_str(mut vm,"open"),filename,val_num(if read_only { 1.0 } else { 0.0 }),val_num(timeout)])
+    if vm.has_exception || !val_is_num(id) { return SLOT_UNDEF }
+    let module = nd_load(mut vm,"sqlite")
+    let class_fn = nd_get(mut vm,module,"DatabaseSync")
+    let object = vm_new_instance(mut vm,class_fn)
+    nd_hide(mut vm,object,"_id",id)
+    nd_hide(mut vm,object,"_closed",SLOT_FALSE)
+    nd_hide(mut vm,object,"_location",filename)
+    if nssql_arg_bool(mut vm,options,"enableForeignKeyConstraints",true) {
+        let result = nd_host(mut vm,"sqlite",[nd_str(mut vm,"exec"),id,nd_str(mut vm,"PRAGMA foreign_keys = ON")])
+        if vm.has_exception { let _ = nd_host(mut vm,"sqlite",[nd_str(mut vm,"close"),id]); return SLOT_UNDEF }
+        let _ = result
+    }
+    object
+}
+
+priv fn nssql_statement(mut vm: Vm, db: Slot, sql: Slot) -> Slot
+    needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    let id = nssql_require_db(mut vm,db)
+    if vm.has_exception { return SLOT_UNDEF }
+    if !val_is_str(sql) { vm_throw_type(mut vm,"The SQL statement must be a string"); return SLOT_UNDEF }
+    let statement = nd_host(mut vm,"sqlite",[nd_str(mut vm,"prepare"),id,sql])
+    if vm.has_exception || !val_is_num(statement) { return SLOT_UNDEF }
+    let module = nd_load(mut vm,"sqlite")
+    let class_fn = nd_get(mut vm,module,"StatementSync")
+    let object = vm_new_instance(mut vm,class_fn)
+    nd_hide(mut vm,object,"_db",db)
+    nd_hide(mut vm,object,"_id",statement)
+    nd_hide(mut vm,object,"_sql",sql)
+    let columns = nd_host(mut vm,"sqlite",[nd_str(mut vm,"columns"),id,statement])
+    if vm.has_exception { let _ = nd_host(mut vm,"sqlite",[nd_str(mut vm,"finalize"),id,statement]); return SLOT_UNDEF }
+    nd_hide(mut vm,object,"_columns",columns)
+    nd_hide(mut vm,object,"_readBigInts",SLOT_FALSE)
+    nd_hide(mut vm,object,"_returnArrays",SLOT_FALSE)
+    nd_hide(mut vm,object,"_allowBare",SLOT_TRUE)
+    nd_hide(mut vm,object,"_allowUnknown",SLOT_FALSE)
+    object
+}

@@ -1,0 +1,145 @@
+namespace ps
+
+// Promise timers keep the pending promise and the signal listener reachable from
+// a bound callback. Only the first of the timeout and the abort can settle it.
+priv fn ntimer_pending(mut vm: Vm) -> Slot {
+    let id = prom_new(mut vm)
+    if id == PROM_BAD { return SLOT_UNDEF }
+    let p = val_obj(id)
+    vm.stack.push(p)
+    p
+}
+
+priv fn ntimer_failure(mut vm: Vm, p: Slot) -> Slot {
+    if vm.has_exception && !vm.has_fatal {
+        let err = vm.exception
+        vm.exception = SLOT_UNDEF
+        vm.has_exception = false
+        prom_reject(mut vm,val_as_id(p),err)
+    }
+    p
+}
+
+priv fn ntimer_abort_error(mut vm: Vm, signal: Slot) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    let make = nd_internal(mut vm,"abortError")
+    nd_call(mut vm,make,SLOT_UNDEF,[signal])
+}
+
+priv fn ntimer_options(mut vm: Vm, state: Slot, opts: Slot, ms: Slot, interval: bool) needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    let need = nd_internal(mut vm,"need")
+    if !interval && !val_is_undef(ms) {
+        let delay = nd_str(mut vm,"delay")
+        let _ = nd_invoke(mut vm,need,"number",[ms,delay])
+        if vm.has_exception { return }
+    }
+    let signal = SLOT_UNDEF
+    let referenced = SLOT_TRUE
+    if !val_is_undef(opts) {
+        let key = nd_str(mut vm,"options")
+        let _ = nd_invoke(mut vm,need,"object",[opts,key])
+        if vm.has_exception { return }
+        signal = nd_get(mut vm,opts,"signal")
+        if vm.has_exception { return }
+        let _ = nd_invoke(mut vm,need,"signal",[signal])
+        if vm.has_exception { return }
+        let flag = nd_get(mut vm,opts,"ref")
+        if vm.has_exception { return }
+        if !val_is_undef(flag) {
+            let path = nd_str(mut vm,"options.ref")
+            let _ = nd_invoke(mut vm,need,"bool",[flag,path])
+            if vm.has_exception { return }
+            referenced = flag
+        }
+    }
+    if !val_is_undef(signal) {
+        let aborted = nd_get(mut vm,signal,"aborted")
+        if vm.has_exception { return }
+        if ops_truthy(vm,aborted) {
+            let error = ntimer_abort_error(mut vm,signal)
+            if !vm.has_exception { vm_throw(mut vm,error) }
+            return
+        }
+    }
+    nd_set(mut vm,state,"signal",signal)
+    nd_set(mut vm,state,"ref",referenced)
+}
+
+priv fn ntimer_listen(mut vm: Vm, state: Slot, op: u64) needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    let signal = nd_get(mut vm,state,"signal")
+    if val_is_undef(signal) { return }
+    let abort = ntimer_bind(mut vm,state,op)
+    nd_set(mut vm,state,"abort",abort)
+    let once = nd_obj(mut vm)
+    nd_set(mut vm,once,"once",SLOT_TRUE)
+    let event = nd_str(mut vm,"abort")
+    let _ = nd_invoke(mut vm,signal,"addEventListener",[event,abort,once])
+}
+
+priv fn ntimer_detach(mut vm: Vm, state: Slot) needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    let signal = nd_get(mut vm,state,"signal")
+    if val_is_undef(signal) { return }
+    let abort = nd_get(mut vm,state,"abort")
+    if val_is_undef(abort) { return }
+    nd_set(mut vm,state,"abort",SLOT_UNDEF)
+    let event = nd_str(mut vm,"abort")
+    let _ = nd_invoke(mut vm,signal,"removeEventListener",[event,abort])
+}
+
+priv fn ntimer_cancel(mut vm: Vm, state: Slot) needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    let handle = nd_get(mut vm,state,"handle")
+    if !val_is_obj(handle) { return }
+    nd_set(mut vm,state,"handle",SLOT_UNDEF)
+    let id = nd_get(mut vm,handle,"_id")
+    let _ = timer_api(mut vm,19u64,[id])
+    nd_set(mut vm,handle,"_destroyed",SLOT_TRUE)
+}
+
+priv fn ntimer_schedule(mut vm: Vm, state: Slot, ms: Slot, interval: bool, immediate: bool) needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    let callback = ntimer_bind(mut vm,state,if interval { 1414u64 } else { 1406u64 })
+    let start = if interval { 1421u64 } else if immediate { 1422u64 } else { 1420u64 }
+    let h = ntimer_start(mut vm,start,if immediate { [callback] } else { [callback,ms] })
+    if vm.has_exception || vm.has_fatal { return }
+    nd_set(mut vm,state,"handle",h)
+    let referenced = nd_get(mut vm,state,"ref")
+    if !ops_truthy(vm,referenced) { nd_hide(mut vm,h,"_ref",SLOT_FALSE) }
+    ntimer_listen(mut vm,state,if interval { 1415u64 } else { 1407u64 })
+    if vm.has_exception {
+        let error = vm.exception
+        vm.stack.push(error)
+        vm.has_exception = false
+        ntimer_cancel(mut vm,state)
+        vm_throw(mut vm,error)
+    }
+}
+
+priv fn ntimer_later(mut vm: Vm, op: u64, receiver: Slot, args: Vec<Slot>) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    if op == 1406 || op == 1407 {
+        let p = nd_get(mut vm,receiver,"promise")
+        if !val_is_obj(p) { return SLOT_UNDEF }
+        nd_set(mut vm,receiver,"promise",SLOT_UNDEF)
+        if op == 1407 {
+            ntimer_cancel(mut vm,receiver)
+            let signal = nd_get(mut vm,receiver,"signal")
+            let err = ntimer_abort_error(mut vm,signal)
+            prom_reject(mut vm,val_as_id(p),err)
+        } else {
+            ntimer_detach(mut vm,receiver)
+            if vm.has_exception { let _ = ntimer_failure(mut vm,p); return SLOT_UNDEF }
+            let value = nd_get(mut vm,receiver,"value")
+            prom_resolve(mut vm,val_as_id(p),value)
+        }
+        return SLOT_UNDEF
+    }
+    let p = ntimer_pending(mut vm)
+    if !val_is_obj(p) { return SLOT_UNDEF }
+    let immediate = op == 1402 || op == 1404
+    let ms = if immediate { SLOT_UNDEF } else { bi_core_arg(args,0u64) }
+    let value = if op == 1401 { bi_core_arg(args,1u64) } else if op == 1402 { bi_core_arg(args,0u64) } else { SLOT_UNDEF }
+    let opts = if op == 1404 { SLOT_UNDEF } else { bi_core_arg(args,if op == 1401 { 2u64 } else { 1u64 }) }
+    let state = nd_obj(mut vm)
+    nd_set(mut vm,state,"promise",p)
+    nd_set(mut vm,state,"value",value)
+    ntimer_options(mut vm,state,opts,ms,false)
+    if !vm.has_exception { ntimer_schedule(mut vm,state,ms,false,immediate) }
+    ntimer_failure(mut vm,p)
+}

@@ -1,0 +1,157 @@
+namespace ps
+
+// An outstanding iterator read, writer readiness or drain owns the next step.
+priv fn nc_pump(mut vm: Vm, state: Slot, src: Slot, dst: Slot, end: bool, web: bool) needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    let _ = nc_add(mut vm,state,1.0)
+    let ctx = nc_option(mut vm,"end",end)
+    nd_set(mut vm,ctx,"pipeline",state)
+    nd_set(mut vm,ctx,"source",src)
+    nd_set(mut vm,ctx,"dest",dst)
+    nd_set(mut vm,ctx,"web",val_bool(web))
+    if web {
+        let writer = nd_invoke(mut vm,dst,"getWriter",[])
+        nd_set(mut vm,ctx,"writer",writer)
+    } else {
+        let resume = ns_bind(mut vm,ctx,5520u64)
+        nd_set(mut vm,ctx,"resume",resume)
+        nc_watch(mut vm,dst,"on","drain",resume)
+        let clean = nc_eos(mut vm,dst,false,true,resume)
+        nd_set(mut vm,ctx,"clean",clean)
+        if ns_bool(mut vm,dst,"writableNeedDrain") {
+            nd_set(mut vm,ctx,"waiting",SLOT_TRUE)
+            return
+        }
+    }
+    nc_pump_event(mut vm,ctx,5521u64,SLOT_UNDEF)
+}
+
+priv fn nc_pump_done(mut vm: Vm, ctx: Slot, err: Slot) needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    if ns_bool(mut vm,ctx,"done") { return }
+    nd_set(mut vm,ctx,"done",SLOT_TRUE)
+    let state = nd_get(mut vm,ctx,"pipeline")
+    let error = nd_get(mut vm,ctx,"error")
+    let reason = if ops_truthy(vm,error) { error } else { err }
+    nc_finish(mut vm,state,reason,true)
+    if !ns_bool(mut vm,ctx,"web") {
+        let clean = nd_get(mut vm,ctx,"clean")
+        let _ = nd_call(mut vm,clean,SLOT_UNDEF,[])
+        let dest = nd_get(mut vm,ctx,"dest")
+        let resume = nd_get(mut vm,ctx,"resume")
+        nc_watch(mut vm,dest,"off","drain",resume)
+    }
+}
+
+priv fn nc_pump_fail(mut vm: Vm, ctx: Slot, err: Slot) needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    if ns_bool(mut vm,ctx,"done") { return }
+    let it = nd_get(mut vm,ctx,"iterator")
+    if ns_bool(mut vm,ctx,"inBody") && ns_method(mut vm,it,"return") {
+        nd_set(mut vm,ctx,"inBody",SLOT_FALSE)
+        let p = nd_invoke(mut vm,it,"return",[])
+        if !vm.has_exception {
+            nd_set(mut vm,ctx,"reason",err)
+            let _ = nc_then(mut vm,ctx,p,5531u64,5531u64)
+            return
+        }
+        let _ = ns_take(mut vm)
+    }
+    let writer = nd_get(mut vm,ctx,"writer")
+    if val_is_obj(writer) {
+        let p = nd_invoke(mut vm,writer,"abort",[err])
+        if vm.has_exception {
+            let ex = ns_take(mut vm)
+            nc_pump_done(mut vm,ctx,ex)
+        } else {
+            nd_set(mut vm,ctx,"reason",err)
+            let _ = nc_then(mut vm,ctx,p,5528u64,5529u64)
+        }
+    } else { nc_pump_done(mut vm,ctx,err) }
+}
+
+priv fn nc_pump_next(mut vm: Vm, ctx: Slot) needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    let it = nd_get(mut vm,ctx,"iterator")
+    if !val_is_obj(it) {
+        let source = nd_get(mut vm,ctx,"source")
+        let method = ops_get_prop(mut vm,source,SYM_ASYNC_ITERATOR,true) ?? SLOT_UNDEF
+        if val_is_nullish(method) {
+            method = ops_get_prop(mut vm,source,SYM_ITERATOR,true) ?? SLOT_UNDEF
+            nd_set(mut vm,ctx,"sync",SLOT_TRUE)
+        }
+        vm.stack.push(method)
+        it = nd_call(mut vm,method,source,[])
+        nd_set(mut vm,ctx,"iterator",it)
+    }
+    nd_set(mut vm,ctx,"inBody",SLOT_FALSE)
+    let step = nd_invoke(mut vm,it,"next",[])
+    if ns_bool(mut vm,ctx,"sync") {
+        let chunk = nd_get(mut vm,step,"value")
+        let done = ns_bool(mut vm,step,"done")
+        let _ = nc_then(mut vm,ctx,chunk,if done { 5524u64 } else { 5523u64 },5527u64)
+    } else { let _ = nc_then(mut vm,ctx,step,5522u64,5527u64) }
+}
+
+priv fn nc_pump_step(mut vm: Vm, ctx: Slot, op: u64, a: Slot) needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    let writer = nd_get(mut vm,ctx,"writer")
+    let dst = nd_get(mut vm,ctx,"dest")
+    if op == 5520 {
+        if ops_truthy(vm,a) { nd_set(mut vm,ctx,"error",a) }
+        if !ns_bool(mut vm,ctx,"waiting") { return }
+        nd_set(mut vm,ctx,"waiting",SLOT_FALSE)
+        let error = nd_get(mut vm,ctx,"error")
+        let resume = if ns_bool(mut vm,ctx,"ending") { 5526u64 } else { 5521u64 }
+        let _ = nc_then(mut vm,ctx,error,if ops_truthy(vm,error) { 5527u64 } else { resume },5527u64)
+        return
+    }
+    if op == 5521 { nc_pump_next(mut vm,ctx); return }
+    if op == 5526 { nc_pump_done(mut vm,ctx,SLOT_UNDEF); return }
+    if op == 5527 { nc_pump_fail(mut vm,ctx,a); return }
+    if op == 5528 || op == 5531 {
+        let err = nd_get(mut vm,ctx,"reason")
+        if op == 5531 { nc_pump_fail(mut vm,ctx,err) }
+        else { nc_pump_done(mut vm,ctx,err) }
+        return
+    }
+    if op == 5529 { nc_pump_done(mut vm,ctx,a); return }
+    if op == 5525 {
+        if ns_bool(mut vm,ctx,"ending") {
+            if ns_bool(mut vm,ctx,"end") {
+                let close = nd_invoke(mut vm,writer,"close",[])
+                let _ = nc_then(mut vm,ctx,close,5526u64,5527u64)
+            } else { nc_pump_done(mut vm,ctx,SLOT_UNDEF) }
+        } else {
+            let chunk = nd_get(mut vm,ctx,"chunk")
+            let p = nd_invoke(mut vm,writer,"write",[chunk])
+            let _ = nc_then(mut vm,ctx,p,0u64,5530u64)
+            if !vm.has_exception { nc_pump_next(mut vm,ctx) }
+        }
+        return
+    }
+    let ending = op == 5524 || (op == 5522 && ns_bool(mut vm,a,"done"))
+    let chunk = if op == 5522 && !ending { nd_get(mut vm,a,"value") } else { a }
+    nd_set(mut vm,ctx,"inBody",val_bool(!ending))
+    nd_set(mut vm,ctx,"ending",val_bool(ending))
+    if val_is_obj(writer) {
+        nd_set(mut vm,ctx,"chunk",chunk)
+        let ready = nd_get(mut vm,writer,"ready")
+        let _ = nc_then(mut vm,ctx,ready,5525u64,5527u64)
+        return
+    }
+    if ending {
+        if !ns_bool(mut vm,ctx,"end") { nc_pump_done(mut vm,ctx,SLOT_UNDEF); return }
+        let _ = nd_invoke(mut vm,dst,"end",[])
+    } else {
+        let ok = nd_invoke(mut vm,dst,"write",[chunk])
+        if ops_truthy(vm,ok) { nc_pump_next(mut vm,ctx); return }
+    }
+    let err = nd_get(mut vm,ctx,"error")
+    if ops_truthy(vm,err) { let _ = nc_then(mut vm,ctx,err,5527u64,5527u64) }
+    else { nd_set(mut vm,ctx,"waiting",SLOT_TRUE) }
+}
+
+priv fn nc_pump_event(mut vm: Vm, ctx: Slot, op: u64, a: Slot) needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    if op == 5530 || ns_bool(mut vm,ctx,"done") { return }
+    if !vm.has_exception { nc_pump_step(mut vm,ctx,op,a) }
+    if vm.has_exception {
+        let err = ns_take(mut vm)
+        nc_pump_fail(mut vm,ctx,err)
+    }
+}

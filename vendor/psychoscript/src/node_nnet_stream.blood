@@ -1,0 +1,81 @@
+namespace ps
+
+priv fn nn_tcp(mut vm: Vm, op: u64, s: Slot, args: Vec<Slot>) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    let a = bi_core_arg(args,0u64)
+    let b = bi_core_arg(args,1u64)
+    let c = bi_core_arg(args,2u64)
+    if op == 3035 { return nd_call(mut vm,s,SLOT_UNDEF,[a]) }
+    let id = nd_get(mut vm,s,"_id")
+    let active = ops_truthy(vm,id)
+    if op == 3010 { nn_attach(mut vm,s,a,b) }
+    else if op == 3011 { return nn_connect(mut vm,s,args) }
+    else if op == 3012 { nn_read(mut vm,s,id) }
+    else if op == 3013 || op == 3014 { nn_write(mut vm,s,id,op == 3014,args) }
+    else if op == 3015 { nn_destroy(mut vm,s,id,a,b) }
+    else if op == 3016 { nn_touch(mut vm,s) }
+    else if op == 3017 {
+        nd_set(mut vm,s,"timeout",a)
+        if ops_truthy(vm,b) { nn_event(mut vm,s,"once","timeout",[b]) }
+        nn_touch(mut vm,s)
+        return s
+    } else if op == 3018 {
+        let on = if val_is_undef(a) { SLOT_TRUE } else { a }
+        nd_set(mut vm,s,"_delay",on)
+        if active {
+            let key = nd_str(mut vm,"nodelay")
+            let n = ops_to_number(mut vm,on) ?? 0.0
+            let _ = nn_op(mut vm,"set",id,[key,val_num(n)])
+        }
+        return s
+    } else if op == 3019 {
+        let on = if val_is_undef(a) { SLOT_FALSE } else { a }
+        let ms = if val_is_undef(b) { val_num(0.0) } else { b }
+        let keep = nn_list(mut vm,[on,ms])
+        nd_set(mut vm,s,"_keep",keep)
+        if active {
+            let key = nd_str(mut vm,"keepalive")
+            let n = ops_to_number(mut vm,on) ?? 0.0
+            let secs = (ops_to_number(mut vm,ms) ?? 0.0) / 1000.0
+            let _ = nn_op(mut vm,"set",id,[key,val_num(n),val_num(if secs < 1.0 { 1.0f64 } else { secs })])
+        }
+        return s
+    } else if op == 3020 {
+        if !active { return nd_obj(mut vm) }
+        let address = nn_op(mut vm,"name",id,[val_num(0.0)])
+        return nn_socket(mut vm,"address",[address])
+    } else if op == 3021 || op == 3022 {
+        if active {
+            let key = nd_str(mut vm,"ref")
+            let _ = nn_op(mut vm,"set",id,[key,val_num(if op == 3021 { 1.0f64 } else { 0.0f64 })])
+        }
+        return s
+    } else if op == 3023 {
+        let done = nn_bind(mut vm,s,3037u64,[])
+        let _ = nd_invoke(mut vm,s,"end",[done])
+    } else if op == 3024 {
+        if active {
+            let _ = nn_op(mut vm,"reset",id,[])
+            nd_set(mut vm,s,"_id",val_num(0.0))
+        }
+        return nd_invoke(mut vm,s,"destroy",[])
+    } else if op == 3025 { return val_bool(nn_truth(mut vm,s,"connecting") || !active) }
+    else if op == 3026 {
+        let state = if nn_truth(mut vm,s,"connecting") { "opening" }
+            else if !active { "closed" }
+            else if !nn_truth(mut vm,s,"readable") { "writeOnly" }
+            else if nn_truth(mut vm,s,"writable") { "open" } else { "readOnly" }
+        return nd_str(mut vm,state)
+    } else if op == 3030 { nn_receive(mut vm,s,a,b,c) }
+    else if op == 3031 {
+        if nn_truth(mut vm,s,"destroyed") { return SLOT_UNDEF }
+        if ops_truthy(vm,b) { let _ = nd_invoke(mut vm,s,"destroy",[b]) }
+        else { nn_attempt(mut vm,s,a,c) }
+    } else if op == 3032 { nn_connected(mut vm,s,args) }
+    else if op == 3033 {
+        nd_set(mut vm,s,"_pending",SLOT_NULL)
+        let _ = nd_invoke(mut vm,s,"_write",[a,b,c])
+    } else if op == 3034 { let _ = nd_invoke(mut vm,s,"_final",[a]) }
+    else if op == 3036 { nn_event(mut vm,s,"emit","timeout",[]) }
+    else if op == 3037 { let _ = nd_invoke(mut vm,s,"destroy",[]) }
+    SLOT_UNDEF
+}

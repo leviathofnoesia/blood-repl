@@ -1,0 +1,204 @@
+namespace ps
+
+// Each method closes over its own console state, including for detached calls.
+priv fn nconsole_make(mut vm: Vm, state: Slot, proto: Slot) -> Slot
+    needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    let target = nd_obj(mut vm)
+    if val_is_obj(proto) { vm.heap.objs[val_as_id(target).to_u64()].proto = val_as_id(proto).to_i32() }
+    let brand = nd_internal(mut vm,"consoleBrand")
+    bi_core_def_sym(mut vm,val_as_id(target),val_as_id(brand),state,PROP_HIDDEN)
+    nd_set(mut vm,state,"target",target)
+    let indent = nd_str(mut vm,"")
+    nd_set(mut vm,state,"indent",indent)
+    let map = nd_global(mut vm,"Map")
+    for key in ["counts","times"] {
+        let table = nd_new(mut vm,map,[])
+        nd_set(mut vm,state,key,table)
+    }
+    let names = ["log","info","debug","error","warn","dir","time","timeEnd","timeLog",
+        "trace","assert","clear","count","countReset","group","groupEnd","table","dirxml","groupCollapsed"]
+    for i in 0u64..names.len() {
+        let arity = if i == 5 || i == 16 { 2u8 } else if i == 10 { 1u8 } else { 0u8 }
+        let f = nd_closure(mut vm,"bound ${names[i]}",2800u64 + i,arity,state)
+        nd_set(mut vm,target,names[i],f)
+    }
+    target
+}
+
+priv fn nconsole_module(mut vm: Vm, _name: str) -> Slot
+    needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    let internals = vm.hooks[4u64]
+    let brand = sym_new(mut vm,.Some("console"))
+    nd_hide(mut vm,internals,"consoleBrand",brand)
+    let state = nd_obj(mut vm)
+    nd_set(mut vm,state,"step",val_num(2.0))
+    let c = nconsole_make(mut vm,state,SLOT_UNDEF)
+    let make = nd_ctor(mut vm,"Console",2820u64,2u8)
+    let proto = nd_obj(mut vm)
+    nd_hide(mut vm,proto,"constructor",make)
+    nd_hide(mut vm,make,"prototype",proto)
+    nd_hide(mut vm,internals,"consolePrototype",proto)
+    let instance = nd_func(mut vm,"",2821u64,1u8)
+    bi_core_def_sym(mut vm,val_as_id(make),SYM_HAS_INSTANCE,instance,PROP_FIXED)
+    nd_set(mut vm,c,"Console",make)
+    let none = nd_func(mut vm,"none",2811u64,0u8)
+    for key in ["profile","profileEnd","timeStamp"] { nd_set(mut vm,c,key,none) }
+    let context = nd_closure(mut vm,"context",2822u64,0u8,state)
+    nd_set(mut vm,c,"context",context)
+    nd_method(mut vm,c,"createTask",2823u64,1u8)
+    nd_set(mut vm,c,"_stdoutErrorHandler",none)
+    nd_set(mut vm,c,"_stderrErrorHandler",none)
+    nd_set(mut vm,c,"_ignoreErrors",SLOT_TRUE)
+    let times = nd_get(mut vm,state,"times")
+    nd_set(mut vm,c,"_times",times)
+    bi_core_getter(mut vm,val_as_id(c),"_stdout",BI_GLOBAL_FN,2825i64,0u32,0i64)
+    bi_core_getter(mut vm,val_as_id(c),"_stderr",BI_GLOBAL_FN,2826i64,0u32,0i64)
+    let tag = nd_str(mut vm,"console")
+    bi_core_def_sym(mut vm,val_as_id(c),SYM_TO_STRING_TAG,tag,0u8)
+    c
+}
+
+priv fn nconsole_fail(mut vm: Vm, reason: str, args: Vec<Slot>) -> Slot
+    needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    let f = nd_internal(mut vm,reason)
+    let error = nd_call(mut vm,f,SLOT_UNDEF,args)
+    vm_throw(mut vm,error)
+    SLOT_UNDEF
+}
+
+priv fn nconsole_new(mut vm: Vm, args: Vec<Slot>) -> Slot
+    needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    let first = bi_core_arg(args,0u64)
+    let out = first
+    let err = bi_core_arg(args,1u64)
+    let ignore = bi_core_arg(args,2u64)
+    let color = SLOT_UNDEF
+    let inspect = SLOT_UNDEF
+    let step = SLOT_UNDEF
+    if ops_truthy(vm,first) {
+        let writer = nd_get(mut vm,first,"write")
+        if !ops_is_callable(vm,writer) {
+            out = nd_get(mut vm,first,"stdout")
+            err = nd_get(mut vm,first,"stderr")
+            ignore = nd_get(mut vm,first,"ignoreErrors")
+            color = nd_get(mut vm,first,"colorMode")
+            inspect = nd_get(mut vm,first,"inspectOptions")
+            step = nd_get(mut vm,first,"groupIndentation")
+        }
+    }
+    if val_is_undef(err) { err = out }
+    if val_is_undef(ignore) { ignore = SLOT_TRUE }
+    if val_is_undef(step) { step = val_num(2.0) }
+    for key in ["stdout","stderr"] {
+        let stream = if key == "stdout" { out } else { err }
+        let write = if ops_truthy(vm,stream) { nd_get(mut vm,stream,"write") } else { SLOT_UNDEF }
+        if !ops_is_callable(vm,write) {
+            let base = nd_global(mut vm,"TypeError")
+            let code = nd_str(mut vm,"ERR_CONSOLE_WRITABLE_STREAM")
+            let msg = nd_str(mut vm,"Console expects a writable stream instance for $key")
+            return nconsole_fail(mut vm,"coded",[base,code,msg])
+        }
+    }
+    if !val_is_undef(color) && !val_is_bool(color) && !(val_is_str(color) && str_get_utf8(vm.strs,val_as_id(color)) == "auto") {
+        let key = nd_str(mut vm,"colorMode")
+        return nconsole_fail(mut vm,"badValue",[key,color])
+    }
+    let need = nd_internal(mut vm,"need")
+    let prop = nd_str(mut vm,"groupIndentation")
+    let _ = nd_invoke(mut vm,need,"int",[step,prop,val_num(0.0),val_num(1000.0)])
+    if !val_is_undef(inspect) {
+        let opt = nd_str(mut vm,"options.inspectOptions")
+        let _ = nd_invoke(mut vm,need,"object",[inspect,opt])
+    } else if color.raw == SLOT_TRUE.raw {
+        inspect = nd_obj(mut vm)
+        nd_set(mut vm,inspect,"colors",SLOT_TRUE)
+    }
+    if vm.has_exception || vm.has_fatal { return SLOT_UNDEF }
+    let state = nd_obj(mut vm)
+    nd_set(mut vm,state,"out",out)
+    nd_set(mut vm,state,"err",err)
+    nd_set(mut vm,state,"inspect",inspect)
+    nd_set(mut vm,state,"step",step)
+    nd_set(mut vm,state,"ignore",ignore)
+    let proto = nd_internal(mut vm,"consolePrototype")
+    let target = nconsole_make(mut vm,state,proto)
+    nd_hide(mut vm,target,"_stdout",out)
+    nd_hide(mut vm,target,"_stderr",err)
+    let times = nd_get(mut vm,state,"times")
+    nd_hide(mut vm,target,"_times",times)
+    nd_hide(mut vm,target,"_ignoreErrors",ignore)
+    target
+}
+
+priv fn nconsole_call(mut vm: Vm, op: u64, _receiver: Slot, args: Vec<Slot>, _ctor: bool) -> Slot
+    needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    let first = bi_core_arg(args,0u64)
+    if op == 2811 { return SLOT_UNDEF }
+    if op == 2820 { return nconsole_new(mut vm,args) }
+    if op == 2821 {
+        let key = nd_internal(mut vm,"consoleBrand")
+        return val_bool(val_is_obj(first) && ops_has_key(vm,val_as_id(first),val_as_id(key),true))
+    }
+    if op == 2823 {
+        let task = nd_obj(mut vm)
+        nd_method(mut vm,task,"run",2824u64,1u8)
+        return task
+    }
+    if op == 2824 { return nd_call(mut vm,first,SLOT_UNDEF,[]) }
+    if op == 2825 || op == 2826 {
+        let process = nd_load(mut vm,"process")
+        return nd_get(mut vm,process,if op == 2825 { "stdout" } else { "stderr" })
+    }
+    let state = nd_env(vm)
+    let target = nd_get(mut vm,state,"target")
+    if op == 2822 { return target }
+    if op <= 2804 || op == 2817 {
+        let level = if op == 2803 { "error" } else if op == 2804 { "warn" } else { "log" }
+        let opts = nconsole_options(mut vm,state,level)
+        let text = nconsole_format(mut vm,opts,args)
+        nconsole_put(mut vm,state,level,text)
+    } else if op == 2805 {
+        let opts = nd_obj(mut vm)
+        nd_set(mut vm,opts,"customInspect",SLOT_FALSE)
+        let defaults = nconsole_options(mut vm,state,"log")
+        let _ = ops_object_spread(mut vm,opts,defaults)
+        let _ = ops_object_spread(mut vm,opts,bi_core_arg(args,1u64))
+        let util = nd_load(mut vm,"util")
+        let shown = nd_invoke(mut vm,util,"inspect",[first,opts])
+        let text = nd_text(mut vm,shown)
+        nconsole_put(mut vm,state,"log",text)
+    } else if op == 2809 {
+        nconsole_trace(mut vm,state,args)
+    } else if op == 2810 {
+        if ops_truthy(vm,first) { return SLOT_UNDEF }
+        let rest: Vec<Slot> = []
+        let message = bi_core_arg(args,1u64)
+        let prefix = if args.len() > 1 { "Assertion failed:" } else { "Assertion failed" }
+        let start = 1u64
+        if val_is_str(message) {
+            let body = nd_text(mut vm,message)
+            rest.push(nd_str(mut vm,"$prefix $body"))
+            start = 2u64
+        } else { rest.push(nd_str(mut vm,prefix)) }
+        for i in start..args.len() { rest.push(args[i]) }
+        let _ = nd_invoke(mut vm,target,"warn",rest)
+    } else if op == 2816 {
+        nconsole_table(mut vm,state,target,first,bi_core_arg(args,1u64))
+    } else if op == 2814 || op == 2815 || op == 2818 {
+        if op != 2815 && args.len() != 0 { let _ = nd_invoke(mut vm,target,"log",args) }
+        let step = nd_get(mut vm,state,"step")
+        let value = nd_get(mut vm,state,"indent")
+        if vm.has_exception || vm.has_fatal { return SLOT_UNDEF }
+        let indent = nd_text(mut vm,value)
+        let n = val_as_num(step).to_u64()
+        if op == 2815 {
+            indent = if n == 0 || n >= indent.len() { "" } else { indent[0u64..(indent.len()-n)].clone() }
+        } else {
+            for _i in 0u64..n { indent.push(" ") }
+        }
+        let s = nd_str(mut vm,indent)
+        nd_set(mut vm,state,"indent",s)
+    } else { nconsole_metric(mut vm,state,op,args) }
+    SLOT_UNDEF
+}
+

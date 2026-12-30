@@ -1,0 +1,194 @@
+namespace ps
+
+priv fn nfc_number_prop(mut vm: Vm, obj: Slot, key: str) -> f64
+    needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    let v = nd_get(mut vm,obj,key)
+    nfc_num(mut vm,v)
+}
+priv fn nfc_bytes(mut vm: Vm, data: Slot, offset: f64, length: f64) -> Slot
+    needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    let ty = nd_global(mut vm,"Uint8Array")
+    let buf = nd_get(mut vm,data,"buffer")
+    let start = nfc_number_prop(mut vm,data,"byteOffset")
+    nd_new(mut vm,ty,[buf,val_num(start+offset),val_num(length)])
+}
+
+priv fn nfc_write_bytes(mut vm: Vm, fd: Slot, data: Slot, pos: Slot) -> Slot
+    needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    let n = nfc_number_prop(mut vm,data,"length")
+    let done = 0.0f64
+    while !vm.has_exception && !vm.has_fatal {
+        let chunk = nd_invoke(mut vm,data,"subarray",[val_num(done),val_num(done+67108864.0)])
+        let at = if val_is_num(pos) { val_num(val_as_num(pos)+done) } else { val_num(-1.0) }
+        let wrote = nfc_sys(mut vm,4,"write",[SLOT_UNDEF,SLOT_UNDEF,fd,val_num(0.0),at,chunk])
+        let count = nfc_num(mut vm,wrote)
+        done += count
+        if done >= n || vm.has_exception || vm.has_fatal { break }
+        if count <= 0.0 {
+            let err = nd_obj(mut vm)
+            nd_set(mut vm,err,"errno",val_num(-4070.0))
+            nfc_str_set(mut vm,err,"code","EIO")
+            nfc_str_set(mut vm,err,"text","i/o error")
+            return nfc_system_error(mut vm,err,"write",SLOT_UNDEF,SLOT_UNDEF)
+        }
+    }
+    val_num(done)
+}
+priv fn nfc_transfer(mut vm: Vm, write: bool, args: Vec<Slot>) -> Slot
+    needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    let fd = nfc_fd(mut vm,bi_core_arg(args,0),"fd")
+    let data = bi_core_arg(args,1)
+    let start = bi_core_arg(args,2)
+    let size = bi_core_arg(args,3)
+    let pos = bi_core_arg(args,4)
+    if write && val_is_str(data) {
+        let enc = if ops_truthy(vm,size) { size } else { nd_str(mut vm,"utf8") }
+        let _ = nfc_encoding(mut vm,enc,SLOT_UNDEF)
+        let bytes = nfc_buffer(mut vm,[data,enc])
+        return nfc_write_bytes(mut vm,fd,bytes,start)
+    }
+    if !nfc_view(mut vm,data) {
+        let reason = if write { "of type string or an instance of Buffer, TypedArray, or DataView" } else { "an instance of Buffer, TypedArray, or DataView" }
+        return nfc_bad(mut vm,"badType","buffer",data,reason)
+    }
+    if val_is_obj(start) {
+        let opt = start
+        start = nd_get(mut vm,opt,"offset")
+        size = nd_get(mut vm,opt,"length")
+        pos = nd_get(mut vm,opt,"position")
+    }
+    start = nfc_coal(start,val_num(0.0))
+    nfc_int(mut vm,start,"offset",0.0,9007199254740991.0)
+    let offset = nfc_num(mut vm,start)
+    let n = nfc_number_prop(mut vm,data,"byteLength")
+    let available = n-offset
+    let len = if val_is_undef(size) || (write && val_is_nullish(size)) { available }
+        else if write { nfc_num(mut vm,size) } else { nfc_num(mut vm,size).to_i64().to_i32().to_f64() }
+    if !write && len == 0.0 { return val_num(0.0) }
+    if !write && n == 0.0 { return nfc_bad(mut vm,"badValue","buffer",data,"is empty and cannot be written") }
+    if offset > n { return nfc_bad(mut vm,"badRange","offset",start,"<= $n") }
+    if len < 0.0 { return nfc_bad(mut vm,"badRange","length",val_num(len),">= 0") }
+    if len > available { return nfc_bad(mut vm,"badRange","length",val_num(len),"<= $available") }
+    if write {
+        let bytes = nfc_bytes(mut vm,data,offset,len)
+        return nfc_write_bytes(mut vm,fd,bytes,pos)
+    }
+    let limit = val_num(if len > 67108864.0 { 67108864.0 } else { len })
+    let at = if val_is_nullish(pos) { val_num(-1.0) } else { val_num(nfc_num(mut vm,pos)) }
+    let buf = nfc_sys(mut vm,3,"read",[SLOT_UNDEF,SLOT_UNDEF,fd,limit,at])
+    let bytes = nfc_bytes(mut vm,data,0.0,n)
+    let _ = nd_invoke(mut vm,bytes,"set",[buf,start])
+    nd_get(mut vm,buf,"length")
+}
+priv fn nfc_io(mut vm: Vm, op: u64, args: Vec<Slot>) -> Slot
+    needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    if op < 3438 { return nfc_transfer(mut vm,op == 3437,args) }
+    let fd = bi_core_arg(args,0)
+    let list = bi_core_arg(args,1)
+    let pos = bi_core_arg(args,2)
+    let total = 0.0f64
+    let array = nd_global(mut vm,"Array")
+    let values = nd_invoke(mut vm,array,"from",[list])
+    if vm.has_exception || vm.has_fatal { return SLOT_UNDEF }
+    let count = bi_core_array_len(vm,val_as_id(values))
+    for i in 0u64..count {
+        let data = nfc_at(vm,values,i)
+        let len = nd_get(mut vm,data,"byteLength")
+        let at = if val_is_nullish(pos) { SLOT_UNDEF } else { val_num(nfc_num(mut vm,pos)+total) }
+        let result = nfc_transfer(mut vm,op == 3439,[fd,data,val_num(0.0),len,at])
+        if vm.has_exception || vm.has_fatal { break }
+        let n = nfc_num(mut vm,result)
+        total += n
+        if op == 3438 && n < nfc_num(mut vm,len) { break }
+    }
+    val_num(total)
+}
+
+priv fn nfc_large_file(mut vm: Vm, path: Slot, descriptor: bool) -> Slot
+    needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    let fd = if descriptor { path } else { nfc_open(mut vm,path,val_num(0.0),SLOT_UNDEF) }
+    if vm.has_exception || vm.has_fatal { return SLOT_UNDEF }
+    let parts: Vec<Slot> = []
+    while !vm.has_exception && !vm.has_fatal {
+        let part = nfc_sys(mut vm,3,"read",[SLOT_UNDEF,SLOT_UNDEF,fd,val_num(67108864.0),val_num(-1.0)])
+        if nfc_number_prop(mut vm,part,"length") == 0.0 { break }
+        parts.push(nfc_buffer(mut vm,[part]))
+    }
+    if !descriptor { nfc_close(mut vm,fd) }
+    let buffer = nd_global(mut vm,"Buffer")
+    let list = as_array(mut vm,move parts)
+    let _ = nd_root(mut vm,list)
+    nd_invoke(mut vm,buffer,"concat",[list])
+}
+priv fn nfc_read_file(mut vm: Vm, p: Slot, a: Slot) -> Slot
+    needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    let opt = nfc_options(mut vm,a)
+    if vm.has_exception || vm.has_fatal { return SLOT_UNDEF }
+    let descriptor = val_is_num(p)
+    let result = if descriptor {
+        let fd = nfc_fd(mut vm,p,"fd")
+        nfc_sys(mut vm,100,"read",[SLOT_UNDEF,SLOT_UNDEF,fd])
+    } else {
+        let path = nfc_path(mut vm,p,"path")
+        nfc_sys(mut vm,100,"open",[path])
+    }
+    let data = nfc_buffer(mut vm,[result])
+    if vm.has_exception {
+        let err = nfc_take_error(mut vm)
+        let code = nd_get(mut vm,err,"code")
+        if nfc_eq(vm,code,"EISDIR") {
+            nfc_str_set(mut vm,err,"syscall","read")
+            let reflect = nd_global(mut vm,"Reflect")
+            let key = nd_str(mut vm,"path")
+            let _ = nd_invoke(mut vm,reflect,"deleteProperty",[err,key])
+            nfc_str_set(mut vm,err,"message","EISDIR: illegal operation on a directory, read")
+        }
+        let msg = nd_get(mut vm,err,"message")
+        if !nd_text(mut vm,msg).contains("64 MiB") {
+            vm_throw(mut vm,err)
+            return SLOT_UNDEF
+        }
+        data = nfc_large_file(mut vm,p,descriptor)
+    }
+    let enc = nd_get(mut vm,opt,"encoding")
+    if ops_truthy(vm,enc) && !nfc_eq(vm,enc,"buffer") { return nd_invoke(mut vm,data,"toString",[enc]) }
+    data
+}
+
+priv fn nfc_write_file(mut vm: Vm, p: Slot, data: Slot, options: Slot, append: bool) -> Slot
+    needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    let opt = nfc_options(mut vm,options)
+    if !val_is_str(data) && !nfc_view(mut vm,data) {
+        return nfc_bad(mut vm,"badType","data",data,"of type string or an instance of Buffer, TypedArray, or DataView")
+    }
+    let bytes = if val_is_str(data) {
+        let encoding = nd_get(mut vm,opt,"encoding")
+        if !ops_truthy(vm,encoding) { encoding = nd_str(mut vm,"utf8") }
+        nfc_buffer(mut vm,[data,encoding])
+    } else {
+        let n = nfc_number_prop(mut vm,data,"byteLength")
+        nfc_bytes(mut vm,data,0.0,n)
+    }
+    let flag = nd_get(mut vm,opt,"flag")
+    if append && val_is_nullish(flag) { flag = nd_str(mut vm,"a") }
+    if !ops_truthy(vm,flag) { flag = nd_str(mut vm,"w") }
+    let flags = nfc_flags(mut vm,flag,"options.flag")
+    let fd = if val_is_obj(p) { nd_get(mut vm,p,"fd") } else { p }
+    let own = !val_is_num(fd)
+    let flush = nd_get(mut vm,opt,"flush")
+    if own {
+        let mode = nd_get(mut vm,opt,"mode")
+        if nfc_number_prop(mut vm,bytes,"length") <= 67108864.0 && !ops_truthy(vm,flush) {
+            let path = nfc_path(mut vm,p,"path")
+            let m = nfc_mode(mut vm,mode,"mode",val_num(438.0))
+            let _ = nfc_sys(mut vm,101,"open",[path,SLOT_UNDEF,SLOT_UNDEF,flags,m,bytes])
+            return SLOT_UNDEF
+        }
+        fd = nfc_open(mut vm,p,flags,mode)
+    } else { fd = nfc_fd(mut vm,fd,"fd") }
+    if vm.has_exception || vm.has_fatal { return SLOT_UNDEF }
+    let _ = nfc_write_bytes(mut vm,fd,bytes,SLOT_UNDEF)
+    if ops_truthy(vm,flush) { let _ = nfc_sys(mut vm,15,"fsync",[SLOT_UNDEF,SLOT_UNDEF,fd]) }
+    if own { nfc_close(mut vm,fd) }
+    SLOT_UNDEF
+}

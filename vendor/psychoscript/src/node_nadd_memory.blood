@@ -1,0 +1,104 @@
+namespace ps
+
+// Node-API numbers typed arrays in a different order from the VM.
+priv const NADD_ELEMENTS: [u8; 12] = [
+    ELEM_I8,ELEM_U8,ELEM_U8C,ELEM_I16,ELEM_U16,ELEM_I32,
+    ELEM_U32,ELEM_F32,ELEM_F64,ELEM_BIG_I64,ELEM_BIG_U64,ELEM_F16
+]
+
+priv fn nadd_is(mut vm: Vm, value: Slot, check: u64) -> bool needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    if !val_is_obj(value) { return false }
+    let id = val_as_id(value)
+    let kind = vm_obj_kind(vm,id)
+    if check == 0 { return kind == KIND_ARRAY }
+    if check == 1 { return bi_core_is_error_obj(vm,value) }
+    if check == 3 { return bi_typed_ta_of(vm,value) is .Some(_) }
+    if check == 4 { return bi_typed_dv_of(vm,value) is .Some(_) }
+    if check == 5 { return kind == KIND_TYPED_VIEW }
+    if check == 6 { return kind == KIND_PROMISE }
+    if check == 7 { return kind == KIND_DATE }
+    if check == 2 || check == 8 || check == 9 {
+        let shared = nd_global(mut vm,"SharedArrayBuffer")
+        let is_shared = ops_is_callable(vm,shared) && (ops_instanceof(mut vm,value,shared) ?? false)
+        if check == 9 { return is_shared }
+        if is_shared || kind != KIND_STORAGE { return false }
+        if check == 8 {
+            let storage = vm.heap.objs[id.to_u64()].payload.to_u64()
+            return vm.heap.storages[storage].detached
+        }
+        return true
+    }
+    false
+}
+
+priv fn nadd_view_info(mut vm: Vm, value: Slot, what: u64) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    if what == 0 {
+        let view = val_is_obj(value) && vm_obj_kind(vm,val_as_id(value)) == KIND_TYPED_VIEW
+        let owner = if view { nd_get(mut vm,value,"buffer") } else { value }
+        let at = dynamic_api(mut vm,29u64,[val_num(0.0),owner])
+        if !view || !val_is_num(at) { return at }
+        let offset = nd_get(mut vm,value,"byteOffset")
+        return val_num(val_as_num(at) + val_as_num(offset))
+    }
+    if what == 2 {
+        if val_is_obj(value) && bi_typed_view_of(vm,val_as_id(value)) is .Some(view) {
+            for i in 0u64..12u64 {
+                if NADD_ELEMENTS[i] == view.elem_kind { return val_num(i.to_f64()) }
+            }
+        }
+        return val_num(-1.0)
+    }
+    let field = if what == 1 { "byteLength" } else if what == 3 { "length" } else if what == 4 { "byteOffset" } else { "buffer" }
+    nd_get(mut vm,value,field)
+}
+
+priv fn nadd_memory(mut vm: Vm, r: Slot, op: u64, value: Slot) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    let n = nadd_at(vm,r,2u64)
+    if op == 69 { return nadd_flag(nadd_is(mut vm,value,val_as_num(n).to_u64())) }
+    if op == 72 { return nadd_view_info(mut vm,value,val_as_num(n).to_u64()) }
+    let offset = nadd_at(vm,r,3u64)
+    let length = nadd_at(vm,r,4u64)
+    if op == 32 {
+        let kind = val_as_num(offset)
+        let cls = nd_global(mut vm,if kind == 2.0 { "SharedArrayBuffer" } else { "ArrayBuffer" })
+        let buffer = nd_new(mut vm,cls,[n])
+        if kind != 1.0 { return buffer }
+        let buf = nd_global(mut vm,"Buffer")
+        return nd_invoke(mut vm,buf,"from",[buffer])
+    }
+    let nbytes = nd_get(mut vm,value,"byteLength")
+    let limit = val_as_num(nbytes)
+    let start = val_as_num(offset)
+    let count = val_as_num(length)
+    if op == 23 {
+        let index = val_as_num(n).to_u64()
+        if index >= 12 { vm_throw_range(mut vm,"Unknown typed array kind"); return SLOT_UNDEF }
+        let kind = NADD_ELEMENTS[index]
+        let name = bi_typed_kind_name(kind)
+        let size = obj_elem_size(kind)
+        if start.to_u64() % size != 0 {
+            bi_typed_buf_throw_coded(mut vm,"RangeError","start offset of $name should be a multiple of $size","ERR_NAPI_INVALID_TYPEDARRAY_ALIGNMENT")
+            return SLOT_UNDEF
+        }
+        if start + count * size.to_f64() > limit {
+            bi_typed_buf_throw_coded(mut vm,"RangeError","Invalid typed array length","ERR_NAPI_INVALID_TYPEDARRAY_LENGTH")
+            return SLOT_UNDEF
+        }
+        let cls = nd_global(mut vm,name)
+        return nd_new(mut vm,cls,[value,offset,length])
+    }
+    if op == 24 {
+        if start + count > limit {
+            bi_typed_buf_throw_coded(mut vm,"RangeError","byte_offset + byte_length should be less than or equal to the size in bytes of the array passed in","ERR_NAPI_INVALID_DATAVIEW_ARGS")
+            return SLOT_UNDEF
+        }
+        let cls = nd_global(mut vm,"DataView")
+        return nd_new(mut vm,cls,[value,offset,length])
+    }
+    if start + count > limit {
+        bi_typed_buf_throw_coded(mut vm,"RangeError","The byte offset + length is out of range","ERR_OUT_OF_RANGE")
+        return SLOT_UNDEF
+    }
+    let buf = nd_global(mut vm,"Buffer")
+    nd_invoke(mut vm,buf,"from",[value,offset,length])
+}

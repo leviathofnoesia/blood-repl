@@ -1,0 +1,130 @@
+namespace ps
+
+// Bind per-request values into ordinary VM functions, so the collector traces
+// callbacks all the way from the loop's pending request table.
+priv fn ndns_bind(mut vm: Vm, name: str, op: u64, arity: u8, owner: Slot, move captures: Vec<Slot>) -> Slot {
+    let f = nd_func(mut vm,name,op,arity)
+    let fp = vm.protos.function_proto.to_i32()
+    let id = heap_alloc_bound(mut vm.heap,fp,f,owner,move captures)
+    let key = str_intern(mut vm.strs,name)
+    vm_native_props(mut vm,id,key,arity)
+    let out = val_obj(id)
+    vm.stack.push(out)
+    out
+}
+
+priv fn ndns_array(mut vm: Vm, move items: Vec<Slot>) -> Slot {
+    let out = as_array(mut vm,move items)
+    vm.stack.push(out)
+    out
+}
+
+priv fn ndns_delay(mut vm: Vm, args: Vec<Slot>) needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    let tick = nd_internal(mut vm,"nextTick")
+    let _ = nd_call(mut vm,tick,SLOT_UNDEF,args)
+}
+
+priv fn ndns_error(mut vm: Vm, status: Slot, op: Slot, path: Slot) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    let data = if val_is_num(status) { nd_host(mut vm,"errno",[status]) } else { status }
+    let make = nd_internal(mut vm,"systemError")
+    nd_call(mut vm,make,SLOT_UNDEF,[data,op,path])
+}
+
+priv fn ndns_request(mut vm: Vm, op: Slot, id: Slot, values: Slot, done: Slot) needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    let driver = nd_load(mut vm,"internal/loop")
+    let callback = ndns_bind(mut vm,"",1726u64,2u8,SLOT_UNDEF,[op,done])
+    let failure = nd_invoke(mut vm,driver,"request",[op,id,values,callback])
+    if !vm.has_exception && ops_truthy(vm,failure) {
+        let err = ndns_error(mut vm,failure,op,SLOT_UNDEF)
+        ndns_delay(mut vm,[done,err])
+    }
+}
+
+priv fn ndns_port(mut vm: Vm, value: Slot, allow_zero: bool) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    let number = nd_global(mut vm,"Number")
+    let port = nd_call(mut vm,number,SLOT_UNDEF,[value])
+    if vm.has_exception { return SLOT_UNDEF }
+    let need = nd_internal(mut vm,"need")
+    let label = nd_str(mut vm,"port")
+    let low = if allow_zero { 0.0f64 } else { 1.0f64 }
+    let _ = nd_invoke(mut vm,need,"int",[port,label,val_num(low),val_num(65535.0)])
+    port
+}
+
+priv fn ndns_ip(mut vm: Vm, value: Slot) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    let none = val_num(0.0)
+    if !val_is_str(value) || str_len_utf16(vm.strs,val_as_id(value)) > 256u64 { return none }
+    let text = str_get_utf8(vm.strs,val_as_id(value))
+    if text.contains("\x00") { return none }
+    // Only IPv6 addresses can have a zone suffix.
+    let raw = std.bytes.of_str(text)
+    let end = raw.len()
+    for i in 0u64..raw.len() {
+        let b = raw[i]
+        if end != raw.len() {
+            if (b >= 48 && b <= 57) || (b >= 65 && b <= 90) || (b >= 97 && b <= 122) { continue }
+            if b != 95 && b != 46 && b != 58 && b != 45 { return none }
+        } else if b == 37 {
+            if !text.contains(":") || i + 1u64 == raw.len() { return none }
+            end = i
+        }
+    }
+    let address = if end == raw.len() { value } else { nd_str(mut vm,text[0u64..end].clone()) }
+    nd_host(mut vm,"ip",[address])
+}
+
+priv fn ndns_address(mut vm: Vm, value: Slot) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    if !val_is_str(value) { return SLOT_UNDEF }
+    let text = str_get_utf8(vm.strs,val_as_id(value))
+    let parts: Vec<Slot> = []
+    for word in text.split(" ") {
+        parts.push(nd_str(mut vm,word))
+        if parts.len() == 3 { break }
+    }
+    let out = nd_obj(mut vm)
+    let family = nd_text(mut vm,bi_core_arg(parts,0u64))
+    let tag = nd_str(mut vm,"IPv$family")
+    let port = ops_to_number(mut vm,bi_core_arg(parts,1u64)) ?? std.f64.NAN
+    nd_set(mut vm,out,"address",bi_core_arg(parts,2u64))
+    nd_set(mut vm,out,"family",tag)
+    nd_set(mut vm,out,"port",val_num(port))
+    out
+}
+
+priv fn ndns_socket(mut vm: Vm) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    let out = nd_obj(mut vm)
+    let driver = nd_load(mut vm,"internal/loop")
+    nd_set(mut vm,out,"loop",driver)
+    nd_method(mut vm,out,"error",1720u64,3u8)
+    nd_method(mut vm,out,"checked",1721u64,2u8)
+    nd_method(mut vm,out,"address",1722u64,1u8)
+    nd_method(mut vm,out,"request",1723u64,4u8)
+    nd_method(mut vm,out,"port",1724u64,1u8)
+    nd_method(mut vm,out,"isIP",1725u64,1u8)
+    out
+}
+
+priv fn ndns_socket_call(mut vm: Vm, op: u64, args: Vec<Slot>) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    let a = bi_core_arg(args,0u64)
+    let b = bi_core_arg(args,1u64)
+    let c = bi_core_arg(args,2u64)
+    let d = bi_core_arg(args,3u64)
+    if op == 1720 { return ndns_error(mut vm,a,b,c) }
+    if op == 1721 {
+        let failed = nd_internal(mut vm,"failed")
+        let bad = nd_call(mut vm,failed,SLOT_UNDEF,[a])
+        if ops_truthy(vm,bad) {
+            let err = ndns_error(mut vm,a,b,SLOT_UNDEF)
+            vm_throw(mut vm,err)
+            return SLOT_UNDEF
+        }
+        return a
+    }
+    if op == 1722 { return ndns_address(mut vm,a) }
+    if op == 1723 { ndns_request(mut vm,a,b,c,d); return SLOT_UNDEF }
+    if op == 1724 { return ndns_port(mut vm,a,val_is_undef(b) || ops_truthy(vm,b)) }
+    if op == 1725 { return ndns_ip(mut vm,a) }
+    // Completion carries the operation and JS callback bound ahead of status and text.
+    let err = if val_is_num(c) && val_as_num(c) < 0.0 { ndns_error(mut vm,c,a,SLOT_UNDEF) } else { SLOT_NULL }
+    nd_call(mut vm,b,SLOT_UNDEF,[err,d])
+}

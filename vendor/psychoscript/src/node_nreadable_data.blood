@@ -1,0 +1,244 @@
+namespace ps
+
+priv fn nr_decoder(mut vm: Vm, s: Slot, enc: Slot) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    let module = nd_load(mut vm,"string_decoder")
+    let cls = nd_get(mut vm,module,"StringDecoder")
+    let decoder = nd_new(mut vm,cls,[enc])
+    if vm.has_exception { return SLOT_UNDEF }
+    let encoding = nd_get(mut vm,decoder,"encoding")
+    nd_set(mut vm,s,"decoder",decoder)
+    nd_set(mut vm,s,"encoding",encoding)
+    decoder
+}
+
+priv fn nr_set_encoding(mut vm: Vm, stream: Slot, s: Slot, enc: Slot) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    let decoder = nr_decoder(mut vm,s,enc)
+    let buffer = nd_get(mut vm,s,"buffer")
+    let list = nevt_array(mut vm,[])
+    for part in nevt_items(vm,buffer) {
+        let text = nd_invoke(mut vm,decoder,"write",[part])
+        let _ = nd_invoke(mut vm,list,"push",[text])
+    }
+    let empty = nd_str(mut vm,"")
+    let value = nd_invoke(mut vm,list,"join",[empty])
+    let length = nd_get(mut vm,value,"length")
+    let next = if ops_truthy(vm,length) { nevt_array(mut vm,[value]) } else { nevt_array(mut vm,[]) }
+    nd_set(mut vm,s,"buffer",next)
+    nd_set(mut vm,s,"length",length)
+    stream
+}
+
+priv fn nr_clear_drain(mut vm: Vm, s: Slot) needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    if nr_flag(mut vm,s,"multiAwaitDrain") {
+        let drain = nd_get(mut vm,s,"awaitDrain")
+        let _ = nd_invoke(mut vm,drain,"clear",[])
+    } else { nd_set(mut vm,s,"awaitDrain",SLOT_NULL) }
+}
+
+priv fn nr_more(mut vm: Vm, s: Slot) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    let size = nr_num(mut vm,s,"length")
+    val_bool(!nr_flag(mut vm,s,"ended") && (size < nr_num(mut vm,s,"highWaterMark") || size == 0.0))
+}
+
+priv fn nr_add(mut vm: Vm, stream: Slot, s: Slot, value: Slot, encoding: Slot, front: bool) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    let objects = nr_flag(mut vm,s,"objectMode")
+    let chunk = value
+    let enc = encoding
+    if !objects && !val_is_nullish(chunk) {
+        let buffer = nd_global(mut vm,"Buffer")
+        if val_is_str(chunk) {
+            if !ops_truthy(vm,enc) { enc = nd_get(mut vm,s,"defaultEncoding") }
+            let current = nd_get(mut vm,s,"encoding")
+            if !ops_strict_eq(vm,current,enc) {
+                chunk = nd_invoke(mut vm,buffer,"from",[chunk,enc])
+                if front && ops_truthy(vm,current) { chunk = nd_invoke(mut vm,chunk,"toString",[current]) }
+                else { enc = nd_str(mut vm,"") }
+            }
+        } else {
+            let is_buffer = nd_invoke(mut vm,buffer,"isBuffer",[chunk])
+            if !ops_truthy(vm,is_buffer) {
+                let ab = nd_global(mut vm,"ArrayBuffer")
+                let view = nd_invoke(mut vm,ab,"isView",[chunk])
+                if !ops_truthy(vm,view) {
+                    let bad = nd_internal(mut vm,"badType")
+                    let key = nd_str(mut vm,"chunk")
+                    let expected = nd_str(mut vm,"of type string or an instance of Buffer, TypedArray, or DataView")
+                    let err = nd_call(mut vm,bad,SLOT_UNDEF,[key,expected,chunk])
+                    nr_error(mut vm,stream,err)
+                    return SLOT_FALSE
+                }
+                let bytes = nd_get(mut vm,chunk,"buffer")
+                let start = nd_get(mut vm,chunk,"byteOffset")
+                let size = nd_get(mut vm,chunk,"byteLength")
+                chunk = nd_invoke(mut vm,buffer,"from",[bytes,start,size])
+            }
+            enc = nd_str(mut vm,"")
+        }
+    }
+    if vm.has_exception { return SLOT_UNDEF }
+    if val_is_null(chunk) || (!objects && val_is_undef(chunk)) {
+        nd_set(mut vm,s,"reading",SLOT_FALSE)
+        if val_is_null(chunk) { nr_ended(mut vm,stream,s) }
+        return nr_more(mut vm,s)
+    }
+    if !objects && nr_num(mut vm,chunk,"length") <= 0.0 {
+        if !front {
+            nd_set(mut vm,s,"reading",SLOT_FALSE)
+            nr_maybe(mut vm,stream,s)
+        }
+        return nr_more(mut vm,s)
+    }
+    if front && nr_flag(mut vm,s,"endEmitted") {
+        let err = nr_coded(mut vm,"Error","ERR_STREAM_UNSHIFT_AFTER_END_EVENT","stream.unshift() after end event")
+        nr_error(mut vm,stream,err)
+    } else if !front && nr_flag(mut vm,s,"ended") {
+        let err = nr_coded(mut vm,"Error","ERR_STREAM_PUSH_AFTER_EOF","stream.push() after EOF")
+        nr_error(mut vm,stream,err)
+    } else if nr_flag(mut vm,s,"destroyed") || nr_flag(mut vm,s,"errored") { return SLOT_FALSE }
+    else {
+        if !front {
+            nd_set(mut vm,s,"reading",SLOT_FALSE)
+            let decoder = nd_get(mut vm,s,"decoder")
+            if ops_truthy(vm,decoder) && !ops_truthy(vm,enc) {
+                chunk = nd_invoke(mut vm,decoder,"write",[chunk])
+                if !objects && nr_num(mut vm,chunk,"length") == 0.0 {
+                    nr_maybe(mut vm,stream,s)
+                    return nr_more(mut vm,s)
+                }
+            }
+        }
+        let length = nr_num(mut vm,s,"length")
+        if nr_flag(mut vm,s,"flowing") && length == 0.0 && !nr_flag(mut vm,s,"sync") && nr_count(mut vm,stream,"data") {
+            nr_clear_drain(mut vm,s)
+            nd_set(mut vm,s,"dataEmitted",SLOT_TRUE)
+            let _ = nr_event(mut vm,stream,"emit","data",[chunk])
+        } else {
+            let size = if objects { 1.0 } else { nr_num(mut vm,chunk,"length") }
+            nd_set(mut vm,s,"length",val_num(length+size))
+            let queue = nd_get(mut vm,s,"buffer")
+            let _ = nd_invoke(mut vm,queue,if front { "unshift" } else { "push" },[chunk])
+            if nr_flag(mut vm,s,"needReadable") { nr_signal(mut vm,stream,s) }
+        }
+        nr_maybe(mut vm,stream,s)
+    }
+    nr_more(mut vm,s)
+}
+
+priv fn nr_amount(mut vm: Vm, n: f64, s: Slot) -> f64 needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    let size = nr_num(mut vm,s,"length")
+    let ended = nr_flag(mut vm,s,"ended")
+    if n <= 0.0 || (size == 0.0 && ended) { return 0.0 }
+    if nr_flag(mut vm,s,"objectMode") { return 1.0 }
+    if n != n {
+        if size > 0.0 && nr_flag(mut vm,s,"flowing") {
+            let queue = nd_get(mut vm,s,"buffer")
+            let head = nd_get(mut vm,queue,"0")
+            return nr_num(mut vm,head,"length")
+        }
+        return size
+    }
+    if n <= size { n } else if ended { size } else { 0.0 }
+}
+
+// Consume exactly n bytes (or UTF-16 units for decoded text), leaving a
+// slice of the last chunk in the queue when the read ends partway through.
+priv fn nr_take(mut vm: Vm, s: Slot, n: f64) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    let size = nr_num(mut vm,s,"length")
+    if size == 0.0 { return SLOT_NULL }
+    let queue = nd_get(mut vm,s,"buffer")
+    if nr_flag(mut vm,s,"objectMode") { return nd_invoke(mut vm,queue,"shift",[]) }
+    let parts = queue
+    let length = n
+    if n <= 0.0 || n >= size || n != n {
+        length = size
+        let fresh = nevt_array(mut vm,[])
+        nd_set(mut vm,s,"buffer",fresh)
+    } else {
+        parts = nevt_array(mut vm,[])
+        let left: f64 = n
+        while left > 0.0 && !vm.has_exception && !vm.has_fatal {
+            let head = nd_get(mut vm,queue,"0")
+            let len = nr_num(mut vm,head,"length")
+            if len <= left {
+                let _ = nd_invoke(mut vm,parts,"push",[head])
+                let _ = nd_invoke(mut vm,queue,"shift",[])
+                left -= len
+            } else {
+                let prefix = nd_invoke(mut vm,head,"slice",[val_num(0.0),val_num(left)])
+                let rest = nd_invoke(mut vm,head,"slice",[val_num(left)])
+                let _ = nd_invoke(mut vm,parts,"push",[prefix])
+                let _ = nd_invoke(mut vm,queue,"splice",[val_num(0.0),val_num(1.0),rest])
+                break
+            }
+        }
+    }
+    if nr_num(mut vm,parts,"length") == 1.0 { return nd_get(mut vm,parts,"0") }
+    if nr_flag(mut vm,s,"decoder") {
+        let sep = nd_str(mut vm,"")
+        return nd_invoke(mut vm,parts,"join",[sep])
+    }
+    let buffer = nd_global(mut vm,"Buffer")
+    nd_invoke(mut vm,buffer,"concat",[parts,val_num(length)])
+}
+
+priv fn nr_read(mut vm: Vm, stream: Slot, s: Slot, requested: Slot) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    let number = requested
+    if val_is_undef(requested) { number = SLOT_NAN }
+    else if !val_is_num(requested) || std.f64.is_infinite(val_as_num(requested)) || val_as_num(requested).trunc() != val_as_num(requested) {
+        number = bi_core_parse_int_call(mut vm,[requested,val_num(10.0)])
+    }
+    if !val_is_num(number) { return SLOT_NULL }
+    let asked = val_as_num(number)
+    let high = nr_num(mut vm,s,"highWaterMark")
+    if asked > high {
+        let bits = val_to_uint32(asked - 1.0)
+        for shift in [1u32,2u32,4u32,8u32,16u32] { bits = bits | (bits >> shift) }
+        high = val_to_int32(bits.to_f64()).to_f64() + 1.0
+        nd_set(mut vm,s,"highWaterMark",val_num(high))
+    }
+    if asked != 0.0 { nd_set(mut vm,s,"emittedReadable",SLOT_FALSE) }
+    let size = nr_num(mut vm,s,"length")
+    let ended = nr_flag(mut vm,s,"ended")
+    if asked == 0.0 && nr_flag(mut vm,s,"needReadable") && (ended || (size >= high && size > 0.0)) {
+        if size == 0.0 && ended { nr_end(mut vm,stream,s) } else { nr_signal(mut vm,stream,s) }
+        return SLOT_NULL
+    }
+    let n = nr_amount(mut vm,asked,s)
+    if n == 0.0 && ended {
+        if size == 0.0 { nr_end(mut vm,stream,s) }
+        return SLOT_NULL
+    }
+    let need = size == 0.0 || size-n < high || nr_flag(mut vm,s,"needReadable")
+    if need && !ended && !nr_flag(mut vm,s,"reading") && !nr_flag(mut vm,s,"destroyed") && !nr_flag(mut vm,s,"errored") && nr_flag(mut vm,s,"constructed") {
+        nd_set(mut vm,s,"reading",SLOT_TRUE)
+        nd_set(mut vm,s,"sync",SLOT_TRUE)
+        if size == 0.0 { nd_set(mut vm,s,"needReadable",SLOT_TRUE) }
+        let _ = nd_invoke(mut vm,stream,"_read",[val_num(high)])
+        if vm.has_exception {
+            let err = vm.exception
+            vm.has_exception = false
+            nr_error(mut vm,stream,err)
+        }
+        nd_set(mut vm,s,"sync",SLOT_FALSE)
+        if !nr_flag(mut vm,s,"reading") { n = nr_amount(mut vm,asked,s) }
+    }
+    let out = if n > 0.0 { nr_take(mut vm,s,n) } else { SLOT_NULL }
+    size = nr_num(mut vm,s,"length")
+    if val_is_null(out) {
+        nd_set(mut vm,s,"needReadable",val_bool(size <= high))
+        n = 0.0
+    } else {
+        size -= n
+        nd_set(mut vm,s,"length",val_num(size))
+        nr_clear_drain(mut vm,s)
+    }
+    if size == 0.0 {
+        if !nr_flag(mut vm,s,"ended") { nd_set(mut vm,s,"needReadable",SLOT_TRUE) }
+        else if asked != n { nr_end(mut vm,stream,s) }
+    }
+    if !val_is_null(out) && !nr_flag(mut vm,s,"errorEmitted") && !nr_flag(mut vm,s,"closeEmitted") {
+        nd_set(mut vm,s,"dataEmitted",SLOT_TRUE)
+        let _ = nr_event(mut vm,stream,"emit","data",[out])
+    }
+    out
+}

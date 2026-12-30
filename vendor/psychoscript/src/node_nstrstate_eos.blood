@@ -1,0 +1,230 @@
+namespace ps
+
+// A completion observer owns its listeners and the context captured at registration.
+priv fn ns_bad_stream(mut vm: Vm, s: Slot) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    let expected = nd_str(mut vm,"an instance of ReadableStream, WritableStream, or Stream")
+    ns_bad(mut vm,"badType","stream",[expected,s])
+}
+priv fn ns_listener(mut vm: Vm, s: Slot, method: str, event: str, f: Slot) needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    let key = nd_str(mut vm,event)
+    let _ = nd_invoke(mut vm,s,method,[key,f])
+}
+priv fn ns_unwatch(mut vm: Vm, ctx: Slot, stream: Slot) needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    if ns_bool(mut vm,ctx,"cleaned") { return }
+    nd_set(mut vm,ctx,"cleaned",SLOT_TRUE)
+    for key in ["legacy","finish","end","error","close"] {
+        let f = nd_get(mut vm,ctx,key)
+        if !val_is_obj(f) { continue }
+        if key == "legacy" {
+            ns_listener(mut vm,stream,"removeListener","end",f)
+            ns_listener(mut vm,stream,"removeListener","close",f)
+        } else { ns_listener(mut vm,stream,"removeListener",key,f) }
+    }
+    let abort = nd_get(mut vm,ctx,"abort")
+    if val_is_obj(abort) {
+        let signal = nd_get(mut vm,ctx,"signal")
+        ns_listener(mut vm,signal,"removeEventListener","abort",abort)
+    }
+}
+priv fn ns_complete(mut vm: Vm, ctx: Slot, stream: Slot, err: Slot) needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    if ns_bool(mut vm,ctx,"done") || ns_bool(mut vm,ctx,"cleaned") { return }
+    nd_set(mut vm,ctx,"done",SLOT_TRUE)
+    let abort = nd_get(mut vm,ctx,"abort")
+    if val_is_obj(abort) {
+        let signal = nd_get(mut vm,ctx,"signal")
+        ns_listener(mut vm,signal,"removeEventListener","abort",abort)
+        nd_set(mut vm,ctx,"abort",SLOT_UNDEF)
+    }
+    let promise = nd_get(mut vm,ctx,"promise")
+    if val_is_obj(promise) {
+        if ns_bool(mut vm,ctx,"cleanup") { ns_unwatch(mut vm,ctx,stream) }
+        if ops_truthy(vm,err) { prom_reject(mut vm,val_as_id(promise),err) }
+        else { prom_resolve(mut vm,val_as_id(promise),SLOT_UNDEF) }
+        return
+    }
+    let callback = nd_get(mut vm,ctx,"callback")
+    let current = vm.async_ctx
+    let outer = nd_root(mut vm,current)
+    let saved = nd_get(mut vm,ctx,"context")
+    vm.async_ctx = saved
+    let argv: Vec<Slot> = []
+    if !val_is_undef(err) { argv.push(err) }
+    let _ = nd_call(mut vm,callback,stream,argv)
+    vm.async_ctx = outer
+}
+priv fn ns_observe(mut vm: Vm, ctx: Slot, stream: Slot, options: Slot, cb: Slot) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    let need = nd_internal(mut vm,"need")
+    let opts = if val_is_nullish(options) { nd_obj(mut vm) } else { options }
+    let label = nd_str(mut vm,"options")
+    let _ = nd_invoke(mut vm,need,"object",[opts,label])
+    if val_is_undef(nd_get(mut vm,ctx,"promise")) {
+        let name = nd_str(mut vm,"callback")
+        let _ = nd_invoke(mut vm,need,"fn",[cb,name])
+    }
+    let signal = nd_get(mut vm,opts,"signal")
+    let _ = nd_invoke(mut vm,need,"signal",[signal])
+    if vm.has_exception { return SLOT_UNDEF }
+    nd_set(mut vm,ctx,"stream",stream)
+    nd_set(mut vm,ctx,"signal",signal)
+    nd_set(mut vm,ctx,"callback",cb)
+    let context = vm.async_ctx
+    nd_set(mut vm,ctx,"context",context)
+    let clean = ns_bind(mut vm,ctx,4256u64)
+    if ns_web(mut vm,stream,true) || ns_web(mut vm,stream,false) {
+        let web = nd_load(mut vm,"internal/webstreams")
+        let p = nd_invoke(mut vm,web,"closed",[stream])
+        let ok = ns_bind(mut vm,ctx,4260u64)
+        let fail = ns_bind(mut vm,ctx,4261u64)
+        if prom_is_promise(vm,p) { let _ = prom_then(mut vm,val_as_id(p),ok,fail) }
+        return clean
+    }
+    if !ns_node(mut vm,stream) { return ns_bad_stream(mut vm,stream) }
+    let r = nd_get(mut vm,stream,"_readableState")
+    let w = nd_get(mut vm,stream,"_writableState")
+    let readable = ns_read_node(mut vm,stream)
+    let writable = ns_write_node(mut vm,stream)
+    let ro = nd_get(mut vm,opts,"readable")
+    let wo = nd_get(mut vm,opts,"writable")
+    let read = if val_is_nullish(ro) { readable } else { ops_truthy(vm,ro) }
+    let write = if val_is_nullish(wo) { writable } else { ops_truthy(vm,wo) }
+    let read_done = ns_ended(mut vm,stream,true)
+    let write_done = ns_ended(mut vm,stream,false)
+    let side = if ops_truthy(vm,w) { w } else { r }
+    let will_close = val_is_obj(side) && ns_either(mut vm,stream,"autoDestroy") && ns_either(mut vm,stream,"emitClose")
+        && !ns_bool(mut vm,side,"closed") && readable == read && writable == write
+    nd_set(mut vm,ctx,"read",val_bool(read))
+    nd_set(mut vm,ctx,"write",val_bool(write))
+    nd_set(mut vm,ctx,"readDone",val_bool(read_done))
+    nd_set(mut vm,ctx,"writeDone",val_bool(write_done))
+    nd_set(mut vm,ctx,"willClose",val_bool(will_close))
+    if write && !ops_truthy(vm,w) {
+        let legacy = ns_bind(mut vm,ctx,4250u64)
+        nd_set(mut vm,ctx,"legacy",legacy)
+        ns_listener(mut vm,stream,"on","end",legacy)
+        ns_listener(mut vm,stream,"on","close",legacy)
+    }
+    for item in [("end",4252u64),("finish",4251u64),("error",4253u64),("close",4254u64)] {
+        if item.1 == 4253 && nd_get(mut vm,opts,"error").raw == SLOT_FALSE.raw { continue }
+        let f = ns_bind(mut vm,ctx,item.1)
+        nd_set(mut vm,ctx,item.0,f)
+        ns_listener(mut vm,stream,"on",item.0,f)
+    }
+    let closed = ns_opt(mut vm,w,"closed")
+    if val_is_nullish(closed) { closed = ns_opt(mut vm,r,"closed") }
+    if val_is_nullish(closed) { closed = nd_get(mut vm,stream,"closed") }
+    if closed.raw == SLOT_TRUE.raw {
+        let close = nd_get(mut vm,ctx,"close")
+        ns_tick(mut vm,close,[])
+    } else {
+        let fired = if ns_either(mut vm,stream,"errorEmitted") { !will_close } else {
+            (!read && (!will_close || ns_bool(mut vm,stream,"readable")) && (write_done || nd_get(mut vm,stream,"writable").raw == SLOT_FALSE.raw))
+                || (!write && (!will_close || ns_bool(mut vm,stream,"writable")) && (read_done || nd_get(mut vm,stream,"readable").raw == SLOT_FALSE.raw))
+        }
+        if fired { let aborted = ns_bind(mut vm,ctx,4255u64); ns_tick(mut vm,aborted,[]) }
+        if ops_truthy(vm,signal) {
+            let abort = ns_bind(mut vm,ctx,4257u64)
+            nd_set(mut vm,ctx,"abort",abort)
+            if ns_bool(mut vm,signal,"aborted") { ns_tick(mut vm,abort,[]) }
+            else { ns_listener(mut vm,signal,"addEventListener","abort",abort) }
+        }
+    }
+    clean
+}
+priv fn ns_stop_signal(mut vm: Vm, stream: Slot, signal: Slot) needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    let e = ns_abort(mut vm,signal)
+    if ns_node(mut vm,stream) { let _ = nd_invoke(mut vm,stream,"destroy",[e]) }
+    else {
+        let web = nd_load(mut vm,"internal/webstreams")
+        let _ = nd_invoke(mut vm,web,"fail",[stream,e])
+    }
+}
+priv fn ns_watch(mut vm: Vm, op: u64, state: Slot, a: Slot, b: Slot, c: Slot) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    if op < 4250 {
+        let ctx = nd_obj(mut vm)
+        if op == 4222 {
+            if ops_is_callable(vm,b) { return ns_observe(mut vm,ctx,a,SLOT_UNDEF,b) }
+            return ns_observe(mut vm,ctx,a,b,c)
+        }
+        if op == 4223 {
+            let auto = ns_opt(mut vm,b,"cleanup")
+            if ops_truthy(vm,auto) {
+                let need = nd_internal(mut vm,"need")
+                let label = nd_str(mut vm,"cleanup")
+                let _ = nd_invoke(mut vm,need,"bool",[auto,label])
+                if vm.has_exception { return SLOT_UNDEF }
+            }
+            let pid = prom_new(mut vm)
+            if pid == PROM_BAD { return SLOT_UNDEF }
+            let p = nd_root(mut vm,val_obj(pid))
+            nd_set(mut vm,ctx,"promise",p)
+            nd_set(mut vm,ctx,"cleanup",auto)
+            let _ = ns_observe(mut vm,ctx,a,b,SLOT_UNDEF)
+            if vm.has_exception { let e = ns_take(mut vm); prom_reject(mut vm,pid,e) }
+            return p
+        }
+        if !val_is_obj(a) || val_is_undef(nd_get(mut vm,a,"aborted")) {
+            let expected = nd_str(mut vm,"an instance of AbortSignal")
+            return ns_bad(mut vm,"badType","signal",[expected,a])
+        }
+        if !ns_node(mut vm,b) && !ns_web(mut vm,b,true) && !ns_web(mut vm,b,false) { return ns_bad_stream(mut vm,b) }
+        if ns_bool(mut vm,a,"aborted") { ns_stop_signal(mut vm,b,a); return b }
+        nd_set(mut vm,ctx,"signal",a)
+        nd_set(mut vm,ctx,"stream",b)
+        let stop = ns_bind(mut vm,ctx,4258u64)
+        nd_set(mut vm,ctx,"stop",stop)
+        let remove = ns_bind(mut vm,ctx,4259u64)
+        let once = nd_obj(mut vm)
+        nd_set(mut vm,once,"once",SLOT_TRUE)
+        let event = nd_str(mut vm,"abort")
+        let _ = nd_invoke(mut vm,a,"addEventListener",[event,stop,once])
+        let watcher = nd_obj(mut vm)
+        let _ = ns_observe(mut vm,watcher,b,SLOT_UNDEF,remove)
+        return b
+    }
+    let s = nd_get(mut vm,state,"stream")
+    let signal = nd_get(mut vm,state,"signal")
+    if op == 4258 { ns_stop_signal(mut vm,s,signal); return SLOT_UNDEF }
+    if op == 4259 {
+        let stop = nd_get(mut vm,state,"stop")
+        ns_listener(mut vm,signal,"removeEventListener","abort",stop)
+        return SLOT_UNDEF
+    }
+    if op == 4256 { ns_unwatch(mut vm,state,s); return SLOT_UNDEF }
+    if op >= 4260 {
+        let post = ns_bind(mut vm,state,4253u64)
+        ns_tick(mut vm,post,[if op == 4261 { a } else { SLOT_UNDEF }])
+        return SLOT_UNDEF
+    }
+    if op == 4257 {
+        let e = ns_abort(mut vm,signal)
+        ns_unwatch(mut vm,state,s)
+        nd_set(mut vm,state,"cleaned",SLOT_FALSE)
+        ns_complete(mut vm,state,s,e)
+        return SLOT_UNDEF
+    }
+    if op == 4253 { ns_complete(mut vm,state,s,a); return SLOT_UNDEF }
+    let read = ns_bool(mut vm,state,"read")
+    let write = ns_bool(mut vm,state,"write")
+    let will_close = ns_bool(mut vm,state,"willClose")
+    if op <= 4252 {
+        if op == 4250 && ns_bool(mut vm,s,"writable") { return SLOT_UNDEF }
+        let end = op == 4252
+        nd_set(mut vm,state,if end { "readDone" } else { "writeDone" },SLOT_TRUE)
+        if will_close && ((end && (!ns_bool(mut vm,s,"writable") || write)) || (!end && (!ns_bool(mut vm,s,"readable") || read))) { return SLOT_UNDEF }
+        if (end && (!write || ns_bool(mut vm,state,"writeDone"))) || (!end && (!read || ns_bool(mut vm,state,"readDone"))) {
+            ns_complete(mut vm,state,s,SLOT_UNDEF)
+        }
+        return SLOT_UNDEF
+    }
+    let w = nd_get(mut vm,s,"_writableState")
+    let r = nd_get(mut vm,s,"_readableState")
+    let e = ns_opt(mut vm,w,"errored")
+    if val_is_nullish(e) { e = ns_opt(mut vm,r,"errored") }
+    if !ops_truthy(vm,e) || val_is_bool(e) {
+        e = SLOT_UNDEF
+        if op == 4254 && ((read && !ns_bool(mut vm,state,"readDone") && ns_read_node(mut vm,s) && !ns_ended(mut vm,s,true))
+            || (write && !ns_bool(mut vm,state,"writeDone") && !ns_ended(mut vm,s,false))) { e = ns_premature(mut vm) }
+    }
+    ns_complete(mut vm,state,s,e)
+    SLOT_UNDEF
+}

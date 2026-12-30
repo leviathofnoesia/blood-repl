@@ -1,0 +1,205 @@
+namespace ps
+
+// Lower only pure, single-store numeric bodies. The decoded register plan
+// contains no JavaScript values. Register 3 means the preceding operation.
+@derive(Copy)
+priv struct Trace {
+    plan: u64
+    shift: u64
+    acc: u32
+    index: u32
+    scalar: f64
+    has_scalar: bool
+    invalid: bool
+}
+
+priv fn invariant(mut t: Trace, value: f64) -> u32 {
+    if t.has_scalar && value.to_bits() != t.scalar.to_bits() { t.invalid = true }
+    t.scalar = value
+    t.has_scalar = true
+    2u32
+}
+
+priv fn operand(mut t: Trace, vm: Vm, base: u64, slot: u32) -> u32 {
+    if slot == t.acc { return 0u32 }
+    if slot == t.index { return 1u32 }
+    let s = vm.stack[base + slot.to_u64()]
+    if !val_is_num(s) { t.invalid = true; return 0u32 }
+    invariant(mut t, val_as_num(s))
+}
+
+priv fn operation(mut t: Trace, kind: u32, left: u32, right: u32) -> u32 {
+    if kind > 3u32 || t.shift >= 64u64 { t.invalid = true; return 0u32 }
+    let item = 64u32 | (kind << 4u32) | (left << 2u32) | right
+    t.plan = t.plan | (item.to_u64() << t.shift)
+    t.shift += 8u64
+    3u32
+}
+
+priv fn trace_body(mut t: Trace, vm: Vm, base: u64, start: u64, end: u64) -> bool {
+    let last = vm.code_flat[end - 1u64]
+    if last.op == OP_LOCAL_STORE {
+        if start + 1u64 != end { return false }
+        let kind = last.a & 255u32
+        let lhs = operand(mut t, vm, base, last.a >> 20u32)
+        if kind == BC_LSTORE_FMA_I {
+            let k = invariant(mut t, last.b.to_i32().to_f64())
+            let term = operation(mut t, BC_ARITH_MUL, lhs, k)
+            let _ = operation(mut t, BC_ARITH_ADD, 0u32, term)
+        } else if kind >= BC_LSTORE_ADD_I {
+            let k = invariant(mut t, last.b.to_i32().to_f64())
+            let _ = operation(mut t, kind - BC_LSTORE_ADD_I, lhs, k)
+        } else {
+            let rhs = operand(mut t, vm, base, last.b)
+            let _ = operation(mut t, kind, lhs, rhs)
+        }
+        return !t.invalid
+    }
+    if last.op == OP_ADD_LOCAL_I || last.op == OP_SUB_LOCAL_I {
+        if start + 1u64 != end { return false }
+        let k = invariant(mut t, last.b.to_i32().to_f64())
+        let _ = operation(mut t, if last.op == OP_ADD_LOCAL_I { 0u32 } else { 1u32 }, 0u32, k)
+        return true
+    }
+    if last.op != OP_ADD_LOCAL && last.op != OP_STR_APPEND_LOCAL && last.op != OP_SET_LOCAL { return false }
+    let cur: u32 = 9
+    for pos in start..(end - 1u64) {
+        let ins = vm.code_flat[pos]
+        let a = ins.a
+        let b = ins.b
+        if cur == 9u32 {
+            if ins.op == OP_GET_LOCAL {
+                cur = operand(mut t, vm, base, a)
+            } else if ins.op == OP_ARITH_LOCALS {
+                let x = operand(mut t, vm, base, (a >> 8u32) & 4095u32)
+                let y = operand(mut t, vm, base, a >> 20u32)
+                cur = operation(mut t, a & 255u32, x, y)
+            } else if ins.op == OP_LOCAL_MUL_I || ins.op == OP_LOCAL_MUL_CONST {
+                let x = operand(mut t, vm, base, a)
+                let v = if ins.op == OP_LOCAL_MUL_I { b.to_i32().to_f64() } else { val_as_num(vm.program.consts[b]) }
+                let y = invariant(mut t, v)
+                cur = operation(mut t, BC_ARITH_MUL, x, y)
+            } else { return false }
+        } else if ins.op == OP_ARITH_LOCAL_L || ins.op == OP_ARITH_LOCAL_R {
+            let x = operand(mut t, vm, base, b)
+            cur = if ins.op == OP_ARITH_LOCAL_L { operation(mut t, a, x, cur) } else { operation(mut t, a, cur, x) }
+        } else if ins.op == OP_ADD_I || ins.op == OP_SUB_I || ins.op == OP_MUL_I || ins.op == OP_MUL_CONST || ins.op == OP_DIV_I {
+            let v = if ins.op == OP_MUL_CONST { val_as_num(vm.program.consts[a]) } else { a.to_i32().to_f64() }
+            let y = invariant(mut t, v)
+            let kind = if ins.op == OP_ADD_I { 0u32 } else if ins.op == OP_SUB_I { 1u32 } else if ins.op == OP_DIV_I { 3u32 } else { 2u32 }
+            cur = operation(mut t, kind, cur, y)
+        } else { return false }
+    }
+    if cur == 9u32 { return false }
+    if last.op != OP_SET_LOCAL { let _ = operation(mut t, BC_ARITH_ADD, 0u32, cur) }
+    !t.invalid && t.plan != 0u64
+}
+
+// Conservative fused tier, also used on hosts that refuse dynamic code.
+priv fn fused_sum(plan: u64, initial: f64, start: f64, k: f64, count: u32) -> Option<f64> {
+    let sum = initial
+    let i = start
+    let end = start + count.to_f64()
+    if plan == 0x81u64 {
+        let r = (i.to_u64() % k.to_u64()).to_f64()
+        while i < end {
+            sum += r
+            r += 1.0f64
+            if r == k { r = 0.0f64 }
+            i += 1.0f64
+        }
+    } else if plan == 0x4380u64 {
+        while i < end { sum += i.sqrt(); i += 1.0f64 }
+    } else if plan == 0x41u64 {
+        while i < end { sum += i; i += 1.0f64 }
+    } else if plan == 0x51u64 {
+        while i < end { sum -= i; i += 1.0f64 }
+    } else if plan == 0x4365u64 {
+        while i < end { sum += i * i; i += 1.0f64 }
+    } else if plan == 0x4366u64 {
+        while i < end { sum += i * k; i += 1.0f64 }
+    } else if plan == 0x42u64 {
+        while i < end { sum += k; i += 1.0f64 }
+    } else { return .None }
+    .Some(sum)
+}
+
+priv fn hot_loop(mut vm: Vm, base: u64, code: u64, start: u64, end: u64, index: u32, bound: u32, first: f64, limit: f64, inclusive: bool) -> bool
+    needs { ps.CodeStore, std.sys.Clock } {
+    if start >= end || end - start > 17u64 || vm.labels.cfg.enabled || vm.limits.has_max_steps || vm.limits.has_slice_ms { return false }
+    if !(first >= 0.0f64 && first <= 4294967295.0f64 && limit >= first && limit <= 4294967295.0f64) { return false }
+    if first.to_u64().to_f64() != first || limit.to_u64().to_f64() != limit { return false }
+    let total = limit.to_u64() - first.to_u64() + (if inclusive { 1u64 } else { 0u64 })
+    if total < 32u64 { return false }
+    if end-start > 10 {
+        return vm.repl_active && histogram_loop(mut vm, base, code, start, end, index, bound, first.to_u64(), total)
+    }
+    if counter_loop(mut vm, base, start, end, index, first, total) { return true }
+    if residue_loop(mut vm, base, code, start, end, index, bound, first.to_u64(), total) { return true }
+    let last = vm.code_flat[end - 1u64]
+    let dst = if last.op == OP_LOCAL_STORE { (last.a >> 8u32) & 4095u32 } else { last.a }
+    if dst == index || dst == bound || base + dst.to_u64() >= vm.stack.len() { return false }
+    let s = vm.stack[base + dst.to_u64()]
+    if !val_is_num(s) { return false }
+    let t = Trace { plan: 0, shift: 0, acc: dst, index: index, scalar: 0.0, has_scalar: false, invalid: false }
+    if !field_trace(mut t, vm, base, start, end) && !extra_trace(mut t, vm, base, start, end) && !trace_body(mut t, vm, base, start, end) { return false }
+    let acc = val_as_num(s)
+    let done: u64 = 0
+    while done < total {
+        let left = total - done
+        let count = if left > 32768u64 { 32768u32 } else { left.to_u32() }
+        let i = first + done.to_f64()
+        let value: Option<f64> = if total >= 1024u64 && t.plan != 0x81u64 { ps.CodeStore.numeric(t.plan, acc, i, t.scalar, count) } else { .None }
+        if value is .Some(x) {
+            acc = x
+            vm.jit_iters += count.to_u64()
+        } else if fused_sum(t.plan, acc, i, t.scalar, count) is .Some(y) {
+            acc = y
+            vm.fused_iters += count.to_u64()
+        } else { return false }
+        done += count.to_u64()
+        if !vm_check_limits(mut vm, count.to_u64() * (end - start + 1u64)) { return true }
+    }
+    vm.stack[base + dst.to_u64()] = val_num(acc)
+    vm.stack[base + index.to_u64()] = val_num(first + done.to_f64())
+    vm.strs.sole_grow_id = STR_NO_GROW
+    true
+}
+// Recognize a residue test guarding the entire update. The guard has no
+// observable work, so advance directly between matching integer indices.
+priv fn residue_loop(mut vm: Vm, base: u64, code: u64, start: u64, end: u64, index: u32, bound: u32, first: u64, total: u64) -> bool needs { std.sys.Clock } {
+    if end - start != 6u64 { return false }
+    let read = vm.code_flat[start]
+    let rem = vm.code_flat[start + 1u64]
+    let rhs = vm.code_flat[start + 2u64]
+    let compare = vm.code_flat[start + 3u64]
+    let jump = vm.code_flat[start + 4u64]
+    let store = vm.code_flat[start + 5u64]
+    if read.op != OP_GET_LOCAL || read.a != index || rem.op != OP_MOD_I || rem.a.to_i32() <= 0 ||
+        rhs.op != OP_INT || rhs.a >= rem.a || compare.op != OP_STRICT_EQ ||
+        jump.op != OP_JUMP_IF_FALSE || code + jump.a.to_u64() != end || store.op != OP_LOCAL_STORE { return false }
+    let dst = (store.a >> 8u32) & 4095u32
+    let kind = store.a & 255u32
+    if dst == index || dst == bound || (store.a >> 20u32) != dst || store.b != index || kind > BC_LSTORE_SUB { return false }
+    let value = vm.stack[base + dst.to_u64()]
+    if !val_is_num(value) { return false }
+    let sum = val_as_num(value)
+    let stride = rem.a.to_u64()
+    let pos = first + ((rhs.a.to_u64() + stride - first % stride) % stride)
+    let stop = first + total
+    while pos < stop {
+        let batch = pos + stride * 16384u64
+        let batch_end = if batch < stop { batch } else { stop }
+        if kind == BC_LSTORE_ADD {
+            while pos < batch_end { sum += pos.to_f64(); pos += stride }
+        } else {
+            while pos < batch_end { sum -= pos.to_f64(); pos += stride }
+        }
+        if !vm_check_limits(mut vm, 0) { return true }
+    }
+    vm.stack[base + dst.to_u64()] = val_num(sum)
+    vm.stack[base + index.to_u64()] = val_num(stop.to_f64())
+    vm.fused_iters += total
+    vm.strs.sole_grow_id = STR_NO_GROW
+    true
+}

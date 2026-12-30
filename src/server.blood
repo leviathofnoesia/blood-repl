@@ -1,0 +1,80 @@
+namespace blood_repl
+
+priv const TOOLS: str = "{\"tools\":[{\"name\":\"js\",\"description\":\"Run JavaScript in a persistent Blood/PsychoScript VM. Use console.log or nodeRepl.write for output. Numeric arrays support blood.sum(a), blood.dot(a,b), blood.stats(a), blood.sorted(a), blood.matmul(a,b,rows,inner,cols) and blood.metrics(). Use await nodeRepl.emitImage(bytes) for images. Includes timers, Node utilities, assertions, URL, ICU and WebSocket with network permission. Supports private fields, Proxy, fetch and nodeRepl.emitAudio. ACCESS\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"code\":{\"type\":\"string\"},\"timeout_ms\":{\"type\":\"integer\",\"minimum\":1,\"maximum\":120000}},\"required\":[\"code\"],\"additionalProperties\":false}},{\"name\":\"js_reset\",\"description\":\"Discard this JavaScript session and its bindings.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{},\"additionalProperties\":false}}]}"
+
+priv fn error_reply(id: str, code: i32, message: str) -> str {
+    "{\"jsonrpc\":\"2.0\",\"id\":$id,\"error\":{\"code\":$code,\"message\":${std.json.encode(message)}}}"
+}
+
+priv fn reply(id: str, result: str) -> str {
+    "{\"jsonrpc\":\"2.0\",\"id\":$id,\"result\":$result}"
+}
+
+priv fn text_reply(id: str, text: str, failed: bool) -> str {
+    reply(id, "{\"content\":[{\"type\":\"text\",\"text\":${std.json.encode(text)}}],\"isError\":$failed}")
+}
+
+priv fn field(v: std.json.Value, name: str) -> str {
+    if v.get_view(name) is .Some(child) { return child.as_str() ?? "" }
+    ""
+}
+
+priv fn handle(mut r: ps.Repl, line: str, mut opts: Options) -> str needs { std.Unsafe, Win, Library, std.sys.Clock, ps.CodeStore, std.sys.Fs, Http, Icu, WorkerBus, Connections } {
+    let req = std.json.Value.parse(line) catch {
+        std.json.Bad { .. } => return error_reply("null", -32700, "Parse error")
+    }
+    let method = field(req, "method")
+    if field(req, "jsonrpc") != "2.0" || method.len() == 0 {
+        return error_reply("null", -32600, "Invalid request")
+    }
+    let .Some(key) = req.get_view("id") else { return "" }
+    let id = if key.as_str() is .Some(s) { std.json.encode(s) }
+        else if key.as_i64() is .Some(n) { "$n" }
+        else { return error_reply("null", -32600, "Expected a string or integer id") }
+    if method == "ping" { return reply(id, "{}") }
+    if method == "tools/list" {
+        let tools = if opts.config.files {
+            let head = TOOLS[0u64..(TOOLS.len()-2u64)].clone()
+            "$head,{\"name\":\"js_add_node_module_dir\",\"description\":\"Add an absolute node_modules search directory.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\"}},\"required\":[\"path\"]}}]}"
+        } else { TOOLS.clone() }
+        let access = if opts.config.processes { "Trusted child processes enabled with full user privileges." } else if opts.config.addons { "Trusted native addons and file reads enabled. Native code has full user privileges." } else if opts.config.writes { "File reads and writes enabled." } else if opts.config.files && opts.config.net { "File reads and network access enabled." } else if opts.config.files { "File reads enabled." } else if opts.config.net { "Network access enabled." } else { "No file or network access." }
+        return reply(id,std.text.replace(tools,"ACCESS",access))
+    }
+    if method != "initialize" && method != "tools/call" {
+        return error_reply(id, -32601, "Method not found")
+    }
+    let .Some(params) = req.get_view("params") else { return error_reply(id, -32602, "Missing params") }
+    if method == "initialize" {
+        let v = field(params, "protocolVersion")
+        let version = if v == "2025-11-25" || v == "2025-03-26" || v == "2024-11-05" { v } else { "2025-06-18" }
+        return reply(id, "{\"protocolVersion\":\"$version\",\"capabilities\":{\"tools\":{}},\"serverInfo\":{\"name\":\"blood-repl\",\"version\":\"$VERSION\"}}")
+    }
+    let name = field(params, "name")
+    if name == "js_reset" {
+        WorkerBus.reset(); Connections.clear(); Library.clear_sqlite()
+        r = ps.repl_new()
+        return text_reply(id, "Session reset.", false)
+    }
+    let .Some(args) = params.get_view("arguments") else { return error_reply(id, -32602, "Missing arguments") }
+    if name == "js_add_node_module_dir" && opts.config.files {
+        let path = field(args,"path")
+        if !absolute(path) || !directory(path) { return error_reply(id,-32602,"Expected an absolute directory") }
+        if !opts.dirs.contains(path) { opts.dirs.push(path) }
+        return text_reply(id,"Added module directory.",false)
+    }
+    if name != "js" { return error_reply(id,-32602,"Unknown tool") }
+    let .Some(code) = args.get_view("code") else { return error_reply(id, -32602, "Missing code") }
+    let .Some(source) = code.as_str() else { return error_reply(id, -32602, "Expected JavaScript source") }
+    let timeout: u64 = 30000
+    if args.get_view("timeout_ms") is .Some(t) {
+        timeout = t.as_u64() ?? 0
+        if timeout < 1 || timeout > 120000 { return error_reply(id, -32602, "timeout_ms must be 1 to 120000") }
+    }
+    let meta = if params.get_view("_meta") is .Some(m) { std.json.encode(m) } else { "{}" }
+    let out = evaluate(mut r, source, timeout, opts, meta)
+    if ps.repl_content(r, out) is .Some(parts) {
+        let failed = !out.ok
+        return reply(id, "{\"content\":[$parts],\"isError\":$failed}")
+    }
+    text_reply(id, display(out), !out.ok)
+}

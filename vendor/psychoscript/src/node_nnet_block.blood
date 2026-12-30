@@ -1,0 +1,196 @@
+namespace ps
+
+priv fn nn_rule(mut vm: Vm, kind: str, start: Vec<u64>, end: Vec<u64>, prefix: u64, text: str) -> Slot {
+    let out = nd_obj(mut vm)
+    nd_hide(mut vm,out,"kind",nd_str(mut vm,kind))
+    nd_hide(mut vm,out,"start",nn_words(mut vm,start))
+    nd_hide(mut vm,out,"end",nn_words(mut vm,end))
+    nd_hide(mut vm,out,"prefix",val_num(prefix.to_f64()))
+    nd_hide(mut vm,out,"family",val_num(start[0u64].to_f64()))
+    nd_set(mut vm,out,"text",nd_str(mut vm,text))
+    out
+}
+
+priv fn nn_block_new(mut vm: Vm) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    let net = nd_load(mut vm,"net")
+    let ctor = nd_get(mut vm,net,"BlockList")
+    let proto = nd_get(mut vm,ctor,"prototype")
+    let out = nd_obj(mut vm)
+    let _ = bi_core_set_proto_of(mut vm,[out,proto])
+    let list = nn_list(mut vm,[])
+    nd_hide(mut vm,out,"_rules",list)
+    nd_set(mut vm,out,"rules",nn_list(mut vm,[]))
+    out
+}
+
+priv fn nn_block_type(mut vm: Vm, value: Slot, family: u64) -> bool needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    if val_is_undef(value) || val_is_null(value) { return true }
+    if !val_is_str(value) { return false }
+    let text = nd_text(mut vm,value)
+    ((text == "ipv4" || text == "IPv4") && family == 4u64) || ((text == "ipv6" || text == "IPv6") && family == 6u64)
+}
+
+priv fn nn_block_add(mut vm: Vm, list: Slot, rule: Slot) needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    let private_rules = nd_get(mut vm,list,"_rules")
+    let public_rules = nd_get(mut vm,list,"rules")
+    let _ = nd_invoke(mut vm,private_rules,"push",[rule])
+    let text = nd_get(mut vm,rule,"text")
+    let _ = nd_invoke(mut vm,public_rules,"push",[text])
+}
+
+priv fn nn_block_check(mut vm: Vm, list: Slot, value: Slot, type_value: Slot) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    if !val_is_str(value) { return nn_throw(mut vm,"ERR_INVALID_ARG_VALUE","Invalid IP address") }
+    let parts = nn_ip_parts(nd_text(mut vm,value))
+    if parts.len() == 0 { return nn_throw(mut vm,"ERR_INVALID_ARG_VALUE","Invalid IP address") }
+    if !val_is_undef(type_value) && !val_is_null(type_value) {
+        if !val_is_str(type_value) { return nn_throw(mut vm,"ERR_INVALID_ARG_TYPE","type must be ipv4 or ipv6") }
+        let requested = nd_text(mut vm,type_value)
+        if requested != "ipv4" && requested != "IPv4" && requested != "ipv6" && requested != "IPv6" {
+            return nn_throw(mut vm,"ERR_INVALID_ARG_VALUE","Invalid IP address family")
+        }
+        if !nn_block_type(mut vm,type_value,parts[0u64]) { return SLOT_FALSE }
+    }
+    let rules = bi_core_array_like(mut vm,nd_get(mut vm,list,"_rules")) ?? []
+    for rule in rules {
+        let family = nd_get(mut vm,rule,"family")
+        if !val_is_num(family) || val_as_num(family).to_u64() != parts[0u64] { continue }
+        let kind = nd_text(mut vm,nd_get(mut vm,rule,"kind"))
+        let start = nn_words_read(mut vm,nd_get(mut vm,rule,"start"))
+        if kind == "address" && nn_ip_compare(parts,start) == 0 { return SLOT_TRUE }
+        if kind == "range" {
+            let end = nn_words_read(mut vm,nd_get(mut vm,rule,"end"))
+            if nn_ip_compare(parts,start) >= 0 && nn_ip_compare(parts,end) <= 0 { return SLOT_TRUE }
+        }
+        if kind == "subnet" {
+            let prefix = nd_get(mut vm,rule,"prefix")
+            if val_is_num(prefix) && nn_ip_subnet(parts,start,val_as_num(prefix).to_u64()) { return SLOT_TRUE }
+        }
+    }
+    SLOT_FALSE
+}
+
+priv fn nn_new(mut vm: Vm, module: str, key: str, args: Vec<Slot>) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    let api = nd_load(mut vm,module)
+    let f = nd_get(mut vm,api,key)
+    nd_new(mut vm,f,args)
+}
+
+priv fn nn_block_rule(mut vm: Vm, receiver: Slot, kind: str, start: Vec<u64>, end: Vec<u64>, prefix: u64, text: str) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    let rule = nn_rule(mut vm,kind,start,end,prefix,text)
+    nn_block_add(mut vm,receiver,rule)
+    SLOT_UNDEF
+}
+
+priv fn nn_block_remove(mut vm: Vm, receiver: Slot, text: str) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    let private_rules = nd_get(mut vm,receiver,"_rules")
+    let public_rules = nd_get(mut vm,receiver,"rules")
+    let values = bi_core_array_like(mut vm,private_rules) ?? []
+    for index in 0u64..values.len() {
+        let rule_text = nd_text(mut vm,nd_get(mut vm,values[index],"text"))
+        if rule_text == text {
+            let _ = nd_invoke(mut vm,private_rules,"splice",[val_num(index.to_f64()),val_num(1.0)])
+            let _ = nd_invoke(mut vm,public_rules,"splice",[val_num(index.to_f64()),val_num(1.0)])
+            return SLOT_TRUE
+        }
+    }
+    SLOT_FALSE
+}
+
+priv fn nn_block_call(mut vm: Vm, op: u64, receiver: Slot, args: Vec<Slot>, ctor: bool) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    let a = bi_core_arg(args,0u64)
+    let b = bi_core_arg(args,1u64)
+    let c = bi_core_arg(args,2u64)
+    if op == 7500 {
+        if !ctor { vm_throw_type(mut vm,"BlockList constructor requires new"); return SLOT_UNDEF }
+        return nn_block_new(mut vm)
+    }
+    if op == 7501 {
+        if !ctor { vm_throw_type(mut vm,"SocketAddress constructor requires new"); return SLOT_UNDEF }
+        return nn_socket_address_new(mut vm,a)
+    }
+    if op == 7502 { return nn_socket_address_parse(mut vm,a) }
+    if op == 7503 || op == 7504 {
+        if !val_is_obj(receiver) { vm_throw_type(mut vm,"Invalid SocketAddress receiver"); return SLOT_UNDEF }
+        let address = nd_text(mut vm,nd_get(mut vm,receiver,"address"))
+        let family = nd_text(mut vm,nd_get(mut vm,receiver,"family"))
+        let port = nd_text(mut vm,nd_get(mut vm,receiver,"port"))
+        if op == 7504 {
+            let out = nd_obj(mut vm)
+            for key in ["address","family","port","flowlabel"] { nd_set(mut vm,out,key,nd_get(mut vm,receiver,key)) }
+            return out
+        }
+        if family == "ipv6" { return nd_str(mut vm,"IPv6 [$address]:$port") }
+        return nd_str(mut vm,"IPv4 $address:$port")
+    }
+    if op >= 7509 && op <= 7512 {
+        if !val_is_obj(receiver) { vm_throw_type(mut vm,"Invalid net receiver"); return SLOT_UNDEF }
+        if op == 7509 { return nd_get(mut vm,receiver,"_autoSelectFamily") }
+        if op == 7510 {
+            if !val_is_bool(a) { return nn_throw(mut vm,"ERR_INVALID_ARG_TYPE","autoSelectFamily must be a boolean") }
+            nd_set(mut vm,receiver,"_autoSelectFamily",a)
+            return SLOT_UNDEF
+        }
+        if op == 7511 { return nd_get(mut vm,receiver,"_autoSelectFamilyAttemptTimeout") }
+        let value = ops_to_number(mut vm,a) ?? -1.0
+        if !std.f64.is_finite(value) || value.floor() != value || value < 10.0 {
+            return nn_throw(mut vm,"ERR_OUT_OF_RANGE","autoSelectFamilyAttemptTimeout must be an integer >= 10")
+        }
+        nd_set(mut vm,receiver,"_autoSelectFamilyAttemptTimeout",val_num(value))
+        return SLOT_UNDEF
+    }
+    if !val_is_obj(receiver) { vm_throw_type(mut vm,"Invalid BlockList receiver"); return SLOT_UNDEF }
+    if op == 7508 { return nn_block_check(mut vm,receiver,a,b) }
+    if op == 7505 {
+        if !val_is_str(a) { return nn_throw(mut vm,"ERR_INVALID_ARG_TYPE","address must be a string") }
+        if !val_is_undef(b) && !val_is_null(b) && !val_is_str(b) { return nn_throw(mut vm,"ERR_INVALID_ARG_TYPE","type must be ipv4 or ipv6") }
+        let text = nd_text(mut vm,a)
+        let parts = nn_ip_parts(text)
+        if parts.len() == 0 || !nn_block_type(mut vm,b,parts[0u64]) { return nn_throw(mut vm,"ERR_INVALID_ARG_VALUE","Invalid IP address") }
+        return nn_block_rule(mut vm,receiver,"address",parts,parts,0u64,text)
+    }
+    if op == 7506 {
+        if !val_is_str(a) || !val_is_str(b) { return nn_throw(mut vm,"ERR_INVALID_ARG_TYPE","range bounds must be strings") }
+        if !val_is_undef(c) && !val_is_null(c) && !val_is_str(c) { return nn_throw(mut vm,"ERR_INVALID_ARG_TYPE","type must be ipv4 or ipv6") }
+        let start_text = nd_text(mut vm,a)
+        let end_text = nd_text(mut vm,b)
+        let start = nn_ip_parts(start_text)
+        let end = nn_ip_parts(end_text)
+        if start.len() == 0 || end.len() == 0 || start[0u64] != end[0u64] || !nn_block_type(mut vm,c,start[0u64]) || nn_ip_compare(start,end) > 0 {
+            return nn_throw(mut vm,"ERR_INVALID_ARG_VALUE","Invalid IP range")
+        }
+        return nn_block_rule(mut vm,receiver,"range",start,end,0u64,"$start_text-$end_text")
+    }
+    if op == 7507 {
+        if !val_is_str(a) { return nn_throw(mut vm,"ERR_INVALID_ARG_TYPE","network must be a string") }
+        if !val_is_undef(c) && !val_is_null(c) && !val_is_str(c) { return nn_throw(mut vm,"ERR_INVALID_ARG_TYPE","type must be ipv4 or ipv6") }
+        let network_text = nd_text(mut vm,a)
+        let network = nn_ip_parts(network_text)
+        let prefix = ops_to_number(mut vm,b) ?? -1.0
+        let max = if network.len() > 0 && network[0u64] == 4u64 { 32.0 } else { 128.0 }
+        if network.len() == 0 || !std.f64.is_finite(prefix) || prefix.floor() != prefix || prefix < 0.0 || prefix > max || !nn_block_type(mut vm,c,network[0u64]) {
+            return nn_throw(mut vm,"ERR_INVALID_ARG_VALUE","Invalid IP subnet")
+        }
+        return nn_block_rule(mut vm,receiver,"subnet",network,network,prefix.to_u64(),"$network_text/$prefix")
+    }
+    if op == 7513 {
+        if !val_is_str(a) { return nn_throw(mut vm,"ERR_INVALID_ARG_TYPE","address must be a string") }
+        let _ = nn_block_remove(mut vm,receiver,nd_text(mut vm,a))
+        return SLOT_UNDEF
+    }
+    if op == 7514 {
+        if !val_is_str(a) || !val_is_str(b) { return nn_throw(mut vm,"ERR_INVALID_ARG_TYPE","range bounds must be strings") }
+        let start_text = nd_text(mut vm,a)
+        let end_text = nd_text(mut vm,b)
+        let _ = nn_block_remove(mut vm,receiver,"$start_text-$end_text")
+        return SLOT_UNDEF
+    }
+    if op == 7515 {
+        if !val_is_str(a) { return nn_throw(mut vm,"ERR_INVALID_ARG_TYPE","network must be a string") }
+        let prefix = ops_to_number(mut vm,b) ?? -1.0
+        let network_text = nd_text(mut vm,a)
+        let _ = nn_block_remove(mut vm,receiver,"$network_text/$prefix")
+        return SLOT_UNDEF
+    }
+    SLOT_UNDEF
+}
+

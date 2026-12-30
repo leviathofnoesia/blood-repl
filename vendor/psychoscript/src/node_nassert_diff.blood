@@ -1,0 +1,188 @@
+namespace ps
+
+// The Myers frontier stores x for each reachable diagonal. Only diagonals of
+// the current parity are needed, so row d has d + 1 entries.
+priv fn na_previous(trace: Vec<u64>, d: u64, i: u64) -> bool {
+    if i == 0 { return true }
+    if i == d { return false }
+    let offset = (d-1u64)*d/2u64
+    trace[offset+i-1u64] < trace[offset+i]
+}
+
+priv fn na_diff(mut vm: Vm, a: Vec<Slot>, b: Vec<Slot>) -> Vec<(i32,u64)> needs { std.sys.Clock } {
+    let trace: Vec<u64> = []
+    let edits: Vec<(i32,u64)> = []
+    let n = a.len()
+    let m = b.len()
+    let d = 0u64
+    let done = false
+    while !done && d <= n + m {
+        if d > 2048 {
+            // A large edit distance makes the full trace quadratic. Continue
+            // with a linear-space longest common subsequence instead.
+            na_long_diff(mut vm,a,0u64,n,b,0u64,m,mut edits)
+            return edits
+        }
+        for i in 0u64..(d+1u64) {
+            if !vm_budget_point(mut vm,trace.len()) { return edits }
+            let x = 0u64
+            if d != 0 {
+                let offset = (d-1u64)*d/2u64
+                x = if na_previous(trace,d,i) { trace[offset+i] } else { trace[offset+i-1u64]+1u64 }
+            }
+            let y = (x+d)-2u64*i
+            while x < n && y < m && ops_strict_eq(vm,a[x],b[y]) { x += 1u64; y += 1u64 }
+            trace.push(x)
+            if x >= n && y >= m { done = true; break }
+        }
+        if !done { d += 1u64 }
+    }
+    let x = n
+    let y = m
+    while d != 0 {
+        let i = (x+d-y)/2u64
+        let add = na_previous(trace,d,i)
+        let offset = (d-1u64)*d/2u64
+        let px = if add { trace[offset+i] } else { trace[offset+i-1u64] }
+        let end = if add { px } else { px+1u64 }
+        while x > end && y > 0 { x -= 1u64; y -= 1u64; edits.push((0i32,x)) }
+        if add { y -= 1u64; edits.push((1i32,y)) }
+        else { x -= 1u64; edits.push((-1i32,x)) }
+        d -= 1u64
+    }
+    while x > 0 && y > 0 { x -= 1u64; y -= 1u64; edits.push((0i32,x)) }
+    edits
+}
+
+priv fn na_lcs_row(mut vm: Vm, a: Vec<Slot>, start: u64, end: u64, b: Vec<Slot>, lo: u64, hi: u64, backwards: bool) -> Vec<u64> needs { std.sys.Clock } {
+    let width = hi-lo
+    let row = Vec.filled<u64>(width+1u64,0u64)
+    for i in 0u64..(end-start) {
+        if !vm_budget_point(mut vm,i) { break }
+        let left = if backwards { a[end-1u64-i] } else { a[start+i] }
+        let diagonal = 0u64
+        for j in 0u64..width {
+            if !vm_budget_point(mut vm,j) { return row }
+            let right = if backwards { b[hi-1u64-j] } else { b[lo+j] }
+            let old = row[j+1u64]
+            if ops_strict_eq(vm,left,right) { row[j+1u64] = diagonal+1u64 }
+            else if row[j] > old { row[j+1u64] = row[j] }
+            diagonal = old
+        }
+    }
+    row
+}
+
+// Append the edit script in reverse, just as in the Myers backtrack.
+priv fn na_long_diff(mut vm: Vm, a: Vec<Slot>, start: u64, end: u64, b: Vec<Slot>, lo: u64, hi: u64, mut edits: Vec<(i32,u64)>) needs { std.sys.Clock } {
+    if vm.has_fatal || vm.has_exception { return }
+    if hi == lo {
+        let i = end
+        while i > start { i -= 1u64; edits.push((-1i32,i)) }
+        return
+    }
+    if end-start <= 1 {
+        let found = hi
+        if end != start {
+            for i in lo..hi {
+                if ops_strict_eq(vm,a[start],b[i]) { found = i; break }
+            }
+        }
+        let j = hi
+        while j > lo {
+            j -= 1u64
+            if j == found { edits.push((0i32,start)) } else { edits.push((1i32,j)) }
+        }
+        if found == hi && end != start { edits.push((-1i32,start)) }
+        return
+    }
+    let mid = start+(end-start)/2u64
+    let split = na_lcs_split(mut vm,a,start,mid,end,b,lo,hi)
+    na_long_diff(mut vm,a,mid,end,b,split,hi,mut edits)
+    na_long_diff(mut vm,a,start,mid,b,lo,split,mut edits)
+}
+
+priv fn na_lcs_split(mut vm: Vm, a: Vec<Slot>, start: u64, mid: u64, end: u64, b: Vec<Slot>, lo: u64, hi: u64) -> u64 needs { std.sys.Clock } {
+    let left = na_lcs_row(mut vm,a,start,mid,b,lo,hi,false)
+    let right = na_lcs_row(mut vm,a,mid,end,b,lo,hi,true)
+    let best = 0u64
+    let split = lo
+    for j in lo..(hi+1u64) {
+        let length = left[j-lo]+right[hi-j]
+        if length > best { best = length; split = j }
+    }
+    split
+}
+
+priv fn na_diff_values(mut vm: Vm, a: Slot) -> Vec<Slot> needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    let values: Vec<Slot> = []
+    let n = na_array_len(mut vm,a)
+    for i in 0u64..n {
+        if !vm_budget_point(mut vm,i) || vm.has_exception { break }
+        values.push(nd_get(mut vm,a,"$i"))
+    }
+    values
+}
+
+priv fn na_diff_array(mut vm: Vm, left: Slot, right: Slot) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    let a = na_diff_values(mut vm,left)
+    let b = na_diff_values(mut vm,right)
+    let edits = na_diff(mut vm,a,b)
+    let result = bi_core_new_array(mut vm)
+    vm.stack.push(val_obj(result))
+    let i = edits.len()
+    while i != 0 {
+        i -= 1u64
+        let (action,index) = edits[i]
+        let pair = bi_core_new_array(mut vm)
+        bi_core_array_push(mut vm,result,val_obj(pair))
+        bi_core_array_push(mut vm,pair,val_int(action))
+        let value = if action == 1 { b[index] } else { a[index] }
+        bi_core_array_push(mut vm,pair,value)
+    }
+    val_obj(result)
+}
+
+priv fn na_line_keys(mut vm: Vm, lines: Vec<str>) -> Vec<Slot> needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    let keys: Vec<Slot> = []
+    for line in lines {
+        let text = nd_str(mut vm,line)
+        if line.ends_with(",") {
+            keys.push(nd_invoke(mut vm,text,"slice",[val_int(0i32),val_int(-1i32)]))
+        } else { keys.push(text) }
+    }
+    keys
+}
+
+priv fn na_render_diff(mut vm: Vm, x: Vec<str>, y: Vec<str>) -> str needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    let a = na_line_keys(mut vm,x)
+    let b = na_line_keys(mut vm,y)
+    let edits = na_diff(mut vm,a,b)
+    let i = edits.len()
+    let text = ""
+    let skipped = false
+    let dots = false
+    while i > 0 {
+        i -= 1u64
+        let (action,index) = edits[i]
+        if action == 0 && edits.len() > 30 {
+            let start = if i > 2 { i-2u64 } else { 0u64 }
+            let near = for j in start..(i+3u64) {
+                if j < edits.len() && edits[j].0 != 0 { break true }
+            } else { false }
+            if !near {
+                if !dots { text.push("...\n") }
+                dots = true
+                skipped = true
+                continue
+            }
+        }
+        dots = false
+        if action == 1 { text.push("- "); text.push(y[index]) }
+        else if action == -1 { text.push("+ "); text.push(x[index]) }
+        else { text.push("  "); text.push(x[index]) }
+        text.push("\n")
+    }
+    let note = if skipped { " ... Lines skipped" } else { "" }
+    "\n+ actual - expected$note\n\n$text"
+}

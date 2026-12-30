@@ -1,0 +1,79 @@
+namespace ps
+
+// Inline a Map update only while both method lookups still resolve to
+// ordinary native methods. Accessors, custom prototypes and shadowing bail.
+priv fn native_method(vm: Vm, id: u32, key: u32, kind: u32, op: u64) -> bool {
+    let .Some(p) = obj_get_own(vm.heap, id, key, false) else { return false }
+    if (p.flags & PROP_ACCESSOR) != 0 || !val_is_obj(p.val) { return false }
+    let fnid = val_as_id(p.val)
+    if vm.heap.objs[fnid].kind != KIND_NATIVE { return false }
+    let at = vm.heap.objs[fnid].payload
+    !vm.heap.natives[at].is_host && vm.heap.natives[at].native_id == kind && vm.heap.natives[at].data == op.to_i64()
+}
+
+// Count periodic keys into an existing map. Resolve the complete key domain
+// before writing anything. Preserve addition order, including NaN and -0.
+priv fn histogram_loop(mut vm: Vm, base: u64, code: u64, start: u64, end: u64, index: u32, bound: u32, first: u64, total: u64) -> bool needs { std.sys.Clock } {
+    let text = end - start == 17
+    if !text && end - start != 15 { return false }
+    let at = end - 12u64
+    if text && (vm.code_flat[start].op != OP_STR || vm.code_flat[at-2u64].op != OP_ADD) { return false }
+    let read = vm.code_flat[if text { start+1u64 } else { start }]
+    let rem = vm.code_flat[if text { start+2u64 } else { start+1u64 }]
+    let tmp = vm.code_flat[at-1u64]
+    if read.op != OP_GET_LOCAL || read.a != index || rem.op != OP_MOD_I || rem.a < 1 || rem.a > 256 ||
+        tmp.op != OP_SET_LOCAL || tmp.a == index || tmp.a == bound { return false }
+    let map = vm.code_flat[at]
+    let set = vm.code_flat[at+1u64]
+    let get = vm.code_flat[at+4u64]
+    let fallback = vm.code_flat[at+8u64]
+    let step = vm.code_flat[at+9u64]
+    if map.op != OP_GET_LOCAL || map.a == tmp.a || set.op != OP_GET_METHOD || get.op != OP_GET_METHOD ||
+        vm.code_flat[at+3u64].op != OP_GET_LOCAL || vm.code_flat[at+3u64].a != map.a ||
+        vm.code_flat[at+6u64].op != OP_CALL || vm.code_flat[at+6u64].a != 1 ||
+        vm.code_flat[at+7u64].op != OP_JUMP_IF_TRUE_KEEP || code + vm.code_flat[at+7u64].a.to_u64() != at+9u64 ||
+        fallback.op != OP_INT || (step.op != OP_ADD_I && step.op != OP_SUB_I) ||
+        vm.code_flat[at+10u64].op != OP_CALL || vm.code_flat[at+10u64].a != 2 || vm.code_flat[at+11u64].op != OP_POP { return false }
+    for i in [2u64,5u64] {
+        if vm.code_flat[at+i].op != OP_GET_LOCAL || vm.code_flat[at+i].a != tmp.a { return false }
+    }
+    let target = vm.stack[base+map.a.to_u64()]
+    let .Some(mp) = bi_col_map_payload(target, vm) else { return false }
+    let id = val_as_id(target)
+    let proto = vm.protos.map_proto
+    if vm.heap.objs[id].proto != proto.to_i32() || vm.heap.objs[id].props.len() != 0 ||
+        !native_method(vm, proto, set.a, BI_MAP_PROTO, BI_MP_SET) ||
+        !native_method(vm, proto, get.a, BI_MAP_PROTO, BI_MP_GET) { return false }
+    let width = rem.a.to_u64()
+    if total < width { return false }
+    let prefix = if text { vm.program.const_strs[vm.code_flat[start].a] } else { ATOM_EMPTY }
+    if text && str_len_utf16(vm.strs, prefix) > 64 { return false }
+    let slots: Vec<u64> = []
+    for i in 0..width {
+        let key = if text { val_str(str_concat_str_i64(mut vm.strs, prefix, i.to_i64())) } else { val_num(i.to_f64()) }
+        let hash = bi_col_key_hash(vm, key)
+        let pos = bi_col_omap_find_fast(vm, mp.to_u64(), hash, key)
+        if pos < 0 { return false }
+        let entry = vm.heap.maps[mp].entries[pos.to_u64()].val
+        if !val_is_num(entry) { return false }
+        slots.push(pos.to_u64())
+    }
+    let delta = if step.op == OP_ADD_I { step.a.to_i32().to_f64() } else { -step.a.to_i32().to_f64() }
+    let zero = fallback.a.to_i32().to_f64()
+    let k = first % width
+    for i in 0..total {
+        let slot = slots[k]
+        let v = val_as_num(vm.heap.maps[mp].entries[slot].val)
+        let x = if v == 0.0f64 || std.f64.is_nan(v) { zero } else { v }
+        vm.heap.maps[mp].entries[slot].val = val_num(x + delta)
+        k += 1u64
+        if k == width { k = 0u64 }
+        if (i & 8191u64) == 8191u64 && !vm_check_limits(mut vm, 0u64) { return true }
+    }
+    let last = slots[(first+total-1u64) % width]
+    vm.stack[base+tmp.a.to_u64()] = vm.heap.maps[mp].entries[last].key
+    vm.stack[base+index.to_u64()] = val_num((first+total).to_f64())
+    vm.fused_iters += total
+    vm.strs.sole_grow_id = STR_NO_GROW
+    true
+}

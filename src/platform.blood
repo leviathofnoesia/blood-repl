@@ -1,0 +1,30 @@
+namespace blood_repl
+
+/// The linker reserves a zeroed block shared by callbacks on arbitrary Windows threads.
+priv fn process_state() -> u64 needs { Win } { own_proc(c"br_state") }
+
+priv fn ip_kind(text: str) -> u32 needs { Win } {
+    if text.contains("\x00") { return 0 }
+    let wide = std.sys.utf8_to_utf16_nul(text)
+    let bytes = Vec.filled<u8>(16u64,0u8)
+    if Win.parse_ip(2i32,wide,mut bytes) == 1 { return 4 }
+    if Win.parse_ip(23i32,wide,mut bytes) == 1 { return 6 }
+    0
+}
+
+priv fn provider_hash(index: u32, keyed: u32, key: [u8], data: [u8], mut out: [u8]) -> u32 needs { Win } {
+    if key.len() > 0xffffffffu64 || data.len() > 0xffffffffu64 { return 0 }
+    let name = match index {
+        0 => "SHA1", 1 => "SHA256", 2 => "SHA384", 3 => "SHA512", _ => return 0
+    }
+    let provider = 0u64
+    if Win.open_hash(mut provider,std.sys.utf8_to_utf16_nul(name),0u64,if keyed != 0 { 8u32 } else { 0u32 }) < 0 { return 0 }
+    defer { let _ = Win.close_hash(provider,0u32) }
+    let n = 0u32
+    let count = 0u32
+    if Win.digest_len(provider,std.sys.utf8_to_utf16_nul("HashDigestLength"),mut n,4u32,mut count,0u32) < 0 || n.to_u64() > out.len() { return 0 }
+    let secret: Option<[u8]> = if keyed != 0 { .Some(key) } else { .None }
+    let size = if keyed != 0 { key.len().to_u32() } else { 0u32 }
+    if Win.hash_bytes(provider,secret,size,data,data.len().to_u32(),mut out,n) < 0 { return 0 }
+    n
+}

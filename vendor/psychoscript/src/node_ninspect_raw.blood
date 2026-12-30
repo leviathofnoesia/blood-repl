@@ -1,0 +1,150 @@
+namespace ps
+
+priv fn ni_raw(mut vm: Vm, mut ctx: NiContext, v: Slot, level: u64, typed_parent: bool) -> str needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    let id = val_as_id(v)
+    let kind = ops_obj_kind(vm,id)
+    let payload = vm.heap.objs[id.to_u64()].payload.to_u64()
+    let name = ni_constructor(mut vm,ctx,v,level)
+    if vm.has_exception || vm.has_fatal { return "" }
+    let tag = ni_tag(mut vm,v,name,ctx.hidden)
+    let deep = !ctx.unlimited && level.to_f64() > ctx.depth
+    let view = kind == KIND_TYPED_VIEW && vm.heap.typed_views[payload].elem_kind == ELEM_DATA_VIEW
+    let typed = kind == KIND_TYPED_VIEW && !view && vm.heap.typed_views[payload].elem_kind != ELEM_ARRAY_BUFFER
+    let array = kind == KIND_ARRAY || typed || (kind == KIND_ARGUMENTS && (name != "Object" || tag != ""))
+    let collection = kind == KIND_MAP || kind == KIND_SET
+    let boxed_str = kind == KIND_BOXED_PRIM && val_is_str(ops_boxed_inner(vm,id))
+    let keys = ni_extra_keys(mut vm,v,ctx.hidden,array || boxed_str,typed || boxed_str || (kind == KIND_ARRAY && !ctx.hidden))
+    let base = ""
+    let open = "{"
+    let close = "}"
+    let n = 0u64
+    let buffer = false
+    let weak = false
+    let weak_ref = false
+    if array {
+        n = ni_limit(mut vm,v,"length")
+        close = "]"
+        if kind == KIND_ARGUMENTS { open = "[Arguments] [" }
+        else {
+            open = "["
+            if typed || name != "Array" || tag != "" {
+                let fallback = if typed { "TypedArray" } else { "Array" }
+                let prefix = ni_prefix(name,tag,fallback,.Some(n))
+                open = "$prefix["
+            }
+            if n == 0 && keys.len() == 0 && !(typed && ctx.hidden) { return "$open]" }
+        }
+    } else if collection {
+        n = ni_limit(mut vm,v,"size")
+        let prefix = ni_prefix(name,tag,if kind == KIND_MAP { "Map" } else { "Set" },.Some(n))
+        open = "$prefix{"
+        if n == 0 && keys.len() == 0 { return "$open}" }
+    } else if kind == KIND_ITER && (vm.heap.iters[payload].kind == ITER_MAP || vm.heap.iters[payload].kind == ITER_SET) {
+        open = if tag == "" { "[Iterator] {" } else { "[$tag] {" }
+    } else if ops_is_callable(vm,v) {
+        base = ni_function(mut vm,ctx,v,name,tag)
+        if ctx.hidden { keys = ni_without(vm,keys,["length","name","prototype"]) }
+        if keys.len() == 0 { return ni_style(mut vm,ctx,base,"special") }
+    } else if kind == KIND_REGEXP {
+        base = ni_proto_text(mut vm,"RegExp",v)
+        let prefix = ni_prefix(name,tag,"RegExp",.None)
+        if prefix != "RegExp " { base = "$prefix$base" }
+        keys = ni_without(vm,keys,["lastIndex"])
+        if keys.len() == 0 || deep { return ni_style(mut vm,ctx,base,"regexp") }
+    } else if kind == KIND_DATE {
+        let ms = nd_invoke(mut vm,v,"getTime",[])
+        if val_is_num(ms) && val_as_num(ms) != val_as_num(ms) { base = "Invalid Date" }
+        else {
+            let formatted = nd_invoke(mut vm,v,"toISOString",[])
+            base = nd_text(mut vm,formatted)
+        }
+        let prefix = ni_prefix(name,tag,"Date",.None)
+        if prefix != "Date " { base = "$prefix$base" }
+        if keys.len() == 0 { return ni_style(mut vm,ctx,base,"date") }
+    } else if kind == KIND_ERROR {
+        base = ni_error(mut vm,ctx,v,name,mut keys)
+        if keys.len() == 0 { return base }
+    } else if kind == KIND_STORAGE || tag == "SharedArrayBuffer" {
+        let prefix = ni_prefix(name,tag,if tag == "SharedArrayBuffer" { "SharedArrayBuffer" } else { "ArrayBuffer" },.None)
+        if typed_parent && keys.len() == 0 {
+            let size = nd_get(mut vm,v,"byteLength")
+            let text = ni_scalar(mut vm,size,false)
+            let label = ni_style(mut vm,ctx,text,"number")
+            return "$prefix{ byteLength: $label }"
+        }
+        buffer = !typed_parent
+        open = "$prefix{"
+        keys = ni_prepend(mut vm,keys,["byteLength"])
+    } else if view {
+        let prefix = ni_prefix(name,tag,"DataView",.None)
+        open = "$prefix{"
+        keys = ni_prepend(mut vm,keys,["byteLength","byteOffset","buffer"])
+    } else if kind == KIND_WEAKSET || kind == KIND_WEAKMAP {
+        let prefix = ni_prefix(name,tag,if kind == KIND_WEAKSET { "WeakSet" } else { "WeakMap" },.None)
+        open = "$prefix{"
+        weak = true
+    } else if name == "WeakRef" {
+        let ctor = nd_global(mut vm,"WeakRef")
+        weak_ref = ops_is_callable(vm,ctor) && (ops_instanceof(mut vm,v,ctor) ?? false)
+        let prefix = ni_prefix(name,tag,"WeakRef",.None)
+        open = "$prefix{"
+        if !weak_ref && keys.len() == 0 { return "$open}" }
+    } else if kind == KIND_BOXED_PRIM {
+        let p = nd_invoke(mut vm,v,"valueOf",[])
+        let typ = ops_typeof(mut vm,p)
+        let label = str_get_utf8(vm.strs,typ)
+        let title = if val_is_str(p) { "String" } else if val_is_num(p) { "Number" } else if val_is_bool(p) { "Boolean" }
+            else if val_is_big(p) { "Bigint" } else if val_is_sym(p) { "Symbol" } else { "Object" }
+        base = "[$title"
+        if title != name { base.push(if name == "" { " (null prototype)" } else { " ($name)" }) }
+        base.push(": ")
+        base.push(ni_primitive(mut vm,ctx,p,true))
+        base.push("]")
+        if tag != "" && tag != name { base.push(" [$tag]") }
+        if keys.len() == 0 { return ni_style(mut vm,ctx,base,label) }
+    } else {
+        if name != "Object" || tag != "" {
+            let prefix = ni_prefix(name,tag,"Object",.None)
+            open = "$prefix{"
+        }
+        if keys.len() == 0 { return "$open}" }
+    }
+    if deep {
+        let prefix = ni_prefix(name,tag,if kind == KIND_ARRAY { "Array" } else { "Object" },.None)
+        let label = prefix[0u64..(prefix.len()-1u64)].clone()
+        return ni_style(mut vm,ctx,if name == "" { label } else { "[$label]" },"special")
+    }
+    let next = level+1u64
+    ctx.current = next
+    ctx.seen.push(id)
+    let out: Vec<str> = []
+    if typed { ni_typed(mut vm,mut ctx,v,n,next,mut out) }
+    else if array { ni_array(mut vm,mut ctx,v,n,next,mut out) }
+    else if collection { ni_collection(mut vm,mut ctx,v,n,next,kind == KIND_MAP,mut out) }
+    else if buffer { out.push(ni_buffer(mut vm,ctx,v)) }
+    else if weak { out.push(ni_style(mut vm,ctx,"<items unknown>","special")) }
+    else if weak_ref {
+        ctx.indent += 2u64
+        let inner = nd_invoke(mut vm,v,"deref",[])
+        out.push(ni_value(mut vm,mut ctx,inner,next,false))
+        ctx.indent -= 2u64
+    }
+    let index = out.len()
+    for k in keys {
+        if !vm_budget_point(mut vm,out.len()) || vm.has_exception || vm.has_fatal { break }
+        out.push(ni_property(mut vm,mut ctx,v,next,k,if array { 2u8 } else { 0u8 }))
+    }
+    if ctx.refs.lookup(id) is .Some(number) {
+        let refname = ni_style(mut vm,ctx,"<ref *$number>","special")
+        if ctx.compact.raw == SLOT_TRUE.raw { open = "$refname $open" }
+        else if base == "" { base = refname }
+        else { base = "$refname $base" }
+    }
+    let seen_len = ctx.seen.len()
+    ctx.seen.truncate(seen_len-1u64)
+    if vm.has_exception || vm.has_fatal { return "" }
+    if ops_truthy(vm,ctx.sorted) && (!array || keys.len() > 1) {
+        ni_sort(mut vm,ctx.sorted,mut out,if array { index } else { 0u64 })
+    }
+    ni_reduce(mut vm,ctx,out,base,open,close,array,next,v)
+}

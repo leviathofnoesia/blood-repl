@@ -1,0 +1,172 @@
+namespace ps
+
+/// Enumerate properties once in prototype order. A filtered own property
+/// still shadows an inherited property with the same key.
+priv fn nadd_names(mut vm: Vm, value: Slot, packet: Slot) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    let own = nadd_num(vm,packet,2u64) == 1
+    let filter = nadd_num(vm,packet,3u64)
+    let numeric = nadd_num(vm,packet,4u64) == 0
+    let array = bi_core_new_array(mut vm)
+    vm.stack.push(val_obj(array))
+    let set_ctor = nd_global(mut vm,"Set")
+    let seen = nd_new(mut vm,set_ctor,[])
+    let obj = value
+    while val_is_obj(obj) && !vm.has_exception && !vm.has_fatal {
+        let .Some(keys) = bi_core_own_keys_vec(mut vm,obj,true,true) else { return SLOT_UNDEF }
+        for k in keys {
+            let key = if k.is_sym { val_sym(k.key) } else { val_str(k.key) }
+            let found = nd_invoke(mut vm,seen,"has",[key])
+            if ops_truthy(vm,found) { continue }
+            let _ = nd_invoke(mut vm,seen,"add",[key])
+            if k.is_sym && (filter & 16u64) != 0 || !k.is_sym && (filter & 8u64) != 0 { continue }
+            let .Some(desc) = bi_core_own_desc(mut vm,obj,k.key,k.is_sym) else { continue }
+            let writable = nadd_field(mut vm,desc,"writable")
+            let setter = nadd_field(mut vm,desc,"set")
+            let enumerable = nadd_field(mut vm,desc,"enumerable")
+            let configurable = nadd_field(mut vm,desc,"configurable")
+            if (filter & 1u64) != 0 && !ops_truthy(vm,writable) && !ops_truthy(vm,setter) { continue }
+            if (filter & 2u64) != 0 && !ops_truthy(vm,enumerable) { continue }
+            if (filter & 4u64) != 0 && !ops_truthy(vm,configurable) { continue }
+            if numeric && !k.is_sym && str_parse_array_index(vm.strs,k.key) is .Some(idx) {
+                bi_core_array_push(mut vm,array,val_u32(idx))
+            } else { bi_core_array_push(mut vm,array,key) }
+        }
+        if own { break }
+        obj = bi_core_proto_slot(vm,val_as_id(obj))
+    }
+    val_obj(array)
+}
+
+priv fn nadd_define(mut vm: Vm, handles: u32, packet: Slot, target: Slot, key: Slot) needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    let flags = nadd_num(vm,packet,2u64)
+    let desc = nd_obj(mut vm)
+    nd_set(mut vm,desc,"enumerable",val_bool((flags & 2u64) != 0))
+    nd_set(mut vm,desc,"configurable",val_bool((flags & 4u64) != 0))
+    let first = nadd_take(mut vm,handles,packet,9u64)
+    if nadd_num(vm,packet,3u64) != 0 {
+        let second = nadd_take(mut vm,handles,packet,10u64)
+        nd_set(mut vm,desc,"get",first)
+        nd_set(mut vm,desc,"set",second)
+    } else {
+        nd_set(mut vm,desc,"value",first)
+        nd_set(mut vm,desc,"writable",val_bool((flags & 1u64) != 0))
+    }
+    let _ = bi_core_define_property(mut vm,[target,key,desc])
+}
+
+priv fn nadd_list(mut vm: Vm, handles: u32, packet: Slot) -> Vec<Slot> {
+    let args: Vec<Slot> = []
+    let length = bi_core_array_len(vm,val_as_id(packet))
+    for i in 9u64..length {
+        args.push(nadd_take(mut vm,handles,packet,i))
+    }
+    args
+}
+
+priv fn nadd_global_call(mut vm: Vm, name: str, value: Slot) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    let f = nd_global(mut vm,name)
+    nd_call(mut vm,f,SLOT_UNDEF,[value])
+}
+
+priv fn nadd_operation(mut vm: Vm, state: Slot, handles: u32, r: Slot, op: u64) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    let a = nadd_take(mut vm,handles,r,6u64)
+    let b = nadd_take(mut vm,handles,r,7u64)
+    let n = nadd_at(vm,r,2u64)
+    if op == 1 { return ops_get_elem(mut vm,a,b) ?? SLOT_UNDEF }
+    if op == 2 {
+        let v = nadd_take(mut vm,handles,r,8u64)
+        let _ = ops_set_elem(mut vm,a,b,v)
+    } else if op == 3 || op == 4 {
+        let .Some(key) = ops_to_prop_key(mut vm,b) else { return SLOT_UNDEF }
+        if op == 4 { return nadd_flag(bi_core_has_own(vm,a,key.key,key.is_sym)) }
+        return nadd_flag(val_is_obj(a) && ops_has_key(vm,val_as_id(a),key.key,key.is_sym))
+    } else if op == 5 {
+        return nadd_flag(ops_del_elem(mut vm,a,b) ?? false)
+    } else if op == 6 {
+        return nadd_names(mut vm,a,r)
+    } else if op == 7 {
+        nadd_define(mut vm,handles,r,a,b)
+    } else if op == 8 || op == 9 {
+        let args = nadd_list(mut vm,handles,r)
+        if op == 8 { return nd_call(mut vm,b,a,args) }
+        return nd_new(mut vm,b,args)
+    } else if op == 10 {
+        return nadd_flag(ops_instanceof(mut vm,a,b) ?? false)
+    } else if op == 11 || op == 12 {
+        return nadd_function(mut vm,r)
+    } else if op == 13 {
+        if val_as_num(n) == 0.0 { return val_bool(ops_truthy(vm,a)) }
+        if val_as_num(n) == 1.0 { return nadd_global_call(mut vm,"Number",a) }
+        if val_as_num(n) == 3.0 { return nadd_global_call(mut vm,"String",a) }
+        if val_is_nullish(a) {
+            vm_throw_type(mut vm,"Cannot convert undefined or null to object")
+            return SLOT_UNDEF
+        }
+        return bi_core_object_construct(mut vm,[a])
+    } else if op == 14 {
+        return nadd_flag(ops_strict_eq(vm,a,b))
+    } else if op == 15 {
+        let _ = bi_core_set_proto_of(mut vm,[a,b])
+    } else if op == 16 || op == 17 {
+        let obj = nd_global(mut vm,"Object")
+        let _ = nd_invoke(mut vm,obj,if op == 16 { "freeze" } else { "seal" },[a])
+    } else if op == 18 || op == 19 {
+        return nadd_deferred(mut vm,state,r,op,a)
+    } else if op == 20 {
+        return eval_text(mut vm,a)
+    } else if op == 21 {
+        let date = nd_global(mut vm,"Date")
+        return nd_new(mut vm,date,[n])
+    } else if op == 27 {
+        let values = nadd_list(mut vm,handles,r)
+        let size = values.len() / 2u64
+        let obj = bi_core_object_create(mut vm,[if val_is_nullish(a) { SLOT_NULL } else { a }])
+        vm.stack.push(obj)
+        for i in 0u64..size {
+            if !ops_set_elem(mut vm,obj,values[i],values[size+i]) { break }
+        }
+        return obj
+    } else if op == 28 {
+        let _ = dynamic_api(mut vm,29u64,[val_num(1.0),a])
+    } else if op == 23 || op == 24 || op == 31 || op == 32 || op == 69 || op == 72 {
+        return nadd_memory(mut vm,r,op,a)
+    } else if op == 33 {
+        vm_throw(mut vm,a)
+    } else if op == 64 {
+        return nd_obj(mut vm)
+    } else if op == 65 {
+        let array = nd_global(mut vm,"Array")
+        return nd_new(mut vm,array,[n])
+    } else if op == 66 {
+        return nadd_global_call(mut vm,"Symbol",a)
+    } else if op == 67 {
+        let symbol = nd_global(mut vm,"Symbol")
+        let text = nadd_at(vm,r,5u64)
+        return nd_invoke(mut vm,symbol,"for",[text])
+    } else if op == 68 {
+        let kind = match nadd_num(vm,r,2u64) {
+            1u64 => "TypeError", 2u64 => "RangeError", 3u64 => "SyntaxError", _ => "Error"
+        }
+        let cls = nd_global(mut vm,kind)
+        let e = nd_new(mut vm,cls,[b])
+        if !val_is_nullish(a) { nd_set(mut vm,e,"code",a) }
+        return e
+    } else if op == 70 {
+        return nd_get(mut vm,a,"length")
+    } else if op == 71 {
+        let obj = bi_core_object_construct(mut vm,[a])
+        return if val_is_obj(obj) { bi_core_proto_slot(vm,val_as_id(obj)) } else { SLOT_UNDEF }
+    } else if op == 80 {
+        return val_obj(vm.global_obj)
+    } else if op == 81 {
+        let f = nd_func(mut vm,"report",2704u64,1u8)
+        nadd_later(mut vm,f,a)
+    } else if op == 83 {
+        return val_num(ops_to_number(mut vm,a) ?? 0.0)
+    } else if op == 87 {
+        nadd_store(mut vm,handles,val_as_num(n).to_u64(),a)
+    } else {
+        return nadd_managed(mut vm,state,r,op,a,b)
+    }
+    SLOT_UNDEF
+}

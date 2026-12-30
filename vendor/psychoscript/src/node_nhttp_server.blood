@@ -1,0 +1,104 @@
+namespace ps
+
+priv fn nhttp_server(mut vm: Vm, config: Slot, opts: Slot, callback: Slot) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    let options = opts
+    let fn_arg = callback
+    if ops_is_callable(vm,options) { fn_arg = options; options = SLOT_UNDEF }
+    if !ops_truthy(vm,options) { options = nd_obj(mut vm) }
+    let server = nhttp_instance(mut vm,config,"Server","base",options)
+    if vm.has_exception { return SLOT_UNDEF }
+    if ops_truthy(vm,fn_arg) { nhttp_on(mut vm,server,false,"request",fn_arg) }
+    let state = nd_get(mut vm,config,"state")
+    let owner = nd_obj(mut vm)
+    nd_set(mut vm,owner,"server",server)
+    nd_set(mut vm,owner,"state",state)
+    let accept = nd_closure(mut vm,"",4411u64,1u8,owner)
+    let event = if nhttp_flag(mut vm,config,"tls") { "secureConnection" } else { "connection" }
+    nhttp_on(mut vm,server,false,event,accept)
+    server
+}
+
+priv fn nhttp_event(mut vm: Vm, env: Slot, op: u64, a: Slot) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    if op == 4411 {
+        let state = nd_get(mut vm,env,"state")
+        let server = nd_get(mut vm,env,"server")
+        let client = nd_obj(mut vm)
+        nd_set(mut vm,client,"server",server)
+        nd_set(mut vm,client,"socket",a)
+        let fail = nd_closure(mut vm,"",4412u64,1u8,client)
+        let deliver = nd_closure(mut vm,"",4413u64,1u8,env)
+        nhttp_on(mut vm,a,false,"error",fail)
+        nhttp_listen(mut vm,state,a,false,deliver,fail,false)
+        return SLOT_UNDEF
+    }
+    if op == 4412 {
+        let server = nd_get(mut vm,env,"server")
+        let socket = nd_get(mut vm,env,"socket")
+        let handled = nhttp_emit(mut vm,server,"clientError",[a,socket])
+        if !ops_truthy(vm,handled) { let _ = nd_invoke(mut vm,socket,"destroy",[]) }
+        return SLOT_UNDEF
+    }
+    if op == 4413 {
+        let server = nd_get(mut vm,env,"server")
+        let state = nd_get(mut vm,env,"state")
+        let constructor = nd_get(mut vm,state,"ServerResponse")
+        let response = nd_new(mut vm,constructor,[a])
+        return nhttp_emit(mut vm,server,"request",[a,response])
+    }
+    if op == 4414 {
+        let socket = nd_get(mut vm,env,"socket")
+        let data = nd_get(mut vm,env,"data")
+        let cb = nd_get(mut vm,env,"cb")
+        return nd_invoke(mut vm,socket,"write",[data,cb])
+    }
+    if op == 4415 { return nd_invoke(mut vm,env,"destroy",[a]) }
+    if op == 4416 { return nhttp_emit(mut vm,env,"close",[]) }
+    if op == 4417 {
+        nd_set(mut vm,env,"res",a)
+        return nhttp_emit(mut vm,env,"response",[a])
+    }
+    let opts = nd_get(mut vm,env,"_opts")
+    let signal = nd_get(mut vm,opts,"signal")
+    let abort = nd_internal(mut vm,"abortError")
+    let error = nd_call(mut vm,abort,SLOT_UNDEF,[signal])
+    nd_invoke(mut vm,env,"destroy",[error])
+}
+
+priv fn nhttp_finish(mut vm: Vm, outgoing: Slot, state: Slot, op: u64, args: Vec<Slot>) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    let a = bi_core_arg(args,0u64)
+    if op == 4433 {
+        let text = bi_core_arg(args,1u64)
+        let headers = bi_core_arg(args,2u64)
+        if val_is_null(text) || (val_is_obj(text) && !ops_is_callable(vm,text)) { headers = text; text = SLOT_NULL }
+        let need = nd_internal(mut vm,"need")
+        let key = nd_str(mut vm,"statusCode")
+        let _ = nd_invoke(mut vm,need,"int",[a,key,val_num(100.0),val_num(999.0)])
+        if vm.has_exception { return SLOT_UNDEF }
+        nd_set(mut vm,outgoing,"statusCode",a)
+        nd_set(mut vm,outgoing,"statusMessage",text)
+        if ops_truthy(vm,headers) { let _ = nd_invoke(mut vm,outgoing,"setHeaders",[headers]) }
+        return outgoing
+    }
+    if op == 4434 {
+        let code = nhttp_text(mut vm,outgoing,"statusCode")
+        let message = nd_get(mut vm,outgoing,"statusMessage")
+        if !ops_truthy(vm,message) {
+            let codes = nd_get(mut vm,state,"STATUS_CODES")
+            message = nd_get(mut vm,codes,code)
+        }
+        let label = if ops_truthy(vm,message) { nd_text(mut vm,message) } else { "unknown" }
+        let req = nd_get(mut vm,outgoing,"req")
+        let head = nhttp_text(mut vm,req,"method") == "HEAD" || code == "204" || code == "304"
+        let line = nd_str(mut vm,"HTTP/1.1 $code $label")
+        let data = nd_invoke(mut vm,outgoing,"_encode",[line,val_bool(head)])
+        let socket = nd_get(mut vm,outgoing,"socket")
+        let _ = nd_invoke(mut vm,socket,"end",[data,a])
+        return SLOT_UNDEF
+    }
+    if op == 4435 {
+        let _ = nhttp_emit(mut vm,outgoing,"abort",[])
+        let _ = nd_invoke(mut vm,outgoing,"destroy",[])
+        return SLOT_UNDEF
+    }
+    nhttp_send(mut vm,outgoing,state,a)
+}

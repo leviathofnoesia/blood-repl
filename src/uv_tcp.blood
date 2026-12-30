@@ -1,0 +1,318 @@
+namespace blood_repl
+
+// libuv TCP handles. The socket is at 272 and a delayed bind error at 280.
+
+priv fn attach(l: u64, file: u64) -> bool needs { std.Unsafe, Win } { Win.new_port(file,load64(l + L_PORT),0u64,0u32) != 0 }
+/// Gives a TCP handle its socket and hooks it to the loop.
+priv fn adopt_socket(h: u64, s: u64, family: i32) -> i32 needs { std.Unsafe, Win, Sock } {
+    set_nonblocking(s)
+    // A socket from another process or library may already report to another port.
+    if !attach(load64(h + U_LOOP),s) { mark(h,EMULATED,true) } else if Win.skip_port(s,3u8) != 0 { mark(h,SKIP,true) }
+    store64(h + 272u64,s)
+    storei(h + S_FAMILY,family)
+    let p = h + S_OPTIONS
+    if (load32(p) & 1u32) != 0 { let _ = set_int(s,6i32,1i32,1i32) }
+    if (load32(p) & 2u32) != 0 { return keep_alive(s,1i32,load32(p + 4u64),load32(p + 8u64),load32(p + 12u64)) }
+    0
+}
+priv fn need_socket(h: u64, family: i32) -> i32 needs { std.Unsafe, Win, Sock } {
+    if load64(h + 272u64) != 0 { return 0 }
+    let s = new_socket(family,1i32)
+    if s == 0 { return sock_status() }
+    adopt_socket(h,s,family)
+}
+priv fn init_tcp(l: u64, h: u64, flags: u32) -> i32 needs { std.Unsafe, Win, Sock } {
+    let family = (flags & 255u32).to_i32()
+    if (family != 0 && family != 2 && family != 23) || flags > 255 { return -4071 }
+    setup_stream(l,h,12u32,320u64)
+    if family == 0 { 0i32 } else { need_socket(h,family) }
+}
+@export("uv_tcp_init") pub fn uv_tcp_init(l: u64, h: u64) -> i32 { provide { std.Unsafe } { provide { Win, Uv, Sock } {
+init_tcp(l,h,0u32)
+} } }
+@export("uv_tcp_init_ex") pub fn uv_tcp_init_ex(l: u64, h: u64, flags: u32) -> i32 { provide { std.Unsafe } { provide { Win, Uv, Sock } {
+init_tcp(l,h,flags)
+} } }
+@export("uv_tcp_open") pub fn uv_tcp_open(h: u64, s: u64) -> i32 { provide { std.Unsafe } { provide { Win, Uv, Sock } {
+if load64(h + 272u64) != 0 { return -4082 }
+start_sockets()
+let name = alloc(32u64)
+let size = alloc(8u64)
+storei(size,28i32)
+let bound = Sock.local_name(s,name,size) == 0
+let family = if bound { family_of(name) } else { 2i32 }
+storei(size,28i32)
+let linked = Sock.peer_name(s,name,size) == 0
+free_mem(name)
+free_mem(size)
+let status = adopt_socket(h,s,family)
+if status != 0 { return status }
+if bound { mark(h,BOUND,true) }
+if linked { mark(h,READABLE | WRITABLE | CONNECTED,true) }
+0i32
+} } }
+@export("uv_tcp_bind") pub fn uv_tcp_bind(h: u64, name: u64, flags: u32) -> i32 { provide { std.Unsafe } { provide { Win, Uv, Sock } {
+let family = family_of(name)
+if has(h,CLOSING) || (family != 2 && family != 23) { return -4071 }
+if (flags & 2u32) != 0 { return -4049 }
+if (flags & 1u32) != 0 && family != 23 { return -4071 }
+let status = need_socket(h,family)
+if status != 0 { return status }
+if family == 23 { let _ = set_int(load64(h + 272u64),41i32,27i32,if (flags & 1u32) != 0 { 1i32 } else { 0i32 }) }
+if Sock.bind(load64(h + 272u64),name,name_size(family)) != 0 { let code = Sock.wsa_error()
+if code != 10048 { return sys_error(code.to_u32()) }
+storei(h + 280u64,-4091i32) }
+mark(h,BOUND,true)
+0i32
+} } }
+@export("uv_tcp_nodelay") pub fn uv_tcp_nodelay(h: u64, on: i32) -> i32 { provide { std.Unsafe } { provide { Win, Uv, Sock } {
+if load64(h + 272u64) != 0 { return if set_int(load64(h + 272u64),6i32,1i32,on) == 0 { 0i32 } else { sock_status() } }
+store32(h + S_OPTIONS,(load32(h + S_OPTIONS) & 0xfffffffeu32) | (if on != 0 { 1u32 } else { 0u32 }))
+0i32
+} } }
+priv fn keep_alive(s: u64, on: i32, idle: u32, every: u32, count: u32) -> i32 needs { std.Unsafe, Win, Sock } {
+    if set_int(s,0xffffi32,8i32,on) != 0 { return sock_status() }
+    if on == 0 { return 0 }
+    if idle == 0 || every == 0 || count == 0 { return -4071 }
+    if set_int(s,6i32,3i32,idle.to_i32()) != 0 || set_int(s,6i32,17i32,every.to_i32()) != 0 || set_int(s,6i32,16i32,count.to_i32()) != 0 { return sock_status() }
+    0
+}
+priv fn want_keep_alive(h: u64, on: i32, idle: u32, every: u32, count: u32) -> i32 needs { std.Unsafe, Win, Sock } {
+    let p = h + S_OPTIONS
+    if load64(h + 272u64) != 0 { return keep_alive(load64(h + 272u64),on,idle,every,count) }
+    store32(p,(load32(p) & 0xfffffffdu32) | (if on != 0 { 2u32 } else { 0u32 }))
+    store32(p + 4u64,idle)
+    store32(p + 8u64,every)
+    store32(p + 12u64,count)
+    0
+}
+@export("uv_tcp_keepalive") pub fn uv_tcp_keepalive(h: u64, on: i32, delay: u32) -> i32 { provide { std.Unsafe } { provide { Win, Uv, Sock } {
+want_keep_alive(h,on,delay,1u32,10u32)
+} } }
+@export("uv_tcp_keepalive_ex") pub fn uv_tcp_keepalive_ex(h: u64, on: i32, idle: u32, every: u32, count: u32) -> i32 { provide { std.Unsafe } { provide { Win, Uv, Sock } {
+want_keep_alive(h,on,idle,every,count)
+} } }
+@export("uv_tcp_simultaneous_accepts") pub fn uv_tcp_simultaneous_accepts(h: u64, _on: i32) -> i32 { provide { std.Unsafe } { provide { Win, Uv, Sock } {
+if has(h,CONNECTED) { -4071i32 } else { 0i32 }
+} } }
+priv fn socket_name(s: u64, name: u64, size: u64, peer: bool) -> i32 needs { Sock } {
+    if s == 0 { return -4083 }
+    let result = if peer { Sock.peer_name(s,name,size) } else { Sock.local_name(s,name,size) }
+    if result == 0 { 0i32 } else { sock_status() }
+}
+@export("uv_tcp_getsockname") pub fn uv_tcp_getsockname(h: u64, name: u64, size: u64) -> i32 { provide { std.Unsafe } { provide { Win, Uv, Sock } {
+if loadi(h + 280u64) != 0 { loadi(h + 280u64) } else { socket_name(load64(h + 272u64),name,size,false) }
+} } }
+@export("uv_tcp_getpeername") pub fn uv_tcp_getpeername(h: u64, name: u64, size: u64) -> i32 { provide { std.Unsafe } { provide { Win, Uv, Sock } {
+if loadi(h + 280u64) != 0 { loadi(h + 280u64) } else { socket_name(load64(h + 272u64),name,size,true) }
+} } }
+
+@export("uv_tcp_connect") pub fn uv_tcp_connect(req: u64, h: u64, name: u64, callback: u64) -> i32 { provide { std.Unsafe } { provide { Win, Uv, Sock } {
+if has(h,CLOSING) || has(h,CONNECTED) { return -4071 }
+connect_tcp(req,h,name,callback)
+} } }
+priv fn connect_tcp(req: u64, h: u64, name: u64, callback: u64) -> i32 needs { std.Unsafe, Win, Uv, Sock } {
+    let family = family_of(name)
+    if family != 2 && family != 23 { return -4071 }
+    if loadi(h + 280u64) != 0 { return loadi(h + 280u64) }
+    let status = need_socket(h,family)
+    if status != 0 { return status }
+    let s = load64(h + 272u64)
+    if !has(h,BOUND) {
+        let bound = bind_any(s,family)
+        if bound != 0 { return bound }
+        mark(h,BOUND,true)
+    }
+    // Windows cannot connect to the wildcard address, so use loopback as libuv does.
+    let to = alloc(32u64)
+    let _ = Win.copy(to,name,name_size(family).to_u64())
+    if family == 2 && load32(to + 4u64) == 0 { store32(to + 4u64,16777343u32) }
+    if family == 23 && load64(to + 8u64) == 0 && load64(to + 16u64) == 0 { store8(to + 23u64,1u8) }
+    let call = extension(s,0x4660ddf325a207b9u64,0x3e06748ce576e98eu64)
+    let l = load64(h + U_LOOP)
+    let o = new_op(OP_CONNECT,l,h,req)
+    setup_req(req,2u32)
+    store64(req + 112u64,callback)
+    store64(req + 120u64,h)
+    // Without this a refused loopback connection takes two seconds of retries.
+    if load8(to + 4u64) == 127 || (family == 23 && load64(to + 8u64) == 0 && load64(to + 16u64) == 0x0100000000000000) {
+        let quick = alloc(16u64)
+        store8(quick + 2u64,254u8)
+        let _ = Sock.control(s,0x98000011u32,quick,4u32,0u64,0u32,quick + 8u64,0u64,0u64)
+        free_mem(quick)
+    }
+    let sent = alloc(8u64)
+    arm(h,o)
+    let code = if call == 0 { 10045u32 } else if Uv.connect(call,s,to,name_size(family),0u64,0u32,sent,o) != 0 { 0u32 } else { Sock.wsa_error().to_u32() }
+    free_mem(sent)
+    free_mem(to)
+    if code != 0 && code != 997 { end_op(o)
+return sys_error(code) }
+    launched(h,o,code)
+    count_req(l,true)
+    0
+}
+priv fn finish_connect(o: u64) needs { std.Unsafe, Win, Uv, Sock } {
+    let h = load64(o + O_HANDLE)
+    let req = load64(o + O_REQ)
+    let status = op_status(o)
+    let file = load64(o + O_A)
+    count_req(load64(h + U_LOOP),false)
+    if has(h,CLOSING) {
+        if file != 0 { let _ = Win.close_handle(file) }
+        status = -4081
+    } else if status == 0 {
+        if is_tcp(h) { let _ = Sock.set_option(load64(h + 272u64),0xffffi32,0x7010i32,0u64,0i32) }
+        else { status = adopt_pipe(h,file) }
+        if status == 0 { mark(h,READABLE | WRITABLE | CONNECTED,true) }
+    }
+    end_op(o)
+    if load64(req + 112u64) != 0 { Uv.status(load64(req + 112u64),req,status) }
+}
+
+priv const SHARED_LISTENER: u32 = 131072u32
+priv fn listen_tcp(h: u64, backlog: i32, callback: u64) -> i32 needs { std.Unsafe, Win, Uv, Sock } {
+    if has(h,LISTENING) { store64(h + S_ON_CONNECT,callback) }
+    if has(h,READING) { return -4069 }
+    if loadi(h + 280u64) != 0 { return loadi(h + 280u64) }
+    let status = need_socket(h,2i32)
+    if status != 0 { return status }
+    if !has(h,BOUND) {
+        let bound = bind_any(load64(h + 272u64),loadi(h + S_FAMILY))
+        if bound != 0 { return bound }
+        mark(h,BOUND,true)
+    }
+    if !has(h,SHARED_LISTENER) && Sock.listen(load64(h + 272u64),backlog) != 0 { return sock_status() }
+    let first = !has(h,LISTENING)
+    mark(h,LISTENING,true)
+    store64(h + S_ON_CONNECT,callback)
+    start_handle(h)
+    if first { queue_accept(h) }
+    0
+}
+priv fn queue_accept(h: u64) needs { std.Unsafe, Win, Uv, Sock } {
+    let l = load64(h + U_LOOP)
+    let s = load64(h + 272u64)
+    let o = new_op(OP_ACCEPT,l,h,0u64)
+    if o == 0 { return }
+    store64(h + S_LISTEN_OP,o)
+    let next = new_socket(loadi(h + S_FAMILY),1i32)
+    let names = alloc(128u64)
+    store64(o + O_A,next)
+    store64(o + O_B,names)
+    let call = extension(s,0x11cfcbacb5367df1u64,0x92a1485f8000ca95u64)
+    // AcceptEx wants each address buffer 16 bytes larger than the longest address.
+    arm(h,o)
+    launched(h,o,if call == 0 { 10045u32 } else if Uv.accept(call,s,next,names,0u32,44u32,44u32,names + 96u64,o) != 0 { 0u32 } else { Sock.wsa_error().to_u32() })
+}
+priv fn finish_accept(o: u64) needs { std.Unsafe, Win, Uv, Sock } {
+    let h = load64(o + O_HANDLE)
+    let status = op_status(o)
+    let s = load64(o + O_A)
+    store64(h + S_LISTEN_OP,0u64)
+    free_mem(load64(o + O_B))
+    end_op(o)
+    if has(h,CLOSING) || status != 0 {
+        if s != 0xffffffffffffffffu64 { let _ = Sock.close(s) }
+        if has(h,CLOSING) { return }
+        // A client that left before it was accepted is not a server error.
+        if status != -4077 && status != -4079 { Uv.status(load64(h + S_ON_CONNECT),h,status) }
+        if !has(h,CLOSING) && (status == -4077 || status == -4079) { queue_accept(h) }
+        return
+    }
+    let listener = alloc(8u64)
+    store64(listener,load64(h + 272u64))
+    let _ = Sock.set_option(s,0xffffi32,0x700bi32,listener,8i32)
+    free_mem(listener)
+    push_waiting(h,s)
+    queue_accept(h)
+    Uv.status(load64(h + S_ON_CONNECT),h,0i32)
+}
+priv fn accept_tcp(server: u64, client: u64) -> i32 needs { std.Unsafe, Win, Sock } {
+    let s = pop_waiting(server)
+    if s == 0 { return -4088 }
+    let status = adopt_socket(client,s,loadi(server + S_FAMILY))
+    if status != 0 { let _ = Sock.close(s)
+return status }
+    mark(client,READABLE | WRITABLE | CONNECTED | BOUND,true)
+    0
+}
+priv fn close_tcp(h: u64) needs { std.Unsafe, Win, Sock } {
+    let s = load64(h + 272u64)
+    // A transferred listener can still have a live duplicate. Closing its
+    // pending AcceptEx socket releases this handle independently of that copy.
+    let pending = load64(h + S_LISTEN_OP)
+    if pending != 0 {
+        let incoming = load64(pending + O_A)
+        store64(pending + O_A,0xffffffffffffffffu64)
+        if incoming != 0xffffffffffffffffu64 { let _ = Sock.close(incoming) }
+    }
+    if s != 0 { let _ = Sock.close(s) }
+    store64(h + 272u64,0u64)
+    while load64(h + S_WAITING) != 0 { let _ = Sock.close(pop_waiting(h)) }
+}
+@export("uv_tcp_close_reset") pub fn uv_tcp_close_reset(h: u64, callback: u64) -> i32 { provide { std.Unsafe } { provide { Win, Uv, Sock } {
+if has(h,CLOSING) { return -4071 }
+if has(h,SHUTTING) { return -4071 }
+let p = alloc(8u64)
+store16(p,1u16)
+let _ = Sock.set_option(load64(h + 272u64),0xffffi32,128i32,p,4i32)
+free_mem(p)
+close_handle(h,callback)
+0i32
+} } }
+@export("uv_socketpair") pub fn uv_socketpair(kind: i32, protocol: i32, out: u64, flags0: i32, flags1: i32) -> i32 { provide { std.Unsafe } { provide { Win, Uv, Sock } {
+socket_pair(kind,protocol,out,flags0,flags1)
+} } }
+/// Connects two loopback sockets to each other.
+priv fn socket_pair(kind: i32, protocol: i32, out: u64, first: i32, second: i32) -> i32 needs { std.Unsafe, Win, Sock } {
+    if kind != 1 || (protocol != 0 && protocol != 6) { return -4071 }
+    let server = new_socket(2i32,1i32)
+    let a = Sock.socket(2i32,1i32,0i32,0u64,0u32,if (first & 64i32) != 0 { 129u32 } else { 128u32 })
+    let name = alloc(32u64)
+    let size = alloc(8u64)
+    store16(name,2u16)
+    store32(name + 4u64,16777343u32)
+    storei(size,16i32)
+    let ok = Sock.bind(server,name,16i32) == 0 && Sock.local_name(server,name,size) == 0 && Sock.listen(server,1i32) == 0 && Sock.connect(a,name,16i32) == 0
+    let b = if ok { Sock.accept(server,0u64,0u64) } else { 0u64 }
+    let status = if ok && b != 0xffffffffffffffffu64 { 0i32 } else { sock_status() }
+    free_mem(name)
+    free_mem(size)
+    let _ = Sock.close(server)
+    if status != 0 { let _ = Sock.close(a)
+return status }
+    if (first & 64i32) != 0 { set_nonblocking(a) }
+    if (second & 64i32) != 0 { set_nonblocking(b) }
+    let _ = Win.handle_info(b,1u32,0u32)
+    store64(out,a)
+    store64(out + 8u64,b)
+    0
+}
+priv fn buffer_option(h: u64, value: u64, option: i32) -> i32 needs { std.Unsafe, Win, Sock } {
+    if value == 0 { return -4071 }
+    let kind = load32(h + U_TYPE)
+    if kind != 12 && kind != 15 { return -4049 }
+    let s = load64(h + if kind == 12 { 272u64 } else { 112u64 })
+    if s == 0 { return -4083 }
+    if loadi(value) != 0 { return if set_int(s,0xffffi32,option,loadi(value)) == 0 { 0i32 } else { sock_status() } }
+    let size = alloc(8u64)
+    storei(size,4i32)
+    let result = Sock.get_option(s,0xffffi32,option,value,size)
+    free_mem(size)
+    if result == 0 { 0i32 } else { sock_status() }
+}
+@export("uv_send_buffer_size") pub fn uv_send_buffer_size(h: u64, value: u64) -> i32 { provide { std.Unsafe } { provide { Win, Uv, Sock } {
+buffer_option(h,value,0x1001i32)
+} } }
+@export("uv_recv_buffer_size") pub fn uv_recv_buffer_size(h: u64, value: u64) -> i32 { provide { std.Unsafe } { provide { Win, Uv, Sock } {
+buffer_option(h,value,0x1002i32)
+} } }
+@export("uv_fileno") pub fn uv_fileno(h: u64, out: u64) -> i32 { provide { std.Unsafe } { provide { Win, Uv, Sock } {
+let kind = load32(h + U_TYPE)
+if kind != 12 && kind != 7 && kind != 14 && kind != 15 && kind != 8 { return -4071 }
+let file = if kind == 15 { load64(h + 112u64) } else if kind == 8 { load64(h + 104u64) } else { os_handle(h) }
+if has(h,CLOSING) || file == 0 { return -4083 }
+store64(out,file)
+0i32
+} } }

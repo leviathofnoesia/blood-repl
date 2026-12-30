@@ -1,0 +1,176 @@
+namespace ps
+
+priv fn nfdir_watch_module(mut vm: Vm) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    let lib = nd_obj(mut vm)
+    nd_method(mut vm,lib,"watch",4100u64,3u8)
+    nd_method(mut vm,lib,"iterate",4101u64,1u8)
+    nd_method(mut vm,lib,"watchFile",4102u64,3u8)
+    nd_method(mut vm,lib,"unwatchFile",4103u64,2u8)
+    let events = nd_load(mut vm,"events")
+    let base = nd_get(mut vm,events,"prototype")
+    for desc in [("FSWatcher",4104u64,"close"),("StatWatcher",4110u64,"stop")] {
+        let cls = nd_ctor(mut vm,desc.0,desc.1,1u8)
+        let proto = nd_obj(mut vm)
+        if val_is_obj(base) { vm.heap.objs[val_as_id(proto)].proto = val_as_id(base).to_i32() }
+        nd_hide(mut vm,cls,"prototype",proto)
+        nd_hide(mut vm,proto,"constructor",cls)
+        bi_core_method(mut vm,val_as_id(proto),desc.2,BI_GLOBAL_FN,desc.1.to_i64() + 1i64,0u8)
+        bi_core_method(mut vm,val_as_id(proto),"ref",BI_GLOBAL_FN,desc.1.to_i64() + 2i64,0u8)
+        bi_core_method(mut vm,val_as_id(proto),"unref",BI_GLOBAL_FN,desc.1.to_i64() + 3i64,0u8)
+        if desc.1 == 4104 { nd_set(mut vm,lib,desc.0,cls) } else { nd_hide(mut vm,lib,desc.0,cls) }
+    }
+    let map = nd_global(mut vm,"Map")
+    let files = nd_new(mut vm,map,[])
+    nd_hide(mut vm,lib,"files",files)
+    lib
+}
+
+priv fn nfdir_watch_call(mut vm: Vm, op: u64, receiver: Slot, args: Vec<Slot>, ctor: bool) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    let a = bi_core_arg(args,0u64)
+    let b = bi_core_arg(args,1u64)
+    let c = bi_core_arg(args,2u64)
+    if op == 4101 || op >= 4120 { return nfdir_iter_call(mut vm,op,receiver,a,b) }
+    if op == 4102 || op == 4103 { return nfdir_watch_file(mut vm,a,b,c,op == 4103) }
+    if op >= 4110 { return nfdir_stat_call(mut vm,op,receiver,a,b) }
+    if op == 4100 { return nfdir_watch(mut vm,a,b,c) }
+    if op == 4104 {
+        if !ctor { vm_throw_type(mut vm,"Class constructor FSWatcher cannot be invoked without 'new'"); return SLOT_UNDEF }
+        return nfdir_watch_open(mut vm,a,b)
+    }
+    if op == 4108 { return nfdir_watch_event(mut vm,args) }
+    let w = if op == 4109 { nd_env(vm) } else { receiver }
+    let id = nd_get(mut vm,w,"_id")
+    if ops_truthy(vm,id) {
+        let socket = nd_load(mut vm,"internal/socket")
+        let api = nd_get(mut vm,socket,"loop")
+        if op == 4105 || op == 4109 {
+            let _ = nd_invoke(mut vm,api,"close",[id])
+            nd_set(mut vm,w,"_id",val_num(0.0))
+        } else {
+            let set = nd_str(mut vm,"set")
+            let key = nd_str(mut vm,"ref")
+            let _ = nd_invoke(mut vm,api,"call",[set,id,key,val_num(if op == 4106 { 1.0 } else { 0.0 })])
+        }
+    }
+    if op == 4106 || op == 4107 { w } else { SLOT_UNDEF }
+}
+
+priv fn nfdir_listener(mut vm: Vm, signal: Slot, handler: Slot, remove: bool) needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    let name = nd_str(mut vm,"abort")
+    if remove {
+        let _ = nd_invoke(mut vm,signal,"removeEventListener",[name,handler])
+    } else {
+        let opts = nd_obj(mut vm)
+        nd_set(mut vm,opts,"once",SLOT_TRUE)
+        let _ = nd_invoke(mut vm,signal,"addEventListener",[name,handler,opts])
+    }
+}
+priv fn nfdir_watcher(mut vm: Vm, kind: str, path: Slot, opts: Slot) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    let w = nfdir_instance(mut vm,"internal/fs_watch",kind)
+    let em = nd_load(mut vm,"events")
+    let _ = nd_call(mut vm,em,w,[])
+    nd_hide(mut vm,w,"_path",path)
+    nd_hide(mut vm,w,"_o",opts)
+    w
+}
+priv fn nfdir_watch(mut vm: Vm, path: Slot, options: Slot, callback: Slot) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    let opts = if val_is_str(options) || val_is_nullish(options) || ops_is_callable(vm,options) { nfdir_options(mut vm,if val_is_str(options) { options } else { SLOT_UNDEF }) } else { options }
+    let listener = if ops_is_callable(vm,options) { options } else { callback }
+    let recursive = nd_get(mut vm,opts,"recursive")
+    if !val_is_undef(recursive) { nfdir_validate(mut vm,"bool",recursive,"options.recursive") }
+    let signal = nd_get(mut vm,opts,"signal")
+    nfdir_validate(mut vm,"signal",signal,"options.signal")
+    if vm.has_exception { return SLOT_UNDEF }
+    let w = nfdir_watch_open(mut vm,path,opts)
+    if vm.has_exception { return SLOT_UNDEF }
+    if ops_truthy(vm,listener) {
+        let change = nd_str(mut vm,"change")
+        let _ = nd_invoke(mut vm,w,"on",[change,listener])
+    }
+    if ops_truthy(vm,signal) {
+        let cb = nd_closure(mut vm,"",4109u64,0u8,w)
+        if nfdir_bool(mut vm,signal,"aborted") {
+            let tick = nd_internal(mut vm,"nextTick")
+            let _ = nd_call(mut vm,tick,SLOT_UNDEF,[cb])
+        } else { nfdir_listener(mut vm,signal,cb,false) }
+    }
+    w
+}
+priv fn nfdir_watch_open(mut vm: Vm, input: Slot, options: Slot) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    let path = nfdir_path(mut vm,input,"filename")
+    if vm.has_exception { return SLOT_UNDEF }
+    let opts = if val_is_nullish(options) { nd_obj(mut vm) } else { options }
+    let w = nfdir_watcher(mut vm,"FSWatcher",path,opts)
+    let socket = nd_load(mut vm,"internal/socket")
+    let api = nd_get(mut vm,socket,"loop")
+    let watch = nd_str(mut vm,"watch")
+    let cb = nd_closure(mut vm,"",4108u64,5u8,w)
+    let result = nd_invoke(mut vm,api,"open",[val_num(4.0),val_num(0.0),cb])
+    let id = nd_invoke(mut vm,socket,"checked",[result,watch])
+    if vm.has_exception { return SLOT_UNDEF }
+    nd_set(mut vm,w,"_id",id)
+    let flags = if nfdir_bool(mut vm,opts,"recursive") { 4.0 } else { 0.0 }
+    let r = nd_invoke(mut vm,api,"call",[watch,id,path,val_num(flags)])
+    let failed = nd_internal(mut vm,"failed")
+    let bad = nd_call(mut vm,failed,SLOT_UNDEF,[r])
+    if ops_truthy(vm,bad) {
+        let _ = nd_invoke(mut vm,w,"close",[])
+        let system = nd_internal(mut vm,"systemError")
+        let err = nd_call(mut vm,system,SLOT_UNDEF,[r,watch,path])
+        nd_set(mut vm,err,"filename",path)
+        vm_throw(mut vm,err)
+        return SLOT_UNDEF
+    }
+    let persistent = nd_get(mut vm,opts,"persistent")
+    if ops_strict_eq(vm,persistent,SLOT_FALSE) { let _ = nd_invoke(mut vm,w,"unref",[]) }
+    w
+}
+
+priv fn nfdir_ignored(mut vm: Vm, ignore: Slot, name: Slot) -> bool needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    let multiple = bi_arr_is_array(vm,ignore)
+    let n = if multiple { bi_core_array_len(vm,val_as_id(ignore)) } else { 1u64 }
+    for i in 0u64..n {
+        let g = if multiple { bi_core_array_get(vm,val_as_id(ignore),i) } else { ignore }
+        let hit = if ops_is_callable(vm,g) { nd_call(mut vm,g,SLOT_UNDEF,[name]) }
+            else if val_is_obj(g) && vm_obj_kind(vm,val_as_id(g)) == KIND_REGEXP { nd_invoke(mut vm,g,"test",[name]) }
+            else {
+                let path = nd_load(mut vm,"path")
+                nd_invoke(mut vm,path,"matchesGlob",[name,g])
+            }
+        if vm.has_exception || ops_truthy(vm,hit) { return true }
+    }
+    false
+}
+priv fn nfdir_watch_event(mut vm: Vm, args: Vec<Slot>) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    let w = nd_env(vm)
+    let t = bi_core_arg(args,0u64)
+    let status = bi_core_arg(args,1u64)
+    let events = bi_core_arg(args,3u64)
+    let name = bi_core_arg(args,4u64)
+    if ops_strict_eq(vm,t,val_num(6.0)) {
+        let close = nd_str(mut vm,"close")
+        return nd_invoke(mut vm,w,"emit",[close])
+    }
+    if !ops_strict_eq(vm,t,val_num(9.0)) || !nfdir_bool(mut vm,w,"_id") { return SLOT_UNDEF }
+    if val_is_num(status) && val_as_num(status) < 0.0 {
+        let _ = nd_invoke(mut vm,w,"close",[])
+        let socket = nd_load(mut vm,"internal/socket")
+        let path = nd_get(mut vm,w,"_path")
+        let syscall = nd_str(mut vm,"watch")
+        let err = nd_invoke(mut vm,socket,"error",[status,syscall,path])
+        let event = nd_str(mut vm,"error")
+        return nd_invoke(mut vm,w,"emit",[event,err])
+    }
+    let opts = nd_get(mut vm,w,"_o")
+    let ignore = nd_get(mut vm,opts,"ignore")
+    if ops_truthy(vm,name) && ops_truthy(vm,ignore) && nfdir_ignored(mut vm,ignore,name) { return SLOT_UNDEF }
+    let change = nd_str(mut vm,"change")
+    let kind = if val_is_num(events) && (val_as_num(events).to_u32() & 1u32) != 0 { nd_str(mut vm,"rename") } else { change }
+    let enc = nd_get(mut vm,opts,"encoding")
+    let filename = if val_is_nullish(name) { SLOT_NULL }
+        else if val_is_str(enc) && nd_text(mut vm,enc) == "buffer" {
+            let buffer = nd_global(mut vm,"Buffer")
+            nd_invoke(mut vm,buffer,"from",[name])
+        } else { name }
+    nd_invoke(mut vm,w,"emit",[change,kind,filename])
+}

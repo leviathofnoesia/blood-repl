@@ -1,0 +1,187 @@
+namespace ps
+
+priv const NFS_HANDLE_NAMES: [str; 21] = [
+    "getAsyncId","appendFile","chmod","chown","datasync","sync","stat","truncate","utimes",
+    "read","readv","write","writev","readFile","writeFile","readLines","createReadStream",
+    "createWriteStream","readableWebStream","close","asyncDispose"
+]
+priv const NFS_HANDLE_ARITY: [u8; 21] = [0,2,1,2,0,0,1,0,2,4,2,4,2,1,2,1,1,1,0,0,0]
+
+priv fn nfs_class(mut vm: Vm) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    let emitter = nd_load(mut vm,"events")
+    let base = nd_get(mut vm,emitter,"prototype")
+    if vm.has_exception || !val_is_obj(base) { return SLOT_UNDEF }
+    let cls = nd_ctor(mut vm,"FileHandle",2320u64,1u8)
+    let proto = nd_obj(mut vm)
+    vm.heap.objs[val_as_id(cls).to_u64()].proto = val_as_id(emitter).to_i32()
+    vm.heap.objs[val_as_id(proto).to_u64()].proto = val_as_id(base).to_i32()
+    nd_hide(mut vm,cls,"prototype",proto)
+    nd_hide(mut vm,proto,"constructor",cls)
+    bi_core_getter(mut vm,val_as_id(proto),"fd",BI_GLOBAL_FN,2321i64,0u32,0i64)
+    for i in 0u64..NFS_HANDLE_NAMES.len() {
+        let n = NFS_HANDLE_NAMES[i].clone()
+        let f = nd_func(mut vm,n,2322u64+i,NFS_HANDLE_ARITY[i])
+        if n == "asyncDispose" { bi_core_def_sym(mut vm,val_as_id(proto),14u32,f,PROP_HIDDEN) }
+        else { nd_hide(mut vm,proto,n,f) }
+    }
+    cls
+}
+
+priv fn nfs_handle_class(mut vm: Vm) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    let p = nd_load(mut vm,"fs/promises")
+    nd_get(mut vm,p,"FileHandle")
+}
+
+priv fn nfs_handle(mut vm: Vm, fd: Slot) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    let cls = nfs_handle_class(mut vm)
+    let proto = nd_get(mut vm,cls,"prototype")
+    if vm.has_exception || !val_is_obj(proto) { return SLOT_UNDEF }
+    let h = nd_obj(mut vm)
+    vm.heap.objs[val_as_id(h).to_u64()].proto = val_as_id(proto).to_i32()
+    let emitter = nd_load(mut vm,"events")
+    let init = nd_get(mut vm,emitter,"init")
+    let _ = nd_call(mut vm,init,h,[])
+    nd_hide(mut vm,h,"_fd",fd)
+    nd_hide(mut vm,h,"_locked",SLOT_FALSE)
+    h
+}
+
+priv fn nfs_is_handle(mut vm: Vm, h: Slot) -> bool needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    if !val_is_obj(h) { return false }
+    let cls = nfs_handle_class(mut vm)
+    ops_instanceof(mut vm,h,cls) ?? false
+}
+
+priv fn nfs_handle_op(mut vm: Vm, op: u64, h: Slot, args: Vec<Slot>) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    let fd = nd_get(mut vm,h,"_fd")
+    if op <= 2322 { return fd }
+    let closed = !val_is_num(fd) || val_as_num(fd) < 0.0
+    let first = bi_core_arg(args,0u64)
+    if op == 2342 { return nd_invoke(mut vm,h,"close",[]) }
+    if op == 2341 {
+        if closed { return nfs_settle(mut vm,SLOT_UNDEF,false) }
+        nd_hide(mut vm,h,"_fd",val_num(-1.0))
+        let f = nfs_core(mut vm)
+        let result = nd_invoke(mut vm,f,"closeSync",[fd])
+        let p = nfs_settle(mut vm,result,true)
+        return nfs_then(mut vm,p,2345u64,h)
+    }
+    if op == 2340 { return nfs_web_stream(mut vm,h,first,closed) }
+    if op >= 2337 { return nfs_stream(mut vm,h,first,op) }
+    let name = NFS_HANDLE_NAMES[op - 2322u64].clone()
+    if closed {
+        nfs_fail(mut vm,"EBADF","file closed")
+        let err = vm.exception
+        let method = nd_str(mut vm,nfs_syscall(name))
+        nd_set(mut vm,err,"errno",val_num(-4083.0))
+        nd_set(mut vm,err,"syscall",method)
+        return nfs_settle(mut vm,SLOT_UNDEF,false)
+    }
+    if op == 2323 || op == 2336 {
+        let opts = nfs_opts(mut vm,bi_core_arg(args,1u64))
+        let p = nfs_write_all(mut vm,h,first,opts)
+        if vm.has_exception { return nfs_settle(mut vm,SLOT_UNDEF,false) }
+        return p
+    }
+    let f = nfs_core(mut vm)
+    let inputs: Vec<Slot> = [fd]
+    for arg in args { inputs.push(arg) }
+    if op == 2331 { inputs = nfs_read_args(mut vm,inputs) }
+    let result = if op >= 2331 && op <= 2334 {
+        let idx = if op == 2332 { 2u64 } else if op == 2333 { 1u64 } else { op - 2331u64 }
+        nfs_io(mut vm,f,idx,inputs)
+    } else {
+        let method = nfs_syscall(name)
+        nd_invoke(mut vm,f,"${method}Sync",inputs)
+    }
+    nfs_settle(mut vm,result,true)
+}
+
+priv fn nfs_syscall(name: str) -> str {
+    match name {
+        "datasync" => "fdatasync",
+        "sync" => "fsync",
+        "chmod" => "fchmod",
+        "chown" => "fchown",
+        "stat" => "fstat",
+        "truncate" => "ftruncate",
+        "utimes" => "futimes",
+        _ => name.clone()
+    }
+}
+
+priv fn nfs_stream(mut vm: Vm, h: Slot, opts: Slot, op: u64) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    let options = nd_obj(mut vm)
+    if op == 2337 {
+        let input = nd_invoke(mut vm,h,"createReadStream",[opts])
+        nd_set(mut vm,options,"input",input)
+        nd_set(mut vm,options,"crlfDelay",val_num(std.f64.INFINITY))
+        let rl = nd_load(mut vm,"readline")
+        return nd_invoke(mut vm,rl,"createInterface",[options])
+    }
+    let _ = bi_core_object_assign(mut vm,[options,opts])
+    nd_set(mut vm,options,"fd",h)
+    let streams = nd_load(mut vm,"internal/fs_streams")
+    let stream = nd_get(mut vm,streams,if op == 2338 { "ReadStream" } else { "WriteStream" })
+    nd_new(mut vm,stream,[SLOT_UNDEF,options])
+}
+
+priv fn nfs_web_stream(mut vm: Vm, h: Slot, opts: Slot, closed: bool) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    let locked = nd_get(mut vm,h,"_locked")
+    if closed || ops_truthy(vm,locked) {
+        let status = if closed { "closed" } else { "locked" }
+        nfs_fail(mut vm,"ERR_INVALID_STATE","Invalid state: The FileHandle is $status")
+        return SLOT_UNDEF
+    }
+    let ctx = nd_obj(mut vm)
+    nd_set(mut vm,ctx,"file",h)
+    nd_set(mut vm,ctx,"opts",opts)
+    let source = nd_obj(mut vm)
+    let bytes = nd_str(mut vm,"bytes")
+    let pull = nfs_bound(mut vm,2352u64,ctx)
+    nd_set(mut vm,source,"type",bytes)
+    nd_set(mut vm,source,"pull",pull)
+    nd_set(mut vm,source,"autoAllocateChunkSize",val_num(16384.0))
+    let stream = nd_global(mut vm,"ReadableStream")
+    let out = nd_new(mut vm,stream,[source])
+    if !vm.has_exception { nd_hide(mut vm,h,"_locked",SLOT_TRUE) }
+    out
+}
+
+priv fn nfs_web_pull(mut vm: Vm, ctx: Slot, ctrl: Slot) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    let h = nd_get(mut vm,ctx,"file")
+    let req = nd_get(mut vm,ctrl,"byobRequest")
+    let view = if val_is_nullish(req) { SLOT_UNDEF } else { nd_get(mut vm,req,"view") }
+    if val_is_nullish(view) {
+        let ctor = nd_global(mut vm,"Uint8Array")
+        view = nd_new(mut vm,ctor,[val_num(16384.0)])
+    }
+    let size = nd_get(mut vm,view,"byteLength")
+    let promise = nd_invoke(mut vm,h,"read",[view,val_num(0.0),size])
+    nd_set(mut vm,ctx,"ctrl",ctrl)
+    nfs_then(mut vm,promise,2353u64,ctx)
+}
+
+priv fn nfs_web_deliver(mut vm: Vm, ctx: Slot, result: Slot) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    let h = nd_get(mut vm,ctx,"file")
+    let ctrl = nd_get(mut vm,ctx,"ctrl")
+    let n = nd_get(mut vm,result,"bytesRead")
+    let req = nd_get(mut vm,ctrl,"byobRequest")
+    if !ops_truthy(vm,n) {
+        let _ = nd_invoke(mut vm,ctrl,"close",[])
+        if !val_is_nullish(req) { let _ = nd_invoke(mut vm,req,"respond",[val_num(0.0)]) }
+        nd_hide(mut vm,h,"_locked",SLOT_FALSE)
+        let opts = nd_get(mut vm,ctx,"opts")
+        if !val_is_nullish(opts) {
+            let auto = nd_get(mut vm,opts,"autoClose")
+            if ops_truthy(vm,auto) { return nd_invoke(mut vm,h,"close",[]) }
+        }
+    } else if !val_is_nullish(req) {
+        let _ = nd_invoke(mut vm,req,"respond",[n])
+    } else {
+        let view = nd_get(mut vm,result,"buffer")
+        let bytes = nd_invoke(mut vm,view,"subarray",[val_num(0.0),n])
+        let _ = nd_invoke(mut vm,ctrl,"enqueue",[bytes])
+    }
+    SLOT_UNDEF
+}

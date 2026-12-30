@@ -1,0 +1,174 @@
+namespace ps
+
+priv fn nf_disturbed(mut vm: Vm, stream: Slot) -> bool needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    let module = nd_load(mut vm,"internal/webstreams")
+    let s = nd_invoke(mut vm,module,"state",[stream])
+    nf_flag(mut vm,s,"disturbed")
+}
+
+priv fn nf_extract(mut vm: Vm, v: Slot, headers: Slot) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    if val_is_nullish(v) { return SLOT_NULL }
+    if nf_is(mut vm,v,"ReadableStream") {
+        if nf_flag(mut vm,v,"locked") || nf_disturbed(mut vm,v) {
+            vm_throw_type(mut vm,"Response body object should not be disturbed or locked")
+            return SLOT_UNDEF
+        }
+        return nf_record(mut vm,"stream",v)
+    }
+    let data = SLOT_UNDEF
+    let mime = ""
+    if nf_is(mut vm,v,"URLSearchParams") {
+        let text = nd_text(mut vm,v)
+        let spec = nd_str(mut vm,text)
+        data = nf_buffer(mut vm,"from",[spec])
+        mime = "application/x-www-form-urlencoded;charset=UTF-8"
+    } else if nf_is(mut vm,v,"Blob") {
+        data = nf_bytes(mut vm,v)
+        mime = nf_text(mut vm,v,"type")
+    } else if nf_is(mut vm,v,"FormData") {
+        let result = nf_encode_form(mut vm,v)
+        data = result.0
+        mime = result.1
+    } else {
+        if val_is_obj(v) {
+            let iter = ops_get_prop(mut vm,v,SYM_ASYNC_ITERATOR,true) ?? SLOT_UNDEF
+            if ops_is_callable(vm,iter) {
+                let ctor = nd_global(mut vm,"ReadableStream")
+                let stream = nd_invoke(mut vm,ctor,"from",[v])
+                return nf_record(mut vm,"stream",stream)
+            }
+        }
+        data = nf_bytes(mut vm,v)
+        let buffer = nd_global(mut vm,"ArrayBuffer")
+        let view = nd_invoke(mut vm,buffer,"isView",[v])
+        if val_is_str(v) || (!ops_truthy(vm,view) && !nf_is(mut vm,v,"ArrayBuffer")) {
+            mime = "text/plain;charset=UTF-8"
+        }
+    }
+    nf_set_type(mut vm,headers,mime)
+    nf_record(mut vm,"data",data)
+}
+
+priv fn nf_used(mut vm: Vm, obj: Slot) -> bool needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    let b = nd_get(mut vm,obj,"!body")
+    if val_is_nullish(b) { return false }
+    if nf_flag(mut vm,b,"used") { return true }
+    let stream = nd_get(mut vm,b,"stream")
+    !val_is_nullish(stream) && nf_disturbed(mut vm,stream)
+}
+
+priv fn nf_stream(mut vm: Vm, obj: Slot) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    let b = nd_get(mut vm,obj,"!body")
+    if val_is_nullish(b) { return SLOT_NULL }
+    let current = nd_get(mut vm,b,"stream")
+    if !val_is_nullish(current) { return current }
+    let pull = nd_closure(mut vm,"pull",3819u64,1u8,b)
+    let source = nf_record(mut vm,"pull",pull)
+    nf_string(mut vm,source,"type","bytes")
+    let stream = nf_new(mut vm,"ReadableStream",[source])
+    nd_set(mut vm,b,"stream",stream)
+    stream
+}
+
+priv fn nf_text_stream(mut vm: Vm, obj: Slot) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    let stream = nf_stream(mut vm,obj)
+    if val_is_nullish(stream) {
+        let source = nd_obj(mut vm)
+        let start = nd_closure(mut vm,"start",3819u64,1u8,source)
+        nd_set(mut vm,source,"start",start)
+        stream = nf_new(mut vm,"ReadableStream",[source])
+    }
+    let transform = nf_new(mut vm,"TextDecoderStream",[])
+    nd_invoke(mut vm,stream,"pipeThrough",[transform])
+}
+
+priv fn nf_pull(mut vm: Vm, body: Slot, controller: Slot) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    let data = nd_get(mut vm,body,"data")
+    if !val_is_nullish(data) && nf_flag(mut vm,data,"length") {
+        let chunk = nf_new(mut vm,"Uint8Array",[data])
+        let _ = nd_invoke(mut vm,controller,"enqueue",[chunk])
+    }
+    let _ = nd_invoke(mut vm,controller,"close",[])
+    let byob = nd_get(mut vm,controller,"byobRequest")
+    if !val_is_nullish(byob) { let _ = nd_invoke(mut vm,byob,"respond",[val_num(0.0)]) }
+    SLOT_UNDEF
+}
+
+// Stream reads chain one promise at a time and release the reader on either exit.
+priv fn nf_consume(mut vm: Vm, obj: Slot) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    let b = nd_get(mut vm,obj,"!body")
+    if val_is_nullish(b) { return nf_buffer(mut vm,"alloc",[val_num(0.0)]) }
+    let stream = nf_stream(mut vm,obj)
+    if nf_used(mut vm,obj) || nf_flag(mut vm,stream,"locked") {
+        vm_throw_type(mut vm,"Body is unusable: Body has already been read")
+        return SLOT_UNDEF
+    }
+    nd_set(mut vm,b,"used",SLOT_TRUE)
+    let data = nd_get(mut vm,b,"data")
+    if !val_is_nullish(data) { return data }
+    let reader = nd_invoke(mut vm,stream,"getReader",[])
+    let env = nf_record(mut vm,"reader",reader)
+    let parts = nf_array(mut vm,[])
+    nd_set(mut vm,env,"parts",parts)
+    nf_next(mut vm,env)
+}
+
+priv fn nf_next(mut vm: Vm, env: Slot) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    let reader = nd_get(mut vm,env,"reader")
+    let p = nd_invoke(mut vm,reader,"read",[])
+    let ok = nd_closure(mut vm,"",3820u64,1u8,env)
+    let err = nd_closure(mut vm,"",3821u64,1u8,env)
+    nd_invoke(mut vm,p,"then",[ok,err])
+}
+
+priv fn nf_chunk_error(mut vm: Vm, env: Slot, err: Slot) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    let reader = nd_get(mut vm,env,"reader")
+    let _ = nd_invoke(mut vm,reader,"releaseLock",[])
+    vm_throw(mut vm,err)
+    SLOT_UNDEF
+}
+
+priv fn nf_chunk(mut vm: Vm, env: Slot, item: Slot) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    let parts = nd_get(mut vm,env,"parts")
+    let reader = nd_get(mut vm,env,"reader")
+    if nf_flag(mut vm,item,"done") {
+        let _ = nd_invoke(mut vm,reader,"releaseLock",[])
+        return nf_buffer(mut vm,"concat",[parts])
+    }
+    let chunk = nd_get(mut vm,item,"value")
+    if !nf_is(mut vm,chunk,"Uint8Array") {
+        let _ = nd_invoke(mut vm,reader,"cancel",[])
+        let _ = nd_invoke(mut vm,reader,"releaseLock",[])
+        vm_throw_type(mut vm,"Received non-Uint8Array chunk")
+        return SLOT_UNDEF
+    }
+    let _ = nd_invoke(mut vm,parts,"push",[chunk])
+    nf_next(mut vm,env)
+}
+
+priv fn nf_convert(mut vm: Vm, op: u64, obj: Slot, data: Slot) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    if op == 3822 {
+        let decoder = nf_new(mut vm,"TextDecoder",[])
+        return nd_invoke(mut vm,decoder,"decode",[data])
+    }
+    if op == 3823 {
+        let json = nd_global(mut vm,"JSON")
+        return nd_invoke(mut vm,json,"parse",[data])
+    }
+    if op == 3825 || op == 3826 {
+        let bytes = nf_new(mut vm,"Uint8Array",[data])
+        if op == 3826 { return bytes }
+        return nd_get(mut vm,bytes,"buffer")
+    }
+    let headers = nd_get(mut vm,obj,"headers")
+    let key = nd_str(mut vm,"content-type")
+    let raw = nd_invoke(mut vm,headers,"get",[key])
+    let mime = nf_default(mut vm,raw,"")
+    if op == 3824 {
+        let parts = nf_array(mut vm,[data])
+        let options = nf_record(mut vm,"type",mime)
+        return nf_new(mut vm,"Blob",[parts,options])
+    }
+    let ct = nd_text(mut vm,mime)
+    nf_parse_form(mut vm,data,ct)
+}

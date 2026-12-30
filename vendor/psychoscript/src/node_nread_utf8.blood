@@ -1,0 +1,171 @@
+namespace ps
+
+priv fn nfrl_utf8_module(mut vm: Vm, exports: Slot) needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    let events = nd_load(mut vm,"events")
+    let proto = nfrl_class(mut vm,exports,"Utf8Stream",4702u64,events)
+    let op = 4730u64
+    for key in ["fd","minLength","append","sync","fsync","mode","maxLength","contentMode","periodicFlush","writing","mkdir"] {
+        nfrl_getter(mut vm,proto,key,op,0u64)
+        op += 1u64
+    }
+    for item in [("write",4741u64,1u8),("flushSync",4742u64,0u8),("flush",4743u64,0u8),("reopen",4744u64,0u8),("end",4745u64,0u8),("destroy",4746u64,0u8)] {
+        let f = nd_func(mut vm,item.0,item.1,item.2)
+        nd_hide(mut vm,proto,item.0,f)
+    }
+    let sym = nd_global(mut vm,"Symbol")
+    let dispose = nd_get(mut vm,sym,"dispose")
+    if val_is_sym(dispose) {
+        let f = nd_func(mut vm,"[Symbol.dispose]",4747u64,0u8)
+        bi_core_def_sym(mut vm,val_as_id(proto),val_as_id(dispose),f,PROP_HIDDEN)
+    }
+}
+
+priv fn nfrl_utf8_new(mut vm: Vm, arg: Slot) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    let obj = nfrl_instance(mut vm,"Utf8Stream",false)
+    let events = nd_load(mut vm,"events")
+    let _ = nd_call(mut vm,events,obj,[])
+    let opts = nd_obj(mut vm)
+    nd_set(mut vm,opts,"minLength",val_num(0.0))
+    nd_set(mut vm,opts,"append",SLOT_TRUE)
+    let _ = bi_core_object_assign(mut vm,[opts,arg])
+    let file = nfrl_option(mut vm,opts,"dest",SLOT_NULL)
+    let fd = nd_get(mut vm,opts,"fd")
+    if val_is_nullish(fd) {
+        let f = nfs_core(mut vm)
+        let append = nfrl_flag(mut vm,opts,"append")
+        let flags = nd_str(mut vm,if append { "a" } else { "w" })
+        let mode = nd_get(mut vm,opts,"mode")
+        fd = nd_invoke(mut vm,f,"openSync",[file,flags,mode])
+        if vm.has_exception { return SLOT_UNDEF }
+    }
+    let empty = nd_str(mut vm,"")
+    nd_hide(mut vm,obj,"_text",empty)
+    nd_hide(mut vm,obj,"_options",opts)
+    nd_hide(mut vm,obj,"_fd",fd)
+    nd_set(mut vm,obj,"file",file)
+    nd_set(mut vm,obj,"destroyed",SLOT_FALSE)
+    let interval = nd_get(mut vm,opts,"periodicFlush")
+    if ops_truthy(vm,interval) {
+        let timer_fn = nd_global(mut vm,"setInterval")
+        let flush = nd_closure(mut vm,"",4748u64,0u8,obj)
+        let timer = nd_call(mut vm,timer_fn,SLOT_UNDEF,[flush,interval])
+        nd_hide(mut vm,obj,"_timer",timer)
+    }
+    let ready = nd_closure(mut vm,"",4749u64,0u8,obj)
+    nfrl_next(mut vm,[ready])
+    obj
+}
+
+priv fn nfrl_utf8_get(mut vm: Vm, obj: Slot, op: u64) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    if op == 4730 { return nd_get(mut vm,obj,"_fd") }
+    let opts = nd_get(mut vm,obj,"_options")
+    if op == 4731 { return nd_get(mut vm,opts,"minLength") }
+    if op == 4732 { return nd_get(mut vm,opts,"append") }
+    if op == 4733 { return nfrl_option(mut vm,opts,"sync",SLOT_TRUE) }
+    if op == 4734 { return val_bool(nfrl_flag(mut vm,opts,"fsync")) }
+    if op == 4735 { return nd_get(mut vm,opts,"mode") }
+    if op == 4736 { return nfrl_option(mut vm,opts,"maxLength",val_num(0.0)) }
+    if op == 4737 {
+        let utf = nd_str(mut vm,"utf8")
+        return nfrl_option(mut vm,opts,"contentMode",utf)
+    }
+    if op == 4738 { return nfrl_option(mut vm,opts,"periodicFlush",val_num(0.0)) }
+    if op == 4739 { return SLOT_FALSE }
+    val_bool(nfrl_flag(mut vm,opts,"mkdir"))
+}
+
+priv fn nfrl_utf8_write(mut vm: Vm, obj: Slot, data: Slot) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    if nfrl_flag(mut vm,obj,"destroyed") {
+        bi_typed_buf_throw_coded(mut vm,"Error","Invalid state: Utf8Stream is destroyed","ERR_INVALID_STATE")
+        return SLOT_UNDEF
+    }
+    let text = nd_get(mut vm,obj,"_text")
+    let max_len = nfrl_number(mut vm,obj,"maxLength")
+    if max_len != 0.0 && nfrl_number(mut vm,text,"length")+nfrl_number(mut vm,data,"length") > max_len {
+        nfrl_emit(mut vm,obj,"drop",[data])
+        return SLOT_FALSE
+    }
+    let s = data
+    if !val_is_str(s) {
+        let rendered = nd_text(mut vm,data)
+        s = nd_str(mut vm,rendered)
+    }
+    if vm.has_exception { return SLOT_UNDEF }
+    let combined = val_str(str_concat(mut vm.strs,val_as_id(text),val_as_id(s)))
+    nd_hide(mut vm,obj,"_text",combined)
+    if nfrl_number(mut vm,combined,"length") >= nfrl_number(mut vm,obj,"minLength") {
+        let _ = nd_invoke(mut vm,obj,"flushSync",[])
+    }
+    SLOT_TRUE
+}
+
+priv fn nfrl_utf8_flush(mut vm: Vm, obj: Slot) needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    let text = nd_get(mut vm,obj,"_text")
+    if !ops_truthy(vm,text) { return }
+    let bytes = bi_typed_buf_from(mut vm,[text])
+    vm.stack.push(bytes)
+    if vm.has_exception { return }
+    let empty = nd_str(mut vm,"")
+    nd_hide(mut vm,obj,"_text",empty)
+    let fd = nd_get(mut vm,obj,"_fd")
+    let f = nfs_core(mut vm)
+    let _ = nd_invoke(mut vm,f,"writeSync",[fd,bytes])
+    let length = nd_get(mut vm,bytes,"length")
+    nfrl_emit(mut vm,obj,"write",[length])
+    if nfrl_flag(mut vm,obj,"fsync") { let _ = nd_invoke(mut vm,f,"fsyncSync",[fd]) }
+    nfrl_emit(mut vm,obj,"drain",[])
+}
+
+priv fn nfrl_utf8(mut vm: Vm, op: u64, obj: Slot, args: Vec<Slot>, ctor: bool) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    let a = bi_core_arg(args,0u64)
+    if op == 4702 {
+        if !ctor { vm_throw_type(mut vm,"Class constructor Utf8Stream cannot be invoked without 'new'"); return SLOT_UNDEF }
+        return nfrl_utf8_new(mut vm,a)
+    }
+    if op <= 4740 { return nfrl_utf8_get(mut vm,obj,op) }
+    if op == 4741 { return nfrl_utf8_write(mut vm,obj,a) }
+    if op == 4742 { nfrl_utf8_flush(mut vm,obj); return SLOT_UNDEF }
+    if op == 4743 {
+        let cb = if val_is_undef(a) { nd_func(mut vm,"",4716u64,0u8) } else { a }
+        let _ = nd_invoke(mut vm,obj,"flushSync",[])
+        let err = if vm.has_exception { nfs_error(mut vm) } else { SLOT_NULL }
+        nfrl_next(mut vm,[cb,err])
+    } else if op == 4744 {
+        let file = if val_is_undef(a) { nd_get(mut vm,obj,"file") } else { a }
+        let _ = nd_invoke(mut vm,obj,"flushSync",[])
+        let f = nfs_core(mut vm)
+        let fd = nd_get(mut vm,obj,"_fd")
+        let _ = nd_invoke(mut vm,f,"closeSync",[fd])
+        if vm.has_exception { return SLOT_UNDEF }
+        nd_set(mut vm,obj,"file",file)
+        let flags = nd_str(mut vm,"a")
+        let mode = nd_get(mut vm,obj,"mode")
+        let new_fd = nd_invoke(mut vm,f,"openSync",[file,flags,mode])
+        if !vm.has_exception { nd_hide(mut vm,obj,"_fd",new_fd) }
+    } else if op == 4745 {
+        if nfrl_flag(mut vm,obj,"destroyed") { return SLOT_UNDEF }
+        let _ = nd_invoke(mut vm,obj,"flushSync",[])
+        let _ = nd_invoke(mut vm,obj,"destroy",[])
+        nfrl_emit(mut vm,obj,"finish",[])
+    } else if op == 4746 {
+        if nfrl_flag(mut vm,obj,"destroyed") { return SLOT_UNDEF }
+        let cancel = nd_global(mut vm,"clearInterval")
+        let timer = nd_get(mut vm,obj,"_timer")
+        let _ = nd_call(mut vm,cancel,SLOT_UNDEF,[timer])
+        nd_set(mut vm,obj,"destroyed",SLOT_TRUE)
+        let fd = nd_get(mut vm,obj,"_fd")
+        if val_is_num(fd) && val_as_num(fd) > 2.0 {
+            let f = nfs_core(mut vm)
+            let _ = nd_invoke(mut vm,f,"closeSync",[fd])
+        }
+        let close = nd_closure(mut vm,"",4750u64,0u8,obj)
+        nfrl_next(mut vm,[close])
+    } else if op == 4747 {
+        let _ = nd_invoke(mut vm,obj,"destroy",[])
+    } else {
+        let target = nd_env(vm)
+        if op == 4748 { let _ = nd_invoke(mut vm,target,"flushSync",[]) }
+        else { nfrl_emit(mut vm,target,if op == 4749 { "ready" } else { "close" },[]) }
+    }
+    SLOT_UNDEF
+}

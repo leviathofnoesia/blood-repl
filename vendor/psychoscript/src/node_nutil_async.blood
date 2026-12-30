@@ -1,0 +1,218 @@
+namespace ps
+
+priv fn nutil_symbol_get(mut vm: Vm, obj: Slot, symbol: Slot) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    if !val_is_sym(symbol) { return SLOT_UNDEF }
+    let v = ops_get_prop(mut vm,obj,val_as_id(symbol),true) ?? SLOT_UNDEF
+    nd_root(mut vm,v)
+}
+
+priv fn nutil_wrap(mut vm: Vm, fn_val: Slot, state: Slot, promise: bool) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    if !nutil_need(mut vm,"fn",fn_val,"original") { return SLOT_UNDEF }
+    let env = nd_obj(mut vm)
+    nd_set(mut vm,env,"fn",fn_val)
+    if !promise {
+        let out = nd_closure(mut vm,"",2932u64,0u8,env)
+        let name = nd_get(mut vm,fn_val,"name")
+        let label = nd_text(mut vm,name)
+        label.push("Callbackified")
+        let text = nd_str(mut vm,label)
+        let length = nd_get(mut vm,fn_val,"length")
+        nd_hide(mut vm,out,"name",text)
+        if val_is_num(length) { nd_hide(mut vm,out,"length",val_num(val_as_num(length)+1.0)) }
+        return out
+    }
+    let symbol = nd_get(mut vm,state,"custom")
+    let override_fn = nutil_symbol_get(mut vm,fn_val,symbol)
+    if ops_truthy(vm,override_fn) {
+        if !nutil_need(mut vm,"fn",override_fn,"util.promisify.custom") { return SLOT_UNDEF }
+        bi_core_def_sym(mut vm,val_as_id(override_fn),val_as_id(symbol),override_fn,PROP_HIDDEN)
+        return override_fn
+    }
+    let promisify = nd_get(mut vm,state,"promisify")
+    let arg_key = nd_get(mut vm,promisify,"args")
+    let names = nutil_symbol_get(mut vm,fn_val,arg_key)
+    nd_set(mut vm,env,"names",names)
+    let out = nd_closure(mut vm,"",2930u64,0u8,env)
+    let object = nd_global(mut vm,"Object")
+    let proto = nd_invoke(mut vm,object,"getPrototypeOf",[fn_val])
+    let _ = nd_invoke(mut vm,object,"setPrototypeOf",[out,proto])
+    bi_core_def_sym(mut vm,val_as_id(out),val_as_id(symbol),out,PROP_HIDDEN)
+    let descriptors = nd_invoke(mut vm,object,"getOwnPropertyDescriptors",[fn_val])
+    let keys = nd_invoke(mut vm,object,"keys",[descriptors])
+    for i in 0u64..nutil_len(vm,keys) {
+        let key = nutil_item(vm,keys,i)
+        let k = nd_text(mut vm,key)
+        if k == "prototype" || k == "caller" || k == "arguments" { continue }
+        let desc = nd_get(mut vm,descriptors,k)
+        let _ = nd_invoke(mut vm,object,"defineProperty",[out,key,desc])
+    }
+    out
+}
+
+// Native resolver functions retain the pending promise and ignore duplicate calls.
+priv fn nutil_promisified(mut vm: Vm, env: Slot, receiver: Slot, args: Vec<Slot>) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    let pid = prom_new(mut vm)
+    if pid == PROM_BAD { return SLOT_UNDEF }
+    let promise = nd_root(mut vm,val_obj(pid))
+    let pair = prom_make_resolver_pair(mut vm,pid)
+    let call = nd_obj(mut vm)
+    nd_set(mut vm,call,"resolve",pair.0)
+    nd_set(mut vm,call,"reject",pair.1)
+    let names = nd_get(mut vm,env,"names")
+    nd_set(mut vm,call,"names",names)
+    let cb = nd_closure(mut vm,"",2931u64,1u8,call)
+    let f = nd_get(mut vm,env,"fn")
+    let input = args.clone()
+    input.push(cb)
+    let _ = nd_call(mut vm,f,receiver,input)
+    if vm.has_exception && !vm.has_fatal {
+        let err = vm.exception
+        vm.has_exception = false
+        vm.exception = SLOT_UNDEF
+        let _ = nd_call(mut vm,pair.1,SLOT_UNDEF,[err])
+    }
+    promise
+}
+
+priv fn nutil_settle(mut vm: Vm, env: Slot, args: Vec<Slot>) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    let err = bi_core_arg(args,0u64)
+    if ops_truthy(vm,err) { return nd_invoke(mut vm,env,"reject",[err]) }
+    let names = nd_get(mut vm,env,"names")
+    let result = bi_core_arg(args,1u64)
+    if bi_arr_is_array(vm,names) && args.len() > 2 {
+        result = nd_obj(mut vm)
+        for i in 0u64..nutil_len(vm,names) {
+            let name = nutil_item(vm,names,i)
+            let key = nd_text(mut vm,name)
+            nd_set(mut vm,result,key,bi_core_arg(args,i+1u64))
+        }
+    }
+    nd_invoke(mut vm,env,"resolve",[result])
+}
+
+priv fn nutil_callbackified(mut vm: Vm, env: Slot, receiver: Slot, args: Vec<Slot>) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    let cb = if args.len() > 0 { args[args.len()-1u64] } else { SLOT_UNDEF }
+    if !nutil_need(mut vm,"fn",cb,"last argument") { return SLOT_UNDEF }
+    let input = args.clone()
+    input.truncate(input.len()-1u64)
+    let f = nd_get(mut vm,env,"fn")
+    let result = nd_call(mut vm,f,receiver,input)
+    if vm.has_exception || vm.has_fatal { return SLOT_UNDEF }
+    let success = nd_closure(mut vm,"",2933u64,1u8,cb)
+    let fail_fn = nd_closure(mut vm,"",2934u64,1u8,cb)
+    if prom_is_promise(vm,result) {
+        let _ = prom_then_call(mut vm,result,[success,fail_fn],false)
+    } else { let _ = nd_invoke(mut vm,result,"then",[success,fail_fn]) }
+    SLOT_UNDEF
+}
+
+priv fn nutil_aborted(mut vm: Vm, signal: Slot, resource: Slot) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    if val_is_undef(signal) { return nutil_bad(mut vm,"badType","signal",signal,"an instance of AbortSignal") }
+    if !nutil_need(mut vm,"signal",signal,"signal") || !nutil_need(mut vm,"object",resource,"resource") { return SLOT_UNDEF }
+    let aborted = nd_get(mut vm,signal,"aborted")
+    let pid = prom_new(mut vm)
+    if pid == PROM_BAD { return SLOT_UNDEF }
+    let promise = nd_root(mut vm,val_obj(pid))
+    if ops_truthy(vm,aborted) { prom_resolve(mut vm,pid,SLOT_UNDEF); return promise }
+    let event = nd_str(mut vm,"abort")
+    let options = nd_obj(mut vm)
+    nd_set(mut vm,options,"once",SLOT_TRUE)
+    let cb = nd_closure(mut vm,"",2935u64,0u8,promise)
+    let _ = nd_invoke(mut vm,signal,"addEventListener",[event,cb,options])
+    if vm.has_exception && !vm.has_fatal {
+        let ex = vm.exception
+        vm.has_exception = false
+        vm.exception = SLOT_UNDEF
+        prom_reject(mut vm,pid,ex)
+    }
+    promise
+}
+
+priv fn nutil_callback(mut vm: Vm, op: u64, receiver: Slot, args: Vec<Slot>, ctor: bool, env: Slot) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    if op == 2930 { return nutil_promisified(mut vm,env,receiver,args) }
+    if op == 2931 { return nutil_settle(mut vm,env,args) }
+    if op == 2932 { return nutil_callbackified(mut vm,env,receiver,args) }
+    if op == 2933 || op == 2934 {
+        let tick = nd_internal(mut vm,"nextTick")
+        let v = bi_core_arg(args,0u64)
+        if op == 2933 { return nd_call(mut vm,tick,SLOT_UNDEF,[env,SLOT_NULL,v]) }
+        if !ops_truthy(vm,v) {
+            let e = vm_make_error(mut vm,"Error","Promise was rejected with falsy value")
+            vm.stack.push(e)
+            nd_set(mut vm,e,"reason",v)
+            nutil_put(mut vm,e,"code","ERR_FALSY_VALUE_REJECTION")
+            v = e
+        }
+        return nd_call(mut vm,tick,SLOT_UNDEF,[env,v])
+    }
+    if op == 2935 { prom_resolve(mut vm,val_as_id(env),SLOT_UNDEF); return SLOT_UNDEF }
+    if op == 2936 { return nutil_warn(mut vm,env,receiver,args,ctor) }
+    if op == 2937 || op == 2938 { return nutil_log(mut vm,op,env,args) }
+    nutil_schedule(mut vm,op,env,receiver,args)
+}
+
+priv fn nutil_limit(mut vm: Vm, f: Slot, ms: Slot, options: Slot, throttle: bool) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    if !nutil_need(mut vm,"fn",f,"fn") { return SLOT_UNDEF }
+    let env = nd_obj(mut vm)
+    nd_set(mut vm,env,"fn",f)
+    nd_set(mut vm,env,"ms",ms)
+    let opts = if val_is_undef(options) { nd_obj(mut vm) } else { options }
+    nd_set(mut vm,env,"opts",opts)
+    nd_set(mut vm,env,"throttle",val_bool(throttle))
+    let run = nd_closure(mut vm,"run",2940u64,0u8,env)
+    let cancel = nd_closure(mut vm,"cancel",2941u64,0u8,env)
+    nd_set(mut vm,run,"cancel",cancel)
+    if !throttle {
+        let flush = nd_closure(mut vm,"flush",2942u64,0u8,env)
+        nd_set(mut vm,run,"flush",flush)
+    }
+    run
+}
+
+priv fn nutil_schedule(mut vm: Vm, op: u64, env: Slot, receiver: Slot, args: Vec<Slot>) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    let throttle = nd_get(mut vm,env,"throttle")
+    let limited = ops_truthy(vm,throttle)
+    let timer = nd_get(mut vm,env,"timer")
+    let opts = nd_get(mut vm,env,"opts")
+    let f = nd_get(mut vm,env,"fn")
+    if op == 2942 && val_is_undef(timer) { return SLOT_UNDEF }
+    if op == 2940 {
+        let items = nutil_list(mut vm,args)
+        nd_set(mut vm,env,"receiver",receiver)
+        nd_set(mut vm,env,"args",items)
+        if limited && !val_is_undef(timer) { return SLOT_UNDEF }
+    }
+    if op != 2943 && !val_is_undef(timer) {
+        let clear = nd_global(mut vm,"clearTimeout")
+        let _ = nd_call(mut vm,clear,SLOT_UNDEF,[timer])
+    }
+    if op != 2940 { nd_set(mut vm,env,"timer",SLOT_UNDEF) }
+    let last = nd_get(mut vm,env,"args")
+    let invoke = op != 2941 && !val_is_undef(last)
+    if op == 2940 && !limited {
+        let leading = nd_get(mut vm,opts,"leading")
+        invoke = invoke && val_is_undef(timer) && ops_truthy(vm,leading)
+    }
+    if op == 2943 && !limited {
+        let trailing = nd_get(mut vm,opts,"trailing")
+        if val_is_bool(trailing) && !val_as_bool(trailing) { invoke = false }
+    }
+    if invoke || op != 2940 {
+        let owner = nd_get(mut vm,env,"receiver")
+        nd_set(mut vm,env,"receiver",SLOT_UNDEF)
+        nd_set(mut vm,env,"args",SLOT_UNDEF)
+        if invoke {
+            let params: Vec<Slot> = []
+            for i in 0u64..nutil_len(vm,last) { params.push(nutil_item(vm,last,i)) }
+            let _ = nd_call(mut vm,f,owner,params)
+        }
+    }
+    if op == 2940 || (limited && op == 2943 && invoke) {
+        let cb = nd_closure(mut vm,"",2943u64,0u8,env)
+        let ms = nd_get(mut vm,env,"ms")
+        let start = nd_global(mut vm,"setTimeout")
+        let next = nd_call(mut vm,start,SLOT_UNDEF,[cb,ms])
+        nd_set(mut vm,env,"timer",next)
+    }
+    SLOT_UNDEF
+}

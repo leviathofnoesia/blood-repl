@@ -1,0 +1,145 @@
+namespace ps
+
+// Quote an argument for Microsoft's command line parser. Backslashes preceding
+// a quote or the closing delimiter must be doubled.
+priv fn np_quote(value: str) -> str {
+    if value.len() > 0 && !value.contains(" ") && !value.contains("\t") && !value.contains("\n") &&
+       !value.contains("\r") && !value.contains("\"") && !value.contains("\x0b") && !value.contains("\x0c") { return value.clone() }
+    let out = "\""
+    let slashes = 0u64
+    let i = 0u64
+    while i < value.len() {
+        let c = value.byte(i)
+        if c == '\\' { slashes += 1u64; i += 1u64; continue }
+        let count = if c == '"' { slashes * 2u64 + 1u64 } else { slashes }
+        for _j in 0u64..count { out.push("\\") }
+        slashes = 0
+        let start = i
+        i += 1u64
+        while i < value.len() && (value.byte(i) & 192u8) == 128 { i += 1u64 }
+        out.push(value[start..i])
+    }
+    for _j in 0u64..(slashes * 2u64) { out.push("\\") }
+    out.push("\"")
+    out
+}
+
+priv fn np_env(mut vm: Vm, env: Slot) -> Vec<str> needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    let vars: Vec<str> = []
+    if !ops_truthy(vm,env) { return vars }
+    let object = nd_global(mut vm,"Object")
+    let keys = nd_invoke(mut vm,object,"keys",[env])
+    let _ = nd_invoke(mut vm,keys,"sort",[])
+    if !bi_arr_is_array(vm,keys) { return vars }
+    for i in 0u64..bi_core_array_len(vm,val_as_id(keys)) {
+        let entry = np_at(vm,keys,i)
+        let key = nd_text(mut vm,entry)
+        let value = nd_get(mut vm,env,key)
+        if val_is_undef(value) { continue }
+        let s = nd_text(mut vm,value)
+        if key.len() == 0 || key.contains("=") || key.contains("\x00") || s.contains("\x00") {
+            vm_throw_type(mut vm,"Invalid environment")
+            break
+        }
+        vars.push("$key=$s")
+    }
+    vars
+}
+
+priv fn np_stream_flag(mut vm: Vm, spec: Slot, index: u64) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    let v = if bi_arr_is_array(vm,spec) { np_at(vm,spec,index) } else { spec }
+    if val_is_nullish(v) { return val_int(1i32) }
+    if val_is_num(v) && val_as_num(v) == index.to_f64() { return val_int(3i32) }
+    if val_is_str(v) {
+        let s = nd_text(mut vm,v)
+        if s == "pipe" || s == "overlapped" { return val_int(1i32) }
+        if s == "ignore" { return val_int(0i32) }
+        if s == "inherit" { return val_int(3i32) }
+    }
+    vm_throw_type(mut vm,"Unsupported stdio entry")
+    SLOT_UNDEF
+}
+
+priv fn np_launch(mut vm: Vm, file: Slot, argv: Slot, opts: Slot, sync: bool) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    if !val_is_str(file) {
+        vm_throw_type(mut vm,"Invalid executable")
+        return SLOT_UNDEF
+    }
+    let original = nd_text(mut vm,file)
+    if original.len() == 0 || original.contains("\x00") {
+        vm_throw_type(mut vm,"Invalid executable")
+        return SLOT_UNDEF
+    }
+    let spec = nd_get(mut vm,opts,"stdio")
+    if np_flag(mut vm,opts,"detached") || (sync && ops_truthy(vm,spec) && nd_text(mut vm,spec) != "pipe") {
+        vm_throw_type(mut vm,"Only attached processes with piped stdio are supported")
+        return SLOT_UNDEF
+    }
+    let environment = nd_get(mut vm,opts,"env")
+    let vars = np_env(mut vm,environment)
+    let shell = nd_get(mut vm,opts,"shell")
+    let use_shell = ops_truthy(vm,shell)
+    let mut_file = if sync && use_shell { original.clone() } else { original.replace("/","\\") }
+    let dir = nd_get(mut vm,opts,"cwd")
+    let cwd = if ops_truthy(vm,dir) { nd_text(mut vm,dir) } else if sync { "" } else {
+        let get_cwd = nd_internal(mut vm,"cwd")
+        let current = nd_call(mut vm,get_cwd,SLOT_UNDEF,[])
+        nd_text(mut vm,current)
+    }
+    if cwd.contains("\x00") { vm_throw_type(mut vm,"Embedded NUL in cwd"); return SLOT_UNDEF }
+    let words: Vec<str> = []
+    for i in 0u64..bi_core_array_len(vm,val_as_id(argv)) {
+        let arg = np_at(vm,argv,i)
+        let text = nd_text(mut vm,arg)
+        if text.contains("\x00") { vm_throw_type(mut vm,"Embedded NUL in argument"); return SLOT_UNDEF }
+        words.push(text)
+    }
+    if use_shell {
+        let command = "\"$mut_file"
+        for word in words { command.push(" "); command.push(word) }
+        command.push("\"")
+        mut_file = if val_is_str(shell) { nd_text(mut vm,shell) } else { "C:\\Windows\\System32\\cmd.exe" }
+        if mut_file.contains("\x00") { vm_throw_type(mut vm,"Embedded NUL in shell"); return SLOT_UNDEF }
+        words = ["/d","/s","/c",command]
+    }
+    if vm.has_exception || vm.has_fatal { return SLOT_UNDEF }
+    if sync {
+        let line = np_quote(mut_file)
+        for word in words {
+            line.push(" ")
+            if use_shell { line.push(word) } else { line.push(np_quote(word)) }
+        }
+        let block = ""
+        for entry in vars { block.push(entry); block.push("\x00") }
+        if vars.len() == 0 && ops_truthy(vm,environment) { block.push("\x00") }
+        let cmd = nd_str(mut vm,line)
+        let path = nd_str(mut vm,cwd)
+        let env = nd_str(mut vm,block)
+        let id = nd_host(mut vm,"child.spawn",[cmd,path,env])
+        if val_is_num(id) && val_as_num(id) < 0.0 {
+            let n = val_as_num(id)
+            let code = if n == -2.0 || n == -3.0 { "ENOENT" } else if n == -5.0 { "EACCES" } else { "UNKNOWN" }
+            let err = np_error(mut vm,"Error","spawn $original $code",code)
+            nd_set(mut vm,err,"errno",id)
+            nd_set(mut vm,err,"path",file)
+            nd_set(mut vm,err,"spawnargs",argv)
+            vm_throw(mut vm,err)
+        }
+        return id
+    }
+    let flags = if use_shell || np_flag(mut vm,opts,"windowsVerbatimArguments") { 52i32 } else { 48i32 }
+    let program = nd_str(mut vm,mut_file)
+    let path = nd_str(mut vm,cwd)
+    let first = nd_get(mut vm,opts,"argv0")
+    if ops_truthy(vm,first) && (!val_is_str(first) || nd_text(mut vm,first).contains("\x00")) {
+        vm_throw_type(mut vm,"Invalid argv0")
+        return SLOT_UNDEF
+    }
+    let values: Vec<Slot> = [program,path,val_int(flags),val_num(words.len().to_f64()+1.0),if ops_truthy(vm,first) { first } else { program }]
+    for word in words { values.push(nd_str(mut vm,word)) }
+    values.push(if ops_truthy(vm,environment) { val_num(vars.len().to_f64()) } else { val_int(-1i32) })
+    for entry in vars { values.push(nd_str(mut vm,entry)) }
+    values.push(val_int(3i32))
+    for i in 0u64..3u64 { values.push(np_stream_flag(mut vm,spec,i)) }
+    nd_host(mut vm,"loop.spawn",values)
+}

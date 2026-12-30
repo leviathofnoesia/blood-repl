@@ -1,0 +1,116 @@
+namespace ps
+
+priv fn nl_find(s: str, at: u64, token: str) -> u64 {
+    let hit = std.bytes.find(std.bytes.of_str(s),at,s.len(),std.bytes.of_str(token))
+    if hit > s.len() { s.len() } else { hit }
+}
+priv fn nl_split(name: str) -> (str,str) {
+    let cut = nl_find(name,0u64,"/")
+    if name.starts_with("@") && cut > 1 && cut < name.len() && cut+1u64 < name.len() {
+        let second = nl_find(name,cut+1u64,"/")
+        if second > cut + 1u64 { cut = second }
+    }
+    let pkg = name[0u64..cut].clone()
+    if nl_find(pkg,0u64,"\\") < pkg.len() { return ("","") }
+    if cut == name.len() { return (pkg,"") }
+    let start = cut+1u64
+    (pkg,name[start..name.len()].clone())
+}
+priv fn nl_wants(mut vm: Vm, want: Slot, key: Slot, name: str) -> bool needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    if name == "default" { return true }
+    if val_is_obj(want) {
+        let yes = nd_invoke(mut vm,want,"has",[key])
+        return ops_truthy(vm,yes)
+    }
+    name == "node" || name == "module-sync" || name == "node-addons" ||
+        (if want.raw == SLOT_TRUE.raw { name == "import" } else { name == "require" })
+}
+priv fn nl_target(mut vm: Vm, v: Slot, star: Slot, dir: Slot, want: Slot, inner: bool, depth: u64) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    if depth > 64 { return nl_error(mut vm,"ERR_INVALID_PACKAGE_TARGET","Circular package target") }
+    if val_is_str(v) {
+        let raw = nd_text(mut vm,v)
+        let path = raw.clone()
+        if !val_is_undef(star) {
+            let part = nd_text(mut vm,star)
+            path = std.text.replace(raw,"*",part)
+        }
+        if raw.starts_with("./") { return nl_join(mut vm,dir,path) }
+        if inner && !raw.starts_with("../") && !raw.starts_with("/") {
+            let name = nd_str(mut vm,path)
+            let from = nl_join(mut vm,dir,"x")
+            return nl_resolve(mut vm,name,from,want,SLOT_UNDEF,depth+1u64)
+        }
+        let file = nl_join(mut vm,dir,"package.json")
+        let label = nd_text(mut vm,file)
+        return nl_error(mut vm,"ERR_INVALID_PACKAGE_TARGET","Invalid package target \"${raw}\" in ${label}")
+    }
+    if bi_arr_is_array(vm,v) {
+        let list: Vec<Slot> = bi_core_array_like(mut vm,v) ?? []
+        for item in list {
+            let result = nl_target(mut vm,item,star,dir,want,inner,depth+1u64)
+            if vm.has_exception {
+                let e = nl_take(mut vm)
+                if nl_text(mut vm,e,"code") != "ERR_INVALID_PACKAGE_TARGET" {
+                    vm_throw(mut vm,e)
+                    return SLOT_UNDEF
+                }
+            } else if ops_truthy(vm,result) { return result }
+        }
+        return SLOT_NULL
+    }
+    if val_is_obj(v) {
+        let keys = nl_keys(mut vm,v)
+        for k in keys {
+            let name = nd_text(mut vm,k)
+            if nl_wants(mut vm,want,k,name) {
+                let item = nd_get(mut vm,v,name)
+                let result = nl_target(mut vm,item,star,dir,want,inner,depth+1u64)
+                if vm.has_exception || !val_is_undef(result) { return result }
+            }
+        }
+    }
+    if v.raw == SLOT_NULL.raw { SLOT_NULL } else { SLOT_UNDEF }
+}
+priv fn nl_mapped(mut vm: Vm, map: Slot, key: str, dir: Slot, want: Slot, inner: bool, depth: u64) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    if nl_find(key,0u64,"*") == key.len() {
+        let value = nd_get(mut vm,map,key)
+        if !val_is_undef(value) { return nl_target(mut vm,value,SLOT_UNDEF,dir,want,inner,depth) }
+    }
+    let best = ""
+    let size = 0u64
+    let star = SLOT_UNDEF
+    let keys = nl_keys(mut vm,map)
+    for k in keys {
+        let pattern = nd_text(mut vm,k)
+        let i = nl_find(pattern,0u64,"*")
+        if i == pattern.len() || pattern.len() > key.len() || (best != "" && i <= size) { continue }
+        let start = i+1u64
+        let tail = pattern[start..pattern.len()].clone()
+        if key.starts_with(pattern[0u64..i]) && key.ends_with(tail) {
+            best = pattern.clone()
+            size = i
+            let stop = key.len()-tail.len()
+            star = nd_str(mut vm,key[i..stop].clone())
+        }
+    }
+    if best == "" { return SLOT_UNDEF }
+    let value = nd_get(mut vm,map,best)
+    nl_target(mut vm,value,star,dir,want,inner,depth)
+}
+priv fn nl_exported(mut vm: Vm, dir: Slot, e: Slot, sub: str, want: Slot, depth: u64) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    let simple = val_is_str(e) || bi_arr_is_array(vm,e)
+    if !simple {
+        let keys = nl_keys(mut vm,e)
+        simple = keys.len() == 0 || !nd_text(mut vm,keys[0u64]).starts_with(".")
+    }
+    let hit = SLOT_UNDEF
+    if !simple { hit = nl_mapped(mut vm,e,sub,dir,want,false,depth) }
+    else if sub == "." { hit = nl_target(mut vm,e,SLOT_UNDEF,dir,want,false,depth) }
+    if ops_truthy(vm,hit) { return hit }
+    let file = nl_join(mut vm,dir,"package.json")
+    let label = nd_text(mut vm,file)
+    let msg = if sub == "." { "No \"exports\" main defined in ${label}" }
+        else { "Package subpath '${sub}' is not defined by \"exports\" in ${label}" }
+    nl_error(mut vm,"ERR_PACKAGE_PATH_NOT_EXPORTED",msg)
+}
+

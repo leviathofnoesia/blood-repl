@@ -1,0 +1,112 @@
+namespace ps
+
+// A write holds at most one pending iterator step or disk operation. The owner
+// closes its handle after either outcome, including aborts and iterator failures.
+priv fn nfs_write_all(mut vm: Vm, target: Slot, data: Slot, opts: Slot) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    if nfs_abort(mut vm,opts) { return SLOT_UNDEF }
+    let state = nd_obj(mut vm)
+    nd_set(mut vm,state,"target",target)
+    nd_set(mut vm,state,"opts",opts)
+    if val_is_str(data) || nfs_is_view(vm,data) {
+        nd_set(mut vm,state,"data",data)
+        let wait = nfs_settle(mut vm,SLOT_UNDEF,true)
+        return nfs_then(mut vm,wait,2360u64,state)
+    }
+    let method = SLOT_UNDEF
+    if val_is_obj(data) {
+        method = ops_get_prop(mut vm,data,SYM_ASYNC_ITERATOR,true) ?? SLOT_UNDEF
+        if val_is_nullish(method) && !vm.has_exception {
+            method = ops_get_prop(mut vm,data,SYM_ITERATOR,true) ?? SLOT_UNDEF
+        }
+    }
+    if vm.has_exception { return SLOT_UNDEF }
+    if !ops_is_callable(vm,method) {
+        let bad = nd_internal(mut vm,"badType")
+        let field = nd_str(mut vm,"data")
+        let expected = nd_str(mut vm,"of type string or an instance of Buffer, TypedArray, DataView, or Iterable")
+        let error = nd_call(mut vm,bad,SLOT_UNDEF,[field,expected,data])
+        vm_throw(mut vm,error)
+        return SLOT_UNDEF
+    }
+    let iter = nd_call(mut vm,method,data,[])
+    if vm.has_exception { return SLOT_UNDEF }
+    nd_set(mut vm,state,"iter",iter)
+    let own = !nfs_is_handle(mut vm,target)
+    nd_set(mut vm,state,"own",val_bool(own))
+    let opened = if own {
+        let flag = nd_get(mut vm,opts,"flag")
+        if val_is_nullish(flag) { flag = nd_str(mut vm,"w") }
+        let mode = nd_get(mut vm,opts,"mode")
+        nfs_promise_op(mut vm,2300u64,[target,flag,mode])
+    } else { nfs_settle(mut vm,target,false) }
+    nfs_then(mut vm,opened,2361u64,state)
+}
+
+priv fn nfs_write_next(mut vm: Vm, op: u64, state: Slot, value: Slot) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    let opts = nd_get(mut vm,state,"opts")
+    if op == 2360 {
+        if nfs_abort(mut vm,opts) { return SLOT_UNDEF }
+        let f = nfs_core(mut vm)
+        let target = nd_get(mut vm,state,"target")
+        let data = nd_get(mut vm,state,"data")
+        let result = nd_invoke(mut vm,f,"writeFileSync",[target,data,opts])
+        return nfs_settle(mut vm,result,true)
+    }
+    if op == 2361 {
+        nd_set(mut vm,state,"handle",value)
+        let initial = nfs_settle(mut vm,SLOT_UNDEF,false)
+        let result = nfs_then(mut vm,initial,2362u64,state)
+        let fail_cb = nfs_bound(mut vm,2366u64,state)
+        let guarded = nd_invoke(mut vm,result,"catch",[fail_cb])
+        let own = nd_get(mut vm,state,"own")
+        if !ops_truthy(vm,own) { return guarded }
+        let close = nfs_bound(mut vm,2365u64,state)
+        return nd_invoke(mut vm,guarded,"finally",[close])
+    }
+    let h = nd_get(mut vm,state,"handle")
+    if op == 2365 { return nd_invoke(mut vm,h,"close",[]) }
+    if op == 2366 {
+        let iter = nd_get(mut vm,state,"iter")
+        let close = nd_get(mut vm,iter,"return")
+        if ops_is_callable(vm,close) {
+            nd_set(mut vm,state,"error",value)
+            let result = nd_call(mut vm,close,iter,[])
+            let p = nfs_settle(mut vm,result,false)
+            return nfs_then(mut vm,p,2367u64,state)
+        }
+        vm_throw(mut vm,value)
+        return SLOT_UNDEF
+    }
+    if op == 2367 {
+        let error = nd_get(mut vm,state,"error")
+        vm_throw(mut vm,error)
+        return SLOT_UNDEF
+    }
+    if nfs_abort(mut vm,opts) { return SLOT_UNDEF }
+    if op == 2362 {
+        let iter = nd_get(mut vm,state,"iter")
+        let entry = nd_invoke(mut vm,iter,"next",[])
+        let p = nfs_settle(mut vm,entry,false)
+        return nfs_then(mut vm,p,2363u64,state)
+    }
+    if op == 2363 {
+        if !val_is_obj(value) { vm_throw_type(mut vm,"Iterator result must be an object"); return SLOT_UNDEF }
+        let done = nd_get(mut vm,value,"done")
+        if ops_truthy(vm,done) {
+            let flush = nd_get(mut vm,opts,"flush")
+            if ops_truthy(vm,flush) { return nd_invoke(mut vm,h,"sync",[]) }
+            return SLOT_UNDEF
+        }
+        let chunk = nd_get(mut vm,value,"value")
+        let p = nfs_settle(mut vm,chunk,false)
+        return nfs_then(mut vm,p,2364u64,state)
+    }
+    let bytes = value
+    if val_is_str(value) {
+        let buffer = nd_global(mut vm,"Buffer")
+        let encoding = nd_get(mut vm,opts,"encoding")
+        bytes = nd_invoke(mut vm,buffer,"from",[value,encoding])
+    }
+    let written = nd_invoke(mut vm,h,"write",[bytes])
+    nfs_then(mut vm,written,2362u64,state)
+}

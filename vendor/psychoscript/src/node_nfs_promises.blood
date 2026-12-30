@@ -1,0 +1,166 @@
+namespace ps
+
+priv fn nfs_promises(mut vm: Vm, target: Slot) needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    for i in 0u64..36u64 {
+        if i == 4 || (i >= 7 && i <= 13) { continue }
+        let n = NFS_NAMES[i].clone()
+        let arity = if i == 0 || i == 6 || i == 34 { 3u8 } else if i == 22 { 2u8 } else if i == 20 { 1u8 } else { 0u8 }
+        nd_method(mut vm,target,n,2280u64+i,arity)
+    }
+    nd_method(mut vm,target,"lchmod",2272u64,0u8)
+    nd_method(mut vm,target,"mkdtempDisposable",2273u64,2u8)
+    nd_method(mut vm,target,"glob",2274u64,2u8)
+    nd_method(mut vm,target,"watch",2275u64,2u8)
+    let cls = nfs_class(mut vm)
+    nd_hide(mut vm,target,"FileHandle",cls)
+}
+
+priv fn nfs_fail(mut vm: Vm, code: str, message: str) needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    let ty = nd_global(mut vm,"Error")
+    let text = nd_str(mut vm,message)
+    let e = nd_new(mut vm,ty,[text])
+    let key = nd_str(mut vm,code)
+    nd_set(mut vm,e,"code",key)
+    vm_throw(mut vm,e)
+}
+
+priv fn nfs_opts(mut vm: Vm, options: Slot) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    let core = nd_load(mut vm,"internal/fs_core")
+    nd_invoke(mut vm,core,"optionsOf",[options])
+}
+
+priv fn nfs_abort(mut vm: Vm, options: Slot) -> bool needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    let signal = nd_get(mut vm,options,"signal")
+    if !val_is_nullish(signal) {
+        let aborted = nd_get(mut vm,signal,"aborted")
+        if ops_truthy(vm,aborted) {
+            let abort = nd_internal(mut vm,"abortError")
+            let err = nd_call(mut vm,abort,SLOT_UNDEF,[signal])
+            vm_throw(mut vm,err)
+        }
+    }
+    vm.has_exception
+}
+
+priv fn nfs_promise_op(mut vm: Vm, op: u64, args: Vec<Slot>) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    if op == 2272 {
+        nfs_fail(mut vm,"ERR_METHOD_NOT_IMPLEMENTED","The lchmod() method is not implemented")
+        return SLOT_UNDEF
+    }
+    if op == 2273 {
+        let result = nfs_promise_op(mut vm,2299u64,args)
+        return nfs_then(mut vm,result,2346u64,SLOT_UNDEF)
+    }
+    let target = bi_core_arg(args,0u64)
+    if op == 2280 || op == 2314 {
+        let opts = nfs_opts(mut vm,bi_core_arg(args,2u64))
+        if op == 2280 {
+            let clone = nd_obj(mut vm)
+            let _ = bi_core_object_assign(mut vm,[clone,opts])
+            opts = clone
+            let flag = nd_get(mut vm,opts,"flag")
+            if val_is_nullish(flag) {
+                let append = nd_str(mut vm,"a")
+                nd_set(mut vm,opts,"flag",append)
+            }
+        }
+        return nfs_write_all(mut vm,target,bi_core_arg(args,1u64),opts)
+    }
+    if op == 2286 {
+        let dir = nd_load(mut vm,"internal/fs_dir")
+        let p = nd_invoke(mut vm,dir,"cp",args)
+        return nfs_settle(mut vm,p,false)
+    }
+    let f = nfs_core(mut vm)
+    if op == 2302 {
+        let options = bi_core_arg(args,1u64)
+        let opts = nfs_opts(mut vm,options)
+        if nfs_abort(mut vm,opts) { return SLOT_UNDEF }
+        let path = if nfs_is_handle(mut vm,target) { nd_get(mut vm,target,"_fd") } else { target }
+        let data = nd_invoke(mut vm,f,"readFileSync",[path,options])
+        let p = nfs_settle(mut vm,data,true)
+        return nfs_then(mut vm,p,2351u64,opts)
+    }
+    let n = NFS_NAMES[op - 2280u64].clone()
+    let value = if op == 2304 {
+        let real = nd_get(mut vm,f,"realpathSync")
+        nd_invoke(mut vm,real,"native",args)
+    } else { nd_invoke(mut vm,f,"${n}Sync",args) }
+    let p = nfs_settle(mut vm,value,true)
+    if op == 2300 { return nfs_then(mut vm,p,2344u64,SLOT_UNDEF) }
+    p
+}
+
+priv fn nfs_disposable(mut vm: Vm, path: Slot) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    let paths = nd_internal(mut vm,"win32")
+    let full = nd_invoke(mut vm,paths,"resolve",[path])
+    let remove = nfs_bound(mut vm,2347u64,full)
+    let out = nd_obj(mut vm)
+    nd_set(mut vm,out,"path",path)
+    nd_set(mut vm,out,"remove",remove)
+    bi_core_def_sym(mut vm,val_as_id(out),14u32,remove,PROP_DEFAULT)
+    out
+}
+
+priv fn nfs_glob(mut vm: Vm, args: Vec<Slot>) -> Slot {
+    let iter = nd_obj(mut vm)
+    let params = vm_args_array(mut vm,args,0u64)
+    nd_hide(mut vm,iter,"_args",params)
+    nd_hide(mut vm,iter,"_done",SLOT_FALSE)
+    nd_method(mut vm,iter,"next",2348u64,0u8)
+    nd_method(mut vm,iter,"return",2349u64,1u8)
+    let same = nd_func(mut vm,"[Symbol.asyncIterator]",2350u64,0u8)
+    bi_core_def_sym(mut vm,val_as_id(iter),SYM_ASYNC_ITERATOR,same,PROP_HIDDEN)
+    iter
+}
+
+priv fn nfs_glob_step(mut vm: Vm, iter: Slot, stop: bool, value: Slot) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    let done = nd_get(mut vm,iter,"_done")
+    if stop || ops_truthy(vm,done) {
+        nd_hide(mut vm,iter,"_done",SLOT_TRUE)
+        let out = nd_obj(mut vm)
+        nd_set(mut vm,out,"done",SLOT_TRUE)
+        nd_set(mut vm,out,"value",if stop { value } else { SLOT_UNDEF })
+        return nfs_settle(mut vm,out,false)
+    }
+    let source = nd_get(mut vm,iter,"_source")
+    if val_is_undef(source) {
+        let dir = nd_load(mut vm,"internal/fs_dir")
+        let args = nd_get(mut vm,iter,"_args")
+        let pat = nd_get(mut vm,args,"0")
+        let opts = nd_get(mut vm,args,"1")
+        source = nd_invoke(mut vm,dir,"glob",[pat,opts])
+        nd_hide(mut vm,iter,"_source",source)
+    }
+    let entry = nd_invoke(mut vm,source,"next",[])
+    let end = nd_get(mut vm,entry,"done")
+    let finished = vm.has_exception || ops_truthy(vm,end)
+    if finished { nd_hide(mut vm,iter,"_done",SLOT_TRUE) }
+    nfs_settle(mut vm,entry,!finished)
+}
+
+priv fn nfs_continue(mut vm: Vm, op: u64, ctx: Slot, args: Vec<Slot>) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    let first = bi_core_arg(args,0u64)
+    if op == 2344 { return nfs_handle(mut vm,first) }
+    if op == 2345 {
+        let label = nd_str(mut vm,"close")
+        let _ = nd_invoke(mut vm,ctx,"emit",[label])
+        return SLOT_UNDEF
+    }
+    if op == 2346 { return nfs_disposable(mut vm,first) }
+    if op == 2347 {
+        let opt = nd_obj(mut vm)
+        nd_set(mut vm,opt,"recursive",SLOT_TRUE)
+        nd_set(mut vm,opt,"force",SLOT_TRUE)
+        return nfs_promise_op(mut vm,2306u64,[ctx,opt])
+    }
+    if op == 2348 || op == 2349 { return nfs_glob_step(mut vm,ctx,op == 2349,first) }
+    if op == 2350 { return ctx }
+    if op == 2351 {
+        if nfs_abort(mut vm,ctx) { return SLOT_UNDEF }
+        return first
+    }
+    if op == 2352 { return nfs_web_pull(mut vm,ctx,first) }
+    if op == 2353 { return nfs_web_deliver(mut vm,ctx,first) }
+    SLOT_UNDEF
+}

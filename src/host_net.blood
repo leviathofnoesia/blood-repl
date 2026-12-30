@@ -1,0 +1,368 @@
+namespace blood_repl
+
+// Requests that open and use the handles of `host_loop`.
+
+priv fn queue_events() -> ps.Return needs { std.Unsafe, Win } {
+    let out: Vec<ps.Value> = []
+    let t = load64(process_state() + G_HOST)
+    if t == 0 { return array_return(move out) }
+    while load64(t + T_HEAD) != 0 && out.len() < 6000u64 {
+        let e = load64(t + T_HEAD)
+        store64(t + T_HEAD,load64(e))
+        out.push(num(load64(e + 8u64).to_f64()))
+        out.push(num(load64(e + 16u64).to_f64()))
+        out.push(num(loadl(e + 24u64).to_f64()))
+        if load64(e + 32u64) != 0 { out.push(.Bytes { data: bytes_at(load64(e + 32u64),load64(e + 40u64)) }) } else { out.push(.Null) }
+        out.push(num(loadl(e + 48u64).to_f64()))
+        if load64(e + 56u64) != 0 { out.push(string_value(c_text(load64(e + 56u64)))) } else { out.push(.Null) }
+        free_event(e)
+    }
+    if load64(t + T_HEAD) == 0 { store64(t + T_TAIL,0u64) }
+    array_return(move out)
+}
+/// Runs what is ready and returns the milliseconds until the next loop timer, or -1.
+priv fn run_host() -> ps.Return needs { std.Unsafe, Win, Own } {
+    let l = load64(process_state() + G_LOOP)
+    if l == 0 { return number_return(-1.0) }
+    let _ = uv(c"uv_run",l,2u64,0u64)
+    if uv(c"uv_loop_alive",l,0u64,0u64) == 0 { return number_return(-1.0) }
+    number_return(uv(c"uv_backend_timeout",l,0u64,0u64).to_f64())
+}
+/// Writes the socket address of a numeric host at `out`.
+priv fn socket_address(host: str, port: f64, out: u64) -> i32 needs { std.Unsafe, Win, Own } {
+    let text = c_copy(std.bytes.of_str(host))
+    let status = Own.address(own_proc(if host.contains(":") { c"uv_ip6_addr" } else { c"uv_ip4_addr" }),text,port.to_i32(),out)
+    free_mem(text)
+    status
+}
+priv fn callback(name: std.ffi.CStr) -> u64 needs { Win } { own_proc(name) }
+
+priv fn open_handle(kind: u32, value: u64) -> ps.Return needs { std.Unsafe, Win, Own } {
+    let l = main_loop()
+    if l == 0 { return status_fault(-4057) }
+    let b = new_block(kind)
+    if b == 0 { return status_fault(-4066) }
+    let h = b + H_HANDLE
+    let status = match kind {
+        1u32 => uv(c"uv_tcp_init",l,h,0u64),
+        2u32 => uv(c"uv_pipe_init",l,h,0u64),
+        3u32 => Own.flags(own_proc(c"uv_udp_init_ex"),l,h,value.to_u32()),
+        4u32 => uv(c"uv_fs_event_init",l,h,0u64),
+        6u32 => uv(c"uv_pipe_init",l,h,1u64),
+        7u32 => uv(c"uv_signal_init",l,h,0u64),
+        _ => -4071i32
+    }
+    // libuv leaves the data field alone, and every callback finds the block through it.
+    store64(h,b)
+    if status < 0 { drop_block(b)
+    return status_fault(status) }
+    if kind == KIND_SIGNAL {
+        let started = Own.signal(own_proc(c"uv_signal_start"),h,callback(c"br_on_signal"),value.to_i32())
+        if started < 0 { close_block(b)
+        return status_fault(started) }
+        let _ = uv(c"uv_unref",h,0u64,0u64)
+    }
+    number_return(load64(b + H_ID).to_f64())
+}
+priv fn close_block(b: u64) needs { std.Unsafe, Win, Own } {
+    store64(b + H_CLOSING,1u64)
+    Own.close(own_proc(c"uv_close"),b + H_HANDLE,callback(c"br_on_closed"))
+}
+/// Closes every handle and ends the children that belong to the session.
+priv fn close_host_handles() needs { std.Unsafe, Win, Own } {
+    let t = load64(process_state() + G_HOST)
+    if t == 0 { return }
+    for i in 1u64..SLOTS {
+        let b = load64(t + T_SLOTS + i * 8u64)
+        if b == 0 || load64(b + H_CLOSING) != 0 { continue }
+        if load64(b + H_KIND) == KIND_PROCESS.to_u64() { let _ = Own.kill(own_proc(c"uv_process_kill"),b + H_HANDLE,9i32) }
+        close_block(b)
+    }
+    let end = now_ns() + 1000000000u64
+    loop {
+        let left = 0u64
+        for i in 1u64..SLOTS { if load64(t + T_SLOTS + i * 8u64) != 0 { left += 1u64 } }
+        if left == 0 || now_ns() > end { break }
+        let _ = run_host()
+        let l = load64(process_state() + G_LOOP)
+        if l != 0 { let _ = Win.wait(load64(l + L_PORT),2u32) }
+    }
+    close_host()
+}
+
+priv fn host_loop(name: str, args: Vec<ps.Value>, grants: Grants) -> ps.Return needs { std.Unsafe, Win, Own } {
+    if name == "loop.take" { return queue_events() }
+    if name == "loop.run" { return run_host() }
+    if name == "loop.active" { return .Value { value: .Bool { value: native_active() } } }
+    if name == "loop.wait" { return .Value { value: .Bool { value: wait_native(number_arg(args,0).to_u32()) } } }
+    let id = number_arg(args,0)
+    if name == "loop.new" {
+        let kind = id.to_u32()
+        let allowed = match kind { 4u32 => grants.read, 6u32 | 7u32 => grants.process, _ => grants.net || (kind == 2u32 && grants.process) }
+        if !allowed { return fault(match kind { 4u32 => "Watching files requires --allow-read", 6u32 | 7u32 => "This needs --allow-process", _ => "Sockets require --allow-net" }) }
+        return open_handle(kind,number_arg(args,1).to_u64())
+    }
+    if name == "loop.lookup" || name == "loop.reverse" {
+        if !grants.net { return fault("DNS requires --allow-net") }
+        return lookup(name == "loop.reverse",args)
+    }
+    if name == "loop.spawn" {
+        if !grants.process { return fault("Starting a process requires --allow-process") }
+        return spawn_child(args)
+    }
+    let b = host_block(id.to_u64())
+    if b == 0 { return status_fault(-4083) }
+    let h = b + H_HANDLE
+    let data: Vec<u8> = []
+    match name {
+        "loop.close" => { close_block(b)
+        number_return(0.0) }
+        "loop.reset" => {
+            store64(b + H_CLOSING,1u64)
+            let status = uv(c"uv_tcp_close_reset",h,callback(c"br_on_closed"),0u64)
+            if status < 0 { store64(b + H_CLOSING,0u64) }
+            status_return(status)
+        }
+        "loop.kill" => status_return(Own.kill(own_proc(c"uv_process_kill"),h,number_arg(args,1).to_i32())),
+        "loop.read" => status_return(if number_arg(args,1) == 0.0 { uv(c"uv_read_stop",h,0u64,0u64) } else { uv(c"uv_read_start",h,callback(c"br_on_alloc"),callback(c"br_on_read")) }),
+        "loop.receive" => status_return(if number_arg(args,1) == 0.0 { uv(c"uv_udp_recv_stop",h,0u64,0u64) } else { uv(c"uv_udp_recv_start",h,callback(c"br_on_alloc"),callback(c"br_on_receive")) }),
+        "loop.listen" => status_return(Own.listen(own_proc(c"uv_listen"),h,number_arg(args,1).to_i32(),callback(c"br_on_connection"))),
+        "loop.accept" => accept_client(b),
+        "loop.bind" => bind_handle(b,args),
+        "loop.connect" => connect_handle(b,args),
+        "loop.write" => {
+            if args.len() > 2 && args[2u64] is .Bytes { data: given } { data = given.clone() }
+            if data.len() > FILE_MAX { return fault("One write moves at most 64 MiB") }
+            let q = new_request(number_arg(args,1).to_u64(),load64(b + H_ID),data)
+            sent_or_failed(q,Own.write(own_proc(c"uv_write"),q + Q_REQUEST,h,q + Q_BUFFER,if data.len() == 0 { 0u32 } else { 1u32 },callback(c"br_on_write")))
+        }
+        "loop.shutdown" => {
+            let q = new_request(number_arg(args,1).to_u64(),load64(b + H_ID),data)
+            sent_or_failed(q,uv(c"uv_shutdown",q + Q_REQUEST,h,callback(c"br_on_shutdown")))
+        }
+        "loop.send" => {
+            if args.len() > 2 && args[2u64] is .Bytes { data: given } { data = given.clone() }
+            let q = new_request(number_arg(args,1).to_u64(),load64(b + H_ID),data)
+            let to = 0u64
+            if arg_text(args,3).len() > 0 {
+                to = q + Q_REQUEST + 1200u64
+                let bad = socket_address(arg_text(args,3),number_arg(args,4),to)
+                if bad < 0 { free_host_request(q)
+                return status_fault(bad) }
+            }
+            sent_or_failed(q,Own.send(own_proc(c"uv_udp_send"),q + Q_REQUEST,h,q + Q_BUFFER,1u32,to,callback(c"br_on_sent")))
+        }
+        "loop.name" => handle_name(b,number_arg(args,1) != 0.0),
+        "loop.set" => set_option(b,args),
+        "loop.watch" => {
+            let path = c_copy(std.bytes.of_str(arg_text(args,1)))
+            let status = Own.flagged(own_proc(c"uv_fs_event_start"),h,callback(c"br_on_change"),path,number_arg(args,2).to_u32())
+            free_mem(path)
+            status_return(status)
+        }
+        _ => fault("Unknown loop operation")
+    }
+}
+priv fn sent_or_failed(q: u64, status: i32) -> ps.Return needs { std.Unsafe, Win } {
+    if status < 0 { free_host_request(q) }
+    status_return(status)
+}
+priv fn accept_client(b: u64) -> ps.Return needs { std.Unsafe, Win, Own } {
+    let made = open_handle(load64(b + H_KIND).to_u32(),0u64)
+    let .Value { value: .Number { value: id } } = made else { return made }
+    let client = host_block(id.to_u64())
+    let status = uv(c"uv_accept",b + H_HANDLE,client + H_HANDLE,0u64)
+    if status < 0 { close_block(client)
+    return status_fault(status) }
+    number_return(id)
+}
+priv fn bind_handle(b: u64, args: Vec<ps.Value>) -> ps.Return needs { std.Unsafe, Win, Own } {
+    let kind = load64(b + H_KIND).to_u32()
+    let h = b + H_HANDLE
+    if kind == KIND_PIPE {
+        let text = c_copy(std.bytes.of_str(arg_text(args,1)))
+        let status = uv(c"uv_pipe_bind",h,text,0u64)
+        free_mem(text)
+        return status_return(status)
+    }
+    let at = alloc(128u64)
+    let status = socket_address(arg_text(args,1),number_arg(args,2),at)
+    if status == 0 { status = Own.flags(own_proc(if kind == KIND_UDP { c"uv_udp_bind" } else { c"uv_tcp_bind" }),h,at,number_arg(args,3).to_u32()) }
+    free_mem(at)
+    status_return(status)
+}
+priv fn connect_handle(b: u64, args: Vec<ps.Value>) -> ps.Return needs { std.Unsafe, Win, Own } {
+    let kind = load64(b + H_KIND).to_u32()
+    let h = b + H_HANDLE
+    let host = arg_text(args,2)
+    if kind == KIND_UDP {
+        let at = alloc(128u64)
+        let status = if host.len() == 0 { 0i32 } else { socket_address(host,number_arg(args,3),at) }
+        if status == 0 { status = uv(c"uv_udp_connect",h,if host.len() == 0 { 0u64 } else { at },0u64) }
+        free_mem(at)
+        return status_return(status)
+    }
+    let q = new_request(number_arg(args,1).to_u64(),load64(b + H_ID),[])
+    let at = q + Q_REQUEST + 1200u64
+    if kind == KIND_PIPE {
+        let text = c_copy(std.bytes.of_str(host))
+        let status = Own.named(own_proc(c"uv_pipe_connect2"),q + Q_REQUEST,h,text,host.len(),0u32,callback(c"br_on_connect"))
+        free_mem(text)
+        return sent_or_failed(q,status)
+    }
+    let status = socket_address(host,number_arg(args,3),at)
+    if status == 0 { status = Own.call(own_proc(c"uv_tcp_connect"),q + Q_REQUEST,h,at,callback(c"br_on_connect")) }
+    sent_or_failed(q,status)
+}
+/// [family, port, address] of either end, or the name of a pipe.
+priv fn handle_name(b: u64, peer: bool) -> ps.Return needs { std.Unsafe, Win, Own } {
+    let kind = load64(b + H_KIND).to_u32()
+    let h = b + H_HANDLE
+    let at = alloc(1024u64)
+    if kind == KIND_PIPE || kind == KIND_IPC {
+        store64(at,1000u64)
+        let status = uv(if peer { c"uv_pipe_getpeername" } else { c"uv_pipe_getsockname" },h,at + 8u64,at)
+        let out = if status < 0 { status_fault(status) } else { ps.Return.Value { value: string_value(c_text(at + 8u64)) } }
+        free_mem(at)
+        return out
+    }
+    store32(at,128u32)
+    let status = uv(if kind == KIND_UDP { if peer { c"uv_udp_getpeername" } else { c"uv_udp_getsockname" } } else if peer { c"uv_tcp_getpeername" } else { c"uv_tcp_getsockname" },h,at + 8u64,at)
+    let out = if status < 0 { status_fault(status) } else { ps.Return.Value { value: string_value(address_text(at + 8u64)) } }
+    free_mem(at)
+    out
+}
+priv fn set_option(b: u64, args: Vec<ps.Value>) -> ps.Return needs { std.Unsafe, Win, Own } {
+    let h = b + H_HANDLE
+    let value = number_arg(args,2)
+    let on = if value > 0.0 { value.to_u64() } else { 0u64 }
+    let set = arg_text(args,1)
+    let status = match set {
+        "ref" => uv(if on == 0 { c"uv_unref" } else { c"uv_ref" },h,0u64,0u64),
+        "nodelay" => uv(c"uv_tcp_nodelay",h,on,0u64),
+        "keepalive" => uv(c"uv_tcp_keepalive",h,on,number_arg(args,3).to_u64()),
+        "broadcast" => uv(c"uv_udp_set_broadcast",h,on,0u64),
+        "ttl" => uv(c"uv_udp_set_ttl",h,on,0u64),
+        "multicast_ttl" => uv(c"uv_udp_set_multicast_ttl",h,on,0u64),
+        "multicast_loop" => uv(c"uv_udp_set_multicast_loop",h,on,0u64),
+        "receive_buffer" | "send_buffer" => {
+            let p = alloc(8u64)
+            store32(p,on.to_u32())
+            let done = uv(if set == "send_buffer" { c"uv_send_buffer_size" } else { c"uv_recv_buffer_size" },h,p,0u64)
+            let got = loadi(p)
+            free_mem(p)
+            if done < 0 { done } else { got }
+        }
+        "interface" | "join" | "leave" => {
+            let group = c_copy(std.bytes.of_str(arg_text(args,3)))
+            let near = if arg_text(args,4).len() == 0 { 0u64 } else { c_copy(std.bytes.of_str(arg_text(args,4))) }
+            let from = if arg_text(args,5).len() == 0 { 0u64 } else { c_copy(std.bytes.of_str(arg_text(args,5))) }
+            let action = if set == "join" { 1i32 } else { 0i32 }
+            let done = if set == "interface" { uv(c"uv_udp_set_multicast_interface",h,group,0u64) }
+                else if from != 0 { Own.source(own_proc(c"uv_udp_set_source_membership"),h,group,near,from,action) }
+                else { Own.group(own_proc(c"uv_udp_set_membership"),h,group,near,action) }
+            for p in [group,near,from] { free_mem(p) }
+            done
+        }
+        _ => -4071i32
+    }
+    status_return(status)
+}
+/// `loop.lookup` takes a tag, a host, a family and flags. `loop.reverse` takes a tag, an address and a port.
+priv fn lookup(reverse: bool, args: Vec<ps.Value>) -> ps.Return needs { std.Unsafe, Win, Own } {
+    let l = main_loop()
+    let _ = host_table()
+    let q = new_request(number_arg(args,0).to_u64(),0u64,[])
+    let req = q + Q_REQUEST
+    if reverse {
+        let at = alloc(128u64)
+        let status = socket_address(arg_text(args,1),number_arg(args,2),at)
+        if status == 0 { status = Own.reverse(own_proc(c"uv_getnameinfo"),l,req,callback(c"br_on_reverse"),at,0i32) }
+        free_mem(at)
+        return sent_or_failed(q,status)
+    }
+    let hints = alloc(48u64)
+    storei(hints,number_arg(args,3).to_i32())
+    storei(hints + 4u64,match number_arg(args,2).to_u32() { 4u32 => 2i32, 6u32 => 23i32, _ => 0i32 })
+    storei(hints + 8u64,1i32)
+    let node = c_copy(std.bytes.of_str(arg_text(args,1)))
+    let status = Own.lookup(own_proc(c"uv_getaddrinfo"),l,req,callback(c"br_on_lookup"),node,0u64,hints)
+    free_mem(node)
+    free_mem(hints)
+    sent_or_failed(q,status)
+}
+
+/// Texts: file, directory, flags, argument count, arguments, variable count or -1, variables,
+/// stream count, then a kind for each stream: 0 ignore, 1 pipe, 2 message channel, 3 inherit.
+/// Returns the process number, the handle and one handle per stream.
+priv fn spawn_child(args: Vec<ps.Value>) -> ps.Return needs { std.Unsafe, Win, Own } {
+    let held: Vec<u64> = []
+    let options = alloc(64u64)
+    held.push(options)
+    let file = c_copy(std.bytes.of_str(arg_text(args,0)))
+    held.push(file)
+    store64(options,callback(c"br_on_exit"))
+    store64(options + 8u64,file)
+    if arg_text(args,1).len() > 0 {
+        let dir = c_copy(std.bytes.of_str(arg_text(args,1)))
+        held.push(dir)
+        store64(options + 32u64,dir)
+    }
+    store32(options + 40u64,number_arg(args,2).to_u32())
+    let at = 3u64
+    for list in 0u64..2u64 {
+        let count = number_arg(args,at)
+        at += 1u64
+        if count < 0.0 { continue }
+        let block = alloc((count.to_u64() + 1u64) * 8u64)
+        held.push(block)
+        for i in 0u64..count.to_u64() {
+            let text = c_copy(std.bytes.of_str(arg_text(args,at + i)))
+            held.push(text)
+            store64(block + i * 8u64,text)
+        }
+        at += count.to_u64()
+        store64(options + 16u64 + list * 8u64,block)
+    }
+    let count = number_arg(args,at).to_u64()
+    let streams = alloc(count * 16u64 + 16u64)
+    held.push(streams)
+    storei(options + 44u64,count.to_i32())
+    store64(options + 48u64,streams)
+    let out: Vec<ps.Value> = []
+    let opened: Vec<u64> = []
+    let status = 0i32
+    for i in 0u64..count {
+        let kind = number_arg(args,at + 1u64 + i)
+        if kind == 1.0 || kind == 2.0 {
+            let .Value { value: .Number { value: id } } = open_handle(if kind == 2.0 { KIND_IPC } else { KIND_PIPE },0u64) else { status = -4066
+            break }
+            let b = host_block(id.to_u64())
+            opened.push(b)
+            // Readable and writable are the child's view. Overlapped pipes only where the child expects them.
+            store32(streams + i * 16u64,if i == 0 { 0x11u32 } else if i < 3 { 0x21u32 } else { 0x31u32 })
+            store64(streams + i * 16u64 + 8u64,b + H_HANDLE)
+            out.push(num(id))
+        } else {
+            if kind == 3.0 { store32(streams + i * 16u64,2u32)
+            store32(streams + i * 16u64 + 8u64,i.to_u32()) }
+            out.push(num(0.0))
+        }
+    }
+    let p = new_block(KIND_PROCESS)
+    if p == 0 { status = -4066 }
+    if status == 0 { status = uv(c"uv_spawn",main_loop(),p + H_HANDLE,options) }
+    for one in held { free_mem(one) }
+    if status < 0 {
+        for b in opened { close_block(b) }
+        // A failed spawn still leaves an initialized handle.
+        if p == 0 { return status_fault(status) }
+        store64(p + H_HANDLE,p)
+        if load64(p + H_HANDLE + U_LOOP) != 0 { close_block(p) } else { drop_block(p) }
+        return status_fault(status)
+    }
+    store64(p + H_HANDLE,p)
+    let result: Vec<ps.Value> = [num(loadi(p + H_HANDLE + 104u64).to_f64()),num(load64(p + H_ID).to_f64())]
+    result.append_move(out)
+    array_return(move result)
+}

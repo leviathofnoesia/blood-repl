@@ -1,0 +1,178 @@
+namespace ps
+
+priv fn nperf_define_observers(mut vm: Vm, exports: Slot) needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    let observer = nh_class(mut vm,exports,"PerformanceObserver",4502,[
+        ("observe",4540,0),("takeRecords",4541,0),("disconnect",4542,0),("_wants",4543,1),("_add",4544,1)
+    ])
+    let _ = nh_class(mut vm,exports,"PerformanceObserverEntryList",4500,[
+        ("getEntries",4545,0),("getEntriesByName",4546,2),("getEntriesByType",4547,1)
+    ])
+    let types = nperf_array(mut vm)
+    for name in ["dns","function","gc","http","http2","mark","measure","net","resource"] {
+        let s = nd_str(mut vm,name)
+        bi_core_array_push(mut vm,val_as_id(types),s)
+    }
+    let object = nd_global(mut vm,"Object")
+    let _ = nd_invoke(mut vm,object,"freeze",[types])
+    bi_core_def(mut vm,val_as_id(observer),"supportedEntryTypes",types,0u8)
+}
+
+// Include insertion index as a tie-breaker even on unstable native sorts.
+priv fn nperf_filter(mut vm: Vm, entries: Slot, op: u64, args: Vec<Slot>) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    let clear = op < 4515
+    let a = bi_core_arg(args,0)
+    let b = bi_core_arg(args,1)
+    let filter = if val_is_undef(a) && clear { "" } else { nd_text(mut vm,a) }
+    let sorted: Vec<(f64,u64,Slot)> = []
+    let result = nperf_array(mut vm)
+    let resources = 0u64
+    if !bi_arr_is_array(vm,entries) { return result }
+    let id = val_as_id(entries)
+    for i in 0u64..bi_core_array_len(vm,id) {
+        let e = bi_core_array_get(vm,id,i)
+        let ty = nd_get(mut vm,e,"entryType")
+        let kind = nd_text(mut vm,ty)
+        if op == 4517 && kind != filter { continue }
+        if op == 4516 || clear {
+            let name = nd_get(mut vm,e,"name")
+            let label = nd_text(mut vm,name)
+            if clear {
+                let target = if op == 4512 { "mark" } else if op == 4513 { "measure" } else { "resource" }
+                if kind == target && (val_is_undef(a) || label == filter) { continue }
+                if kind == "resource" { resources += 1u64 }
+                bi_core_array_push(mut vm,val_as_id(result),e)
+                continue
+            }
+            if label != filter || (!val_is_undef(b) && !ops_strict_eq(vm,b,ty)) { continue }
+        }
+        let stamp = nperf_num(mut vm,e,"startTime")
+        sorted.push((stamp,i,e))
+    }
+    if clear {
+        nh_reg(mut vm,"entries",result)
+        nh_reg(mut vm,"resourceCount",val_num(resources.to_f64()))
+        return SLOT_UNDEF
+    }
+    sorted.sort_by(|x: (f64,u64,Slot), y: (f64,u64,Slot)| -> std.Ordering {
+        if x.0 < y.0 || x.0 == y.0 && x.1 < y.1 { .Less }
+        else if x.0 > y.0 || x.0 == y.0 && x.1 > y.1 { .Greater } else { .Equal }
+    })
+    for pair in sorted { bi_core_array_push(mut vm,val_as_id(result),pair.2) }
+    result
+}
+
+priv fn nperf_queue(mut vm: Vm, obs: Slot, entry: Slot) needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    let buffer = nd_get(mut vm,obs,"_buffer")
+    if !bi_arr_is_array(vm,buffer) { return }
+    bi_core_array_push(mut vm,val_as_id(buffer),entry)
+    let queued = nd_get(mut vm,obs,"_queued")
+    if ops_truthy(vm,queued) { return }
+    nd_hide(mut vm,obs,"_queued",SLOT_TRUE)
+    let callback = nd_closure(mut vm,"",4548,0,obs)
+    let schedule = nd_global(mut vm,"setImmediate")
+    let _ = nd_call(mut vm,schedule,SLOT_UNDEF,[callback])
+}
+
+priv fn nperf_publish(mut vm: Vm, entry: Slot) needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    let listeners = nh_lookup(mut vm,"observers")
+    let kind = nd_get(mut vm,entry,"entryType")
+    for pair in nh_pairs(mut vm,listeners) {
+        let wanted = nh_find(mut vm,pair.1,kind,BI_MP_HAS)
+        if ops_truthy(vm,wanted) { nperf_queue(mut vm,pair.0,entry) }
+    }
+}
+
+priv fn nperf_disconnect(mut vm: Vm, obs: Slot) needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    let listeners = nh_lookup(mut vm,"observers")
+    let _ = nh_find(mut vm,listeners,obs,BI_MP_DELETE)
+    let buffer = nperf_array(mut vm)
+    let types = nh_map(mut vm)
+    nd_hide(mut vm,obs,"_buffer",buffer)
+    nd_hide(mut vm,obs,"_types",types)
+    nd_hide(mut vm,obs,"_mode",SLOT_UNDEF)
+}
+
+priv fn nperf_observe(mut vm: Vm, obs: Slot, opts: Slot) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    let options = if val_is_undef(opts) { nd_obj(mut vm) } else { opts }
+    let need = nd_internal(mut vm,"need")
+    let label = nd_str(mut vm,"options")
+    let _ = nd_invoke(mut vm,need,"object",[options,label])
+    let kinds = nd_get(mut vm,options,"entryTypes")
+    let kind = nd_get(mut vm,options,"type")
+    let buffered = nd_get(mut vm,options,"buffered")
+    if vm.has_exception { return SLOT_UNDEF }
+    if val_is_undef(kinds) && val_is_undef(kind) {
+        return nh_error(mut vm,"TypeError","ERR_MISSING_ARGS","The \"options.entryTypes\" or \"options.type\" argument must be specified")
+    }
+    if !val_is_nullish(kinds) && !val_is_nullish(kind) {
+        return nh_error(mut vm,"TypeError","ERR_INVALID_ARG_VALUE","options.entryTypes can not set with options.type together")
+    }
+    let old = nd_get(mut vm,obs,"_mode")
+    let single = ops_truthy(vm,kind)
+    if !val_is_undef(old) && ops_truthy(vm,old) != single {
+        return nh_error(mut vm,"Error","ERR_INVALID_STATE","PerformanceObserver can not change mode")
+    }
+    let types = nd_get(mut vm,obs,"_types")
+    let values: Vec<Slot> = [kind]
+    if !val_is_nullish(kinds) {
+        if !bi_arr_is_array(vm,kinds) { return nh_error(mut vm,"TypeError","ERR_INVALID_ARG_TYPE","options.entryTypes must be a string array") }
+        values = bi_core_array_like(mut vm,kinds) ?? []
+        types = nh_map(mut vm)
+        nd_hide(mut vm,obs,"_types",types)
+    }
+    nd_hide(mut vm,obs,"_mode",val_bool(single))
+    for t in values {
+        if !val_is_str(t) { continue }
+        let s = nd_text(mut vm,t)
+        if s == "dns" || s == "function" || s == "gc" || s == "http" || s == "http2" ||
+            s == "mark" || s == "measure" || s == "net" || s == "resource" {
+            nh_put(mut vm,types,t,SLOT_TRUE)
+        }
+    }
+    let size = bi_col_map_size(mut vm,types)
+    if !ops_truthy(vm,size) { nperf_disconnect(mut vm,obs); return SLOT_UNDEF }
+    let listeners = nh_lookup(mut vm,"observers")
+    nh_put(mut vm,listeners,obs,types)
+    if single && ops_truthy(vm,buffered) {
+        let entries = nh_lookup(mut vm,"entries")
+        let found = nperf_filter(mut vm,entries,4517,[kind])
+        let list = bi_core_array_like(mut vm,found) ?? []
+        for entry in list { nperf_queue(mut vm,obs,entry) }
+    }
+    SLOT_UNDEF
+}
+
+priv fn nperf_observer(mut vm: Vm, op: u64, obs: Slot, args: Vec<Slot>) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    let a = bi_core_arg(args,0)
+    if op == 4502 {
+        if !nh_check(mut vm,a,"callback") { return SLOT_UNDEF }
+        let object = nh_instance(mut vm,"PerformanceObserver")
+        nd_hide(mut vm,object,"_fn",a)
+        nperf_disconnect(mut vm,object)
+        return object
+    }
+    if op == 4540 { return nperf_observe(mut vm,obs,a) }
+    if op == 4542 { nperf_disconnect(mut vm,obs); return SLOT_UNDEF }
+    if op == 4543 {
+        let kinds = nd_get(mut vm,obs,"_types")
+        return nh_find(mut vm,kinds,a,BI_MP_HAS)
+    }
+    if op == 4544 { nperf_queue(mut vm,obs,a); return SLOT_UNDEF }
+    if op >= 4545 && op <= 4547 {
+        let list = nd_get(mut vm,obs,"_list")
+        return nperf_filter(mut vm,list,op-30u64,args)
+    }
+    let target = if op == 4548 { nd_env(vm) } else { obs }
+    let entries = nd_get(mut vm,target,"_buffer")
+    let fresh = nperf_array(mut vm)
+    nd_hide(mut vm,target,"_buffer",fresh)
+    if op == 4541 { return entries }
+    nd_hide(mut vm,target,"_queued",SLOT_FALSE)
+    if bi_arr_is_array(vm,entries) && bi_core_array_len(vm,val_as_id(entries)) > 0 {
+        let list = nh_instance(mut vm,"PerformanceObserverEntryList")
+        nd_hide(mut vm,list,"_list",entries)
+        let callback = nd_get(mut vm,target,"_fn")
+        let _ = nd_call(mut vm,callback,target,[list,target])
+    }
+    SLOT_UNDEF
+}

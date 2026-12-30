@@ -1,0 +1,169 @@
+namespace ps
+
+// The host enforces all file permissions. Keep the request shape in sync
+// with host_fs, including the distinction between absent and empty data.
+priv fn nfc_sys(mut vm: Vm, kind: u64, op: str, params: Vec<Slot>) -> Slot
+    needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    if vm.has_exception || vm.has_fatal { return SLOT_UNDEF }
+    let blank = nd_str(mut vm,"")
+    let path = nfc_def(bi_core_arg(params,0),blank)
+    let other = nfc_def(bi_core_arg(params,1),blank)
+    let fd = nfc_def(bi_core_arg(params,2),val_num(-1.0))
+    let a = nfc_def(bi_core_arg(params,3),val_num(0.0))
+    let b = nfc_def(bi_core_arg(params,4),val_num(0.0))
+    let data = bi_core_arg(params,5)
+    let args: Vec<Slot> = [val_num(kind.to_f64()),path,other,fd,a,b]
+    if !val_is_undef(data) { args.push(data) }
+    let result = nd_host(mut vm,"fs",args)
+    if vm.has_exception || vm.has_fatal { return SLOT_UNDEF }
+    if val_is_obj(result) {
+        let code = nd_get(mut vm,result,"errno")
+        if val_is_num(code) && val_as_num(code) < 0.0 {
+            return nfc_system_error(mut vm,result,op,path,other)
+        }
+    }
+    result
+}
+priv fn nfc_system_error(mut vm: Vm, result: Slot, op: str, path: Slot, other: Slot) -> Slot
+    needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    let make = nd_internal(mut vm,"systemError")
+    let call = nd_str(mut vm,op)
+    let a = if ops_truthy(vm,path) { path } else { SLOT_UNDEF }
+    let b = if ops_truthy(vm,other) { other } else { SLOT_UNDEF }
+    let err = nd_call(mut vm,make,SLOT_UNDEF,[result,call,a,b])
+    if !vm.has_exception && !vm.has_fatal { vm_throw(mut vm,err) }
+    SLOT_UNDEF
+}
+priv fn nfc_exists(mut vm: Vm, path: Slot) -> bool
+    needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    let p = nfc_path(mut vm,path,"path")
+    let _ = nfc_sys(mut vm,12,"access",[p])
+    if vm.has_exception {
+        let err = nfc_take_error(mut vm)
+        let msg = nd_get(mut vm,err,"message")
+        if nd_text(mut vm,msg).contains("--allow") { vm_throw(mut vm,err) }
+        return false
+    }
+    !vm.has_fatal
+}
+priv fn nfc_open(mut vm: Vm, p: Slot, f: Slot, m: Slot) -> Slot
+    needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    let path = nfc_path(mut vm,p,"path")
+    let flags = nfc_flags(mut vm,f,"flags")
+    let mode = nfc_mode(mut vm,m,"mode",val_num(438.0))
+    nfc_sys(mut vm,1,"open",[path,SLOT_UNDEF,SLOT_UNDEF,flags,mode])
+}
+priv fn nfc_close(mut vm: Vm, fd: Slot)
+    needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    let failed = vm.has_exception
+    let err = if failed { nfc_take_error(mut vm) } else { SLOT_UNDEF }
+    let _ = nfc_sys(mut vm,2,"close",[SLOT_UNDEF,SLOT_UNDEF,fd])
+    if failed && !vm.has_exception { vm_throw(mut vm,err) }
+}
+priv fn nfc_simple(mut vm: Vm, op: u64, p: Slot, a: Slot, b: Slot) -> Slot
+    needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    let none = SLOT_UNDEF
+    if op == 3401 {
+        let mode = nfc_def(a,val_num(0.0))
+        nfc_int(mut vm,mode,"mode",0.0,7.0)
+        let path = nfc_path(mut vm,p,"path")
+        let _ = nfc_sys(mut vm,12,"access",[path,none,none,mode])
+    } else if op == 3402 || op == 3407 || op == 3414 {
+        nfc_int(mut vm,a,"uid",-1.0,4294967295.0)
+        nfc_int(mut vm,b,"gid",-1.0,4294967295.0)
+        if op == 3407 { let _ = nfc_fd(mut vm,p,"fd") }
+        else {
+            let path = nfc_path(mut vm,p,"path")
+            if op == 3402 { let _ = nfc_sys(mut vm,26,"chown",[path]) }
+            else { let _ = nfc_sys(mut vm,30,"lchown",[path]) }
+        }
+    } else if op == 3403 || op == 3408 {
+        let path = if op == 3403 { nfc_path(mut vm,p,"path") } else { none }
+        let fd = if op == 3408 { nfc_fd(mut vm,p,"fd") } else { none }
+        let mode = nfc_mode(mut vm,a,"mode",none)
+        if op == 3403 { let _ = nfc_sys(mut vm,13,"chmod",[path,none,fd,mode]) }
+        else { let _ = nfc_sys(mut vm,14,"fchmod",[path,none,fd,mode]) }
+    } else if op == 3404 || op == 3409 || op == 3411 {
+        let fd = nfc_fd(mut vm,p,"fd")
+        if op == 3404 { let _ = nfc_sys(mut vm,2,"close",[none,none,fd]) }
+        else if op == 3409 { let _ = nfc_sys(mut vm,16,"fdatasync",[none,none,fd]) }
+        else { let _ = nfc_sys(mut vm,15,"fsync",[none,none,fd]) }
+    } else if op == 3405 || op == 3406 {
+        let source = nfc_path(mut vm,p,"src")
+        let dest = nfc_path(mut vm,a,"dest")
+        if op == 3405 {
+            let mode = nfc_coal(b,val_num(0.0))
+            nfc_int(mut vm,mode,"mode",0.0,7.0)
+            let _ = nfc_sys(mut vm,29,"copyfile",[source,dest,none,mode])
+        } else {
+            let dir = nd_load(mut vm,"internal/fs_dir")
+            let _ = nd_invoke(mut vm,dir,"cpSync",[source,dest,b])
+        }
+    } else if op == 3412 || op == 3431 {
+        let n = nfc_def(a,val_num(0.0))
+        nfc_need(mut vm,"int",n,"len")
+        let len = nfc_num(mut vm,n)
+        let fd = if op == 3431 { nfc_open(mut vm,p,val_num(2.0),none) } else { nfc_fd(mut vm,p,"fd") }
+        if vm.has_exception || vm.has_fatal { return none }
+        let _ = nfc_sys(mut vm,9,"ftruncate",[none,none,fd,if len < 0.0 { val_num(0.0) } else { n }])
+        if op == 3431 { nfc_close(mut vm,fd) }
+    } else if op == 3413 || op == 3417 || op == 3433 {
+        let path = if op == 3413 { none } else { nfc_path(mut vm,p,"path") }
+        let fd = if op == 3413 { nfc_fd(mut vm,p,"fd") } else { none }
+        let at = nfc_time(mut vm,a,if op == 3413 { "atime" } else { "time" })
+        let mt = nfc_time(mut vm,b,if op == 3413 { "mtime" } else { "time" })
+        let times: Vec<Slot> = [path,none,fd,at,mt]
+        if op == 3413 { let _ = nfc_sys(mut vm,11,"futime",times) }
+        else if op == 3417 { let _ = nfc_sys(mut vm,36,"lutime",times) }
+        else { let _ = nfc_sys(mut vm,10,"utime",times) }
+    } else if op == 3415 || op == 3425 {
+        let source = nfc_path(mut vm,p,if op == 3415 { "existingPath" } else { "oldPath" })
+        let dest = nfc_path(mut vm,a,"newPath")
+        if op == 3415 { let _ = nfc_sys(mut vm,23,"link",[source,dest]) }
+        else { let _ = nfc_sys(mut vm,21,"rename",[source,dest]) }
+    } else if op == 3427 || op == 3432 {
+        if op == 3427 {
+            let recursive = nfc_get(mut vm,a,"recursive")
+            if !val_is_undef(recursive) { return nfc_bad(mut vm,"badValue","options.recursive",recursive,"is no longer supported") }
+        }
+        let path = nfc_path(mut vm,p,"path")
+        if op == 3427 { let _ = nfc_sys(mut vm,18,"rmdir",[path]) }
+        else { let _ = nfc_sys(mut vm,17,"unlink",[path]) }
+    }
+    none
+}
+
+priv fn nfcore_call(mut vm: Vm, op: u64, receiver: Slot, args: Vec<Slot>, ctor: bool) -> Slot
+    needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    let p = bi_core_arg(args,0)
+    let a = bi_core_arg(args,1)
+    let b = bi_core_arg(args,2)
+    if op < 3306 {
+        let fallback = match op { 3300 => "path", 3301 => "fd", 3302 => "flags", 3303 => "mode", _ => "time" }
+        let key = if val_is_undef(a) || op == 3305 { fallback } else { nd_text(mut vm,a) }
+        return match op {
+            3300 => nfc_path(mut vm,p,key), 3301 => nfc_fd(mut vm,p,key), 3302 => nfc_flags(mut vm,p,key),
+            3303 => nfc_mode(mut vm,p,key,b), _ => nfc_time(mut vm,p,key)
+        }
+    }
+    if op == 3306 { return nfc_options(mut vm,p) }
+    if op == 3307 { return nfc_encoding(mut vm,p,a) }
+    if op == 3308 {
+        let kind = nfc_num(mut vm,p).to_u64()
+        let key = nd_text(mut vm,a)
+        let rest: Vec<Slot> = []
+        for i in 2u64..args.len() { rest.push(args[i]) }
+        return nfc_sys(mut vm,kind,key,rest)
+    }
+    if op < 3400 { return nfc_class_call(mut vm,op,receiver,args,ctor) }
+    return match op {
+        3400 | 3434 => nfc_write_file(mut vm,p,a,b,op == 3400),
+        3410 | 3416 | 3428 | 3429 => nfc_stat(mut vm,op,p,a),
+        3420 => nfc_open(mut vm,p,a,b),
+        3422 => nfc_read_file(mut vm,p,a),
+        3436 | 3437 | 3438 | 3439 => nfc_io(mut vm,op,args),
+        3440 => val_bool(nfc_exists(mut vm,p)),
+        3418 | 3419 | 3421 | 3423 | 3424 | 3426 | 3430 | 3435 | 3441 | 3442 | 3443 | 3444 => nfc_dir(mut vm,op,p,a,b),
+        _ => nfc_simple(mut vm,op,p,a,b)
+    }
+}

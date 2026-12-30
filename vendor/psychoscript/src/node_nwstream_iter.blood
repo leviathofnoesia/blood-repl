@@ -1,0 +1,177 @@
+namespace ps
+
+priv fn nweb_from(mut vm: Vm, input: Slot) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    let iter = SLOT_UNDEF
+    if !val_is_nullish(input) {
+        for key in [SYM_ASYNC_ITERATOR,SYM_ITERATOR] {
+            let method = ops_get_prop(mut vm,input,key,true) ?? SLOT_UNDEF
+            if vm.has_exception { return SLOT_UNDEF }
+            if !val_is_nullish(method) {
+                iter = nd_call(mut vm,method,input,[])
+                if !val_is_nullish(iter) { break }
+            }
+        }
+    }
+    if !ops_truthy(vm,iter) {
+        let util = nd_load(mut vm,"util")
+        let inspected = nd_invoke(mut vm,util,"inspect",[input])
+        let text = nd_text(mut vm,inspected)
+        let e = nweb_coded(mut vm,"ERR_ARG_NOT_ITERABLE","$text is not iterable")
+        return nweb_throw(mut vm,e)
+    }
+    let source = nweb_obj(mut vm,"iter",iter)
+    nweb_bind(mut vm,source,"pull",6201u64,source)
+    nweb_bind(mut vm,source,"cancel",6239u64,source)
+    let strategy = nweb_obj(mut vm,"highWaterMark",val_num(0.0))
+    nweb_make(mut vm,0u64,[source,strategy])
+}
+
+priv fn nweb_iter_op(mut vm: Vm, op: u64, target: Slot, env: Slot, a: Slot, b: Slot) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    if op == 6200 { return nweb_from(mut vm,a) }
+    if op == 6201 || op == 6239 {
+        let iter = nd_get(mut vm,env,"iter")
+        if op == 6239 {
+            let p = nweb_attempt(mut vm,iter,"return",[a])
+            return nweb_then(mut vm,p,env,6127u64,0u64)
+        }
+        let next = nd_invoke(mut vm,iter,"next",[])
+        let p = nweb_async(mut vm,next)
+        return nweb_then(mut vm,p,a,6202u64,0u64)
+    }
+    if op == 6202 {
+        if !val_is_obj(a) || ops_is_callable(vm,a) {
+            return nweb_wrong(mut vm,"The promise returned by the iterator.next() method must fulfill with an object")
+        }
+        if nweb_bool(mut vm,a,"done") { return nd_invoke(mut vm,env,"close",[]) }
+        let value = nd_get(mut vm,a,"value")
+        let p = nweb_async(mut vm,value)
+        return nweb_then(mut vm,p,env,6203u64,0u64)
+    }
+    if op == 6203 { return nd_invoke(mut vm,env,"enqueue",[a]) }
+    if op == 6204 {
+        let reader = nweb_make(mut vm,1u64,[target])
+        if vm.has_exception { return SLOT_UNDEF }
+        let state = nweb_obj(mut vm,"reader",reader)
+        let skip = nweb_bool(mut vm,a,"preventCancel")
+        nd_set(mut vm,state,"preventCancel",val_bool(skip))
+        let last = nweb_async(mut vm,SLOT_UNDEF)
+        nd_set(mut vm,state,"last",last)
+        let iter = nd_obj(mut vm)
+        let next = nd_closure(mut vm,"next",6205u64,0u8,state)
+        let end = nd_closure(mut vm,"return",6206u64,1u8,state)
+        nd_set(mut vm,iter,"next",next)
+        nd_set(mut vm,iter,"return",end)
+        let identity = nd_func(mut vm,"[Symbol.asyncIterator]",6241u64,0u8)
+        obj_define_prop(mut vm.heap,val_as_id(iter),SYM_ASYNC_ITERATOR,true,identity,PROP_HIDDEN)
+        return iter
+    }
+    if op == 6241 { return target }
+    if op == 6205 || op == 6206 {
+        let job = nweb_obj(mut vm,"owner",env)
+        nd_set(mut vm,job,"end",val_bool(op == 6206))
+        nd_set(mut vm,job,"value",if op == 6206 { a } else { SLOT_UNDEF })
+        let last = nd_get(mut vm,env,"last")
+        let p = nweb_then(mut vm,last,job,6207u64,6207u64)
+        nd_set(mut vm,env,"last",p)
+        return p
+    }
+    let state = nd_get(mut vm,env,"owner")
+    let reader = nd_get(mut vm,state,"reader")
+    let value = nd_get(mut vm,env,"value")
+    if op == 6240 { return nweb_result(mut vm,value,true) }
+    if op == 6207 {
+        if nweb_bool(mut vm,state,"done") { return nweb_result(mut vm,value,true) }
+        if nweb_bool(mut vm,env,"end") {
+            nd_set(mut vm,state,"done",SLOT_TRUE)
+            let skip = nweb_bool(mut vm,state,"preventCancel")
+            let p = if skip { SLOT_UNDEF } else { nd_invoke(mut vm,reader,"cancel",[value]) }
+            let _ = nd_invoke(mut vm,reader,"releaseLock",[])
+            if skip { return nweb_result(mut vm,value,true) }
+            return nweb_then(mut vm,p,env,6240u64,0u64)
+        }
+        let p = nweb_attempt(mut vm,reader,"read",[])
+        return nweb_then(mut vm,p,env,6208u64,6209u64)
+    }
+    if op == 6209 || nweb_bool(mut vm,a,"done") {
+        nd_set(mut vm,state,"done",SLOT_TRUE)
+        let _ = nd_invoke(mut vm,reader,"releaseLock",[])
+    }
+    if op == 6209 { return nweb_throw(mut vm,a) }
+    a
+}
+
+priv fn nweb_tee_read(mut vm: Vm, env: Slot) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    if nweb_bool(mut vm,env,"busy") {
+        nd_set(mut vm,env,"again",SLOT_TRUE)
+        return nweb_async(mut vm,SLOT_UNDEF)
+    }
+    nd_set(mut vm,env,"busy",SLOT_TRUE)
+    nd_set(mut vm,env,"again",SLOT_FALSE)
+    let reader = nd_get(mut vm,env,"reader")
+    let p = nweb_attempt(mut vm,reader,"read",[])
+    nweb_then(mut vm,p,env,6213u64,6214u64)
+}
+
+priv fn nweb_tee_op(mut vm: Vm, op: u64, target: Slot, env: Slot, a: Slot) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    if op == 6210 || op == 6211 {
+        let st = if op == 6210 { target } else { a }
+        let reader = nd_invoke(mut vm,st,"getReader",[])
+        if vm.has_exception { return SLOT_UNDEF }
+        let state = nweb_state(mut vm,st)
+        let bytes = nweb_bool(mut vm,state,"bytes")
+        let shared = nweb_obj(mut vm,"reader",reader)
+        nd_set(mut vm,shared,"bytes",val_bool(bytes))
+        let _ = nweb_reset(mut vm,shared,"ended")
+        let branches = nweb_array(mut vm,[])
+        nd_set(mut vm,shared,"branches",branches)
+        for i in 0u64..2u64 {
+            let source = nd_obj(mut vm)
+            if bytes { nweb_label(mut vm,source,"type","bytes") }
+            nweb_bind(mut vm,source,"pull",6212u64,shared)
+            nweb_bind(mut vm,source,"cancel",6215u64+i,shared)
+            let branch = nweb_make(mut vm,0u64,[source])
+            nweb_push(mut vm,branches,branch)
+        }
+        let closed = nd_get(mut vm,reader,"closed")
+        let _ = nweb_then(mut vm,closed,shared,0u64,6214u64)
+        return branches
+    }
+    if op == 6212 { return nweb_tee_read(mut vm,env) }
+    if op == 6215 || op == 6216 {
+        nd_set(mut vm,env,if op == 6215 { "dead0" } else { "dead1" },SLOT_TRUE)
+        nd_set(mut vm,env,if op == 6215 { "reason0" } else { "reason1" },a)
+        if nweb_bool(mut vm,env,"dead0") && nweb_bool(mut vm,env,"dead1") {
+            let reader = nd_get(mut vm,env,"reader")
+            let first = nd_get(mut vm,env,"reason0")
+            let second = nd_get(mut vm,env,"reason1")
+            let reasons = nweb_array(mut vm,[first,second])
+            let p = nd_invoke(mut vm,reader,"cancel",[reasons])
+            nweb_settle(mut vm,env,"ended",p,false)
+        }
+        return nd_get(mut vm,env,"ended")
+    }
+    let branches = nd_get(mut vm,env,"branches")
+    let done = op == 6214 || nweb_bool(mut vm,a,"done")
+    for i in 0u64..2u64 {
+        if nweb_bool(mut vm,env,if i == 0 { "dead0" } else { "dead1" }) { continue }
+        let branch = bi_core_array_get(vm,val_as_id(branches),i)
+        let s = nweb_state(mut vm,branch)
+        let c = nd_get(mut vm,s,"controller")
+        if op == 6214 { nweb_end(mut vm,s,true,a) }
+        else if done {
+            if !nweb_bool(mut vm,s,"closing") { let _ = nd_invoke(mut vm,c,"close",[]) }
+        } else {
+            let v = nd_get(mut vm,a,"value")
+            let chunk = if i == 1 && nweb_bool(mut vm,env,"bytes") { nd_invoke(mut vm,v,"slice",[]) } else { v }
+            let _ = nweb_enqueue(mut vm,s,chunk)
+        }
+        if vm.has_exception {
+            let e = nweb_catch(mut vm)
+            return nweb_tee_op(mut vm,6214u64,target,env,e)
+        }
+    }
+    nd_set(mut vm,env,"busy",SLOT_FALSE)
+    if done { nweb_settle(mut vm,env,"ended",SLOT_UNDEF,false) }
+    else if nweb_bool(mut vm,env,"again") { return nweb_tee_read(mut vm,env) }
+    SLOT_UNDEF
+}

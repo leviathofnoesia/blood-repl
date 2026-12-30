@@ -1,0 +1,52 @@
+namespace ps
+
+// Read the storage range directly so a short inspection of a large Buffer
+// never materializes its full byte array or its numeric property names.
+priv fn nbuf_inspect(mut vm: Vm, state: Slot, receiver: Slot, opts: Slot) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    let .Some(id) = bi_typed_buf_self(mut vm,receiver) else { return SLOT_UNDEF }
+    let .Some(view) = bi_typed_view_of(vm,id) else { return SLOT_UNDEF }
+    let shown = nd_get(mut vm,state,"shown")
+    let len = if bi_typed_view_fits(vm,view) { view.byte_len } else { 0u64 }
+    let take = if val_as_num(shown) < len.to_f64() { val_as_num(shown).to_u64() } else { len }
+    let bytes = bi_typed_copy_range(vm,view.store_id.to_u64(),view.byte_offset,view.byte_offset + take)
+    let hex = bi_typed_hex_encode(bytes)
+    let content = ""
+    for i in 0u64..take {
+        if i != 0 { content.push(" ") }
+        content.push(hex[(2u64*i)..(2u64*i+2u64)])
+    }
+    if take < len {
+        let n = len - take
+        content.push(" ... $n more byte")
+        if n > 1 { content.push("s") }
+    }
+    if ops_truthy(vm,opts) {
+        let keys = obj_own_keys(vm.heap,id,false,false)
+        let extras = nd_obj(mut vm)
+        let found = false
+        for k in keys {
+            if ops_key_is_index(vm,k.key,k.is_sym) { continue }
+            let .Some(value) = bi_core_read_key(mut vm,receiver,k) else { return SLOT_UNDEF }
+            obj_define_prop(mut vm.heap,val_as_id(extras),k.key,k.is_sym,value,PROP_DEFAULT)
+            found = true
+        }
+        if found {
+            let options = nd_obj(mut vm)
+            let _ = bi_core_object_assign(mut vm,[options,opts])
+            nd_set(mut vm,options,"breakLength",val_num(std.f64.INFINITY))
+            nd_set(mut vm,options,"compact",val_bool(true))
+            let util = nd_load(mut vm,"util")
+            let result = nd_invoke(mut vm,util,"inspect",[extras,options])
+            let rendered = nd_text(mut vm,result)
+            if rendered.len() >= 4 && rendered.starts_with("{ ") && rendered.ends_with(" }") {
+                if content.len() > 0 { content.push(", ") }
+                content.push(rendered[2u64..(rendered.len()-2u64)])
+            }
+        }
+    }
+    let ctor = nd_get(mut vm,receiver,"constructor")
+    let name = if val_is_obj(ctor) { nd_get(mut vm,ctor,"name") } else { SLOT_UNDEF }
+    let label = if val_is_str(name) { nd_text(mut vm,name) } else { "Buffer" }
+    let rendered = if content.len() == 0 { "<$label>" } else { "<$label $content>" }
+    val_str(str_alloc(mut vm.strs,rendered))
+}

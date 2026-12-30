@@ -1,0 +1,219 @@
+namespace ps
+
+// Keep host functions and the module cache private to this VM.
+priv fn nd_set_global(mut vm: Vm, name: str, value: Slot) {
+    vm_define_global(mut vm,name,value)
+    vm.glob_cache_idx = 0xffff_ffffu32
+    let global = val_obj(vm.global_obj)
+    nd_hide(mut vm,global,name,value)
+}
+
+priv fn nboot_lazy(mut vm: Vm, source: str, name: str) {
+    let info = nd_obj(mut vm)
+    let module_name = nd_str(mut vm,source)
+    let key = str_intern(mut vm.strs,name)
+    nd_set(mut vm,info,"module",module_name)
+    nd_set(mut vm,info,"name",val_str(key))
+    let getter = nd_closure(mut vm,"get",7106u64,0u8,info)
+    let setter = nd_closure(mut vm,"set",7107u64,1u8,info)
+    let acc = heap_alloc_accessor(mut vm.heap,getter,setter)
+    let _ = vm.globals.remove(key)
+    obj_define_prop(mut vm.heap,vm.global_obj,key,false,Slot { raw: acc.to_u64() },PROP_HIDDEN | PROP_ACCESSOR)
+    vm.glob_cache_idx = 0xffff_ffffu32
+}
+
+priv fn nboot_base(mut vm: Vm) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    let win = nd_internal(mut vm,"win32")
+    let cwd = nd_internal(mut vm,"dir")
+    let file = nd_str(mut vm,"[eval]")
+    nd_invoke(mut vm,win,"join",[cwd,file])
+}
+
+priv fn nboot_import(mut vm: Vm, name: Slot, space: bool, dynamic: bool) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    let loader = nd_load(mut vm,"internal/loader")
+    if !space { return nd_invoke(mut vm,loader,"fromTop",[name]) }
+    let known = nd_invoke(mut vm,loader,"isBuiltin",[name])
+    if ops_truthy(vm,known) {
+        let built = nd_invoke(mut vm,loader,"builtin",[name])
+        return nd_invoke(mut vm,loader,"namespace",[built])
+    }
+    let base = nboot_base(mut vm)
+    if dynamic { return nd_invoke(mut vm,loader,"later",[name,base]) }
+    let req = nd_invoke(mut vm,loader,"requireFrom",[base])
+    nd_invoke(mut vm,req,"__esm",[name])
+}
+
+priv fn nboot_call(mut vm: Vm, op: u64, _receiver: Slot, args: Vec<Slot>, _ctor: bool) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    let a = bi_core_arg(args,0u64)
+    let b = bi_core_arg(args,1u64)
+    let c = bi_core_arg(args,2u64)
+    if op == 7100 {
+        let name = nd_text(mut vm,a)
+        return nd_load(mut vm,name)
+    }
+    if op == 7101 { return nd_internal(mut vm,"dir") }
+    if op == 7102 {
+        let api = vm.hooks[4u64]
+        nd_set(mut vm,api,"dir",a)
+        return SLOT_UNDEF
+    }
+    if op == 7103 { return val_bool(val_is_obj(a)) }
+    if op == 7104 {
+        if !val_is_obj(a) { vm_throw_type(mut vm,"Expected an object"); return SLOT_UNDEF }
+        let key = b
+        if !val_is_sym(b) && !val_is_str(b) {
+            let name = nd_text(mut vm,b)
+            key = nd_str(mut vm,name)
+        }
+        let flags = if ops_truthy(vm,bi_core_arg(args,3u64)) { PROP_DEFAULT } else { PROP_HIDDEN }
+        obj_define_prop(mut vm.heap,val_as_id(a),val_as_id(key),val_is_sym(key),c,flags)
+        return a
+    }
+    if op == 7105 {
+        let name = nd_text(mut vm,a)
+        nd_set_global(mut vm,name,b)
+        return SLOT_UNDEF
+    }
+    if op == 7106 || op == 7107 {
+        let info = nd_env(vm)
+        let key = nd_get(mut vm,info,"name")
+        let name = nd_text(mut vm,key)
+        if op == 7107 { nd_set_global(mut vm,name,a); return SLOT_UNDEF }
+        let module_key = nd_get(mut vm,info,"module")
+        let source = nd_text(mut vm,module_key)
+        let obj = nd_load(mut vm,source)
+        let value = obj
+        if name == "require" {
+            let base = nd_func(mut vm,"base",7108u64,0u8)
+            value = nd_invoke(mut vm,obj,"requireFrom",[base])
+        } else if source != "process" && !val_is_nullish(obj) { value = nd_get(mut vm,obj,name) }
+        if !vm.has_exception && !vm.has_fatal { nd_set_global(mut vm,name,value) }
+        return value
+    }
+    if op == 7108 { return nboot_base(mut vm) }
+    if op == 7109 { return nboot_import(mut vm,a,ops_truthy(vm,b),ops_truthy(vm,c)) }
+    if !val_is_obj(a) {
+        let bad = nd_internal(mut vm,"badType")
+        let target = nd_str(mut vm,"targetObject")
+        let kind = nd_str(mut vm,"of type object")
+        let err = nd_call(mut vm,bad,SLOT_UNDEF,[target,kind,a])
+        vm_throw(mut vm,err)
+        return SLOT_UNDEF
+    }
+    let base = nd_global(mut vm,"Error")
+    let msg = nd_get(mut vm,a,"message")
+    if val_is_nullish(msg) { msg = nd_str(mut vm,"") }
+    let err = nd_new(mut vm,base,[msg])
+    let stack = nd_get(mut vm,err,"stack")
+    nd_hide(mut vm,a,"stack",stack)
+    SLOT_UNDEF
+}
+
+priv fn nd_setup(mut vm: Vm, opts: ReplOptions, source: str) needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    let mark = vm.stack.len()
+    mirror_globals(mut vm)
+    let api = val_obj(bi_core_new_object(mut vm,-1i32))
+    vm.hooks[4u64] = api
+    if opts.eval_mode { nd_set(mut vm,api,"evalSource",nd_str(mut vm,source)) }
+    let cache = val_obj(bi_core_new_object(mut vm,-1i32))
+    vm.hooks[6u64] = cache
+    for item in [("hostCall",23i64,2u8),("register",24i64,2u8),("now",25i64,0u8),
+                 ("compile",27i64,1u8),("weak",28i64,1u8),("memory",29i64,1u8),("makeProxy",21i64,1u8)] {
+        bi_core_method(mut vm,val_as_id(api),item.0,BI_GLOBAL_FN,item.1,item.2)
+    }
+    for item in [("canRead",opts.files),("canWrite",opts.writes),("canNet",opts.net),("canNative",opts.addons),("canProcess",opts.processes)] {
+        nd_set(mut vm,api,item.0,val_bool(item.1))
+    }
+    for item in [("dir",opts.cwd.clone()),("home",opts.home.clone()),("temp",opts.temp.clone())] {
+        let value = nd_str(mut vm,item.1)
+        nd_set(mut vm,api,item.0,value)
+    }
+    for item in [("load",7100u64,1u8),("cwd",7101u64,0u8),("setCwd",7102u64,1u8),
+                 ("isObject",7103u64,1u8),("define",7104u64,3u8),("setGlobal",7105u64,2u8)] {
+        nd_method(mut vm,api,item.0,item.1,item.2)
+    }
+    let clock = nd_invoke(mut vm,api,"now",[])
+    nd_set(mut vm,api,"started",clock)
+    let worker = nd_host(mut vm,"worker.id",[])
+    nd_set(mut vm,api,"worker",worker)
+    let console = nd_global(mut vm,"console")
+    let crypto = nd_global(mut vm,"crypto")
+    nd_set(mut vm,api,"nativeConsole",console)
+    nd_set(mut vm,api,"nativeCrypto",crypto)
+    nerr_setup(mut vm)
+    nweak_setup(mut vm)
+    nproxy_setup(mut vm)
+    let win = npath_module(mut vm,"path")
+    let posix = npath_module(mut vm,"path/posix")
+    for obj in [api,win,posix] {
+        nd_set(mut vm,obj,"win32",win)
+        nd_set(mut vm,obj,"posix",posix)
+    }
+    nd_set(mut vm,cache,"path",win)
+    nd_set(mut vm,cache,"path/win32",win)
+    nd_set(mut vm,cache,"path/posix",posix)
+    let loader = nd_func(mut vm,"loadModule",7109u64,3u8)
+    vm.hooks[0u64] = loader
+    let exports = ntimer_globals(mut vm)
+    for name in ["Timeout","Immediate","timers","nextTick"] {
+        let value = nd_get(mut vm,exports,name)
+        nd_set(mut vm,api,name,value)
+    }
+    let timers = nd_internal(mut vm,"timers")
+    for name in ["setTimeout","setInterval","setImmediate","clearTimeout","clearInterval","clearImmediate"] {
+        let value = nd_get(mut vm,timers,name)
+        nd_set_global(mut vm,name,value)
+    }
+    let queue = nd_get(mut vm,exports,"queueMicrotask")
+    nd_set_global(mut vm,"queueMicrotask",queue)
+    let global = val_obj(vm.global_obj)
+    nd_set_global(mut vm,"global",global)
+    let err = nd_global(mut vm,"Error")
+    nd_set(mut vm,err,"stackTraceLimit",val_num(10.0))
+    let capture = nd_func(mut vm,"captureStackTrace",7110u64,1u8)
+    nd_hide(mut vm,err,"captureStackTrace",capture)
+    let intl = nd_load(mut vm,"internal/intl")
+    nd_set_global(mut vm,"Intl",intl)
+    let logger = nd_load(mut vm,"console")
+    nd_set_global(mut vm,"console",logger)
+    for name in ["process"] {
+        nboot_lazy(mut vm,"process",name)
+    }
+    for name in ["Event","EventTarget","CustomEvent","MessageEvent","CloseEvent","ErrorEvent","DOMException","QuotaExceededError","AbortSignal","AbortController"] {
+        nboot_lazy(mut vm,"internal/events",name)
+    }
+    for name in ["Blob","File","FormData"] {
+        nboot_lazy(mut vm,"internal/blob",name)
+    }
+    for name in ["fetch","Response","Request"] {
+        nboot_lazy(mut vm,"internal/fetch",name)
+    }
+    for name in ["WebSocket","EventSource"] {
+        nboot_lazy(mut vm,"internal/websocket",name)
+    }
+    for name in ["ReadableStream","ReadableStreamDefaultReader","ReadableStreamBYOBReader","ReadableStreamBYOBRequest","ReadableByteStreamController","ReadableStreamDefaultController","WritableStream","WritableStreamDefaultWriter","WritableStreamDefaultController","TransformStream","TransformStreamDefaultController","ByteLengthQueuingStrategy","CountQueuingStrategy","TextEncoderStream","TextDecoderStream","CompressionStream","DecompressionStream"] {
+        nboot_lazy(mut vm,"stream/web",name)
+    }
+    for name in ["performance","Performance","PerformanceEntry","PerformanceMark","PerformanceMeasure","PerformanceObserver","PerformanceObserverEntryList","PerformanceResourceTiming"] {
+        nboot_lazy(mut vm,"perf_hooks",name)
+    }
+    for name in ["BroadcastChannel","MessageChannel","MessagePort"] {
+        nboot_lazy(mut vm,"worker_threads",name)
+    }
+    for name in ["URLPattern"] {
+        nboot_lazy(mut vm,"internal/urlpattern",name)
+    }
+    for name in ["crypto","Crypto","CryptoKey","SubtleCrypto"] {
+        nboot_lazy(mut vm,"internal/webcrypto",name)
+    }
+    for name in ["navigator","Navigator","Storage","localStorage","sessionStorage"] {
+        nboot_lazy(mut vm,"internal/navigator",name)
+    }
+    nboot_lazy(mut vm,"internal/loader","require")
+    if opts.processes {
+        let dir = nd_internal(mut vm,"dir")
+        let _ = nd_host(mut vm,"os.chdir",[dir])
+    }
+    if val_is_num(worker) && val_as_num(worker) > 0.0 { let _ = nd_load(mut vm,"worker_threads") }
+    vm.stack.truncate(mark)
+}

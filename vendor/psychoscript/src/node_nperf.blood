@@ -1,0 +1,155 @@
+namespace ps
+
+// Performance objects and observer lists share the per-session registry used
+// by async_hooks. The registry never escapes through a module export.
+priv fn nperf_clock(mut vm: Vm) -> f64 needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    let start = nd_internal(mut vm,"started")
+    vm_mono_ns().to_f64()/1000000.0 - val_as_num(start)
+}
+
+priv fn nperf_array(mut vm: Vm) -> Slot {
+    let id = bi_core_new_array(mut vm)
+    nd_root(mut vm,val_obj(id))
+}
+
+priv fn nperf_getter(mut vm: Vm, proto: Slot, key: str, op: u64) {
+    bi_core_getter(mut vm,val_as_id(proto),key,BI_GLOBAL_FN,op.to_i64(),0,0)
+}
+
+priv fn nperf_inspector(mut vm: Vm, proto: Slot, op: u64) needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    let name = nd_str(mut vm,"nodejs.util.inspect.custom")
+    let key = sym_call(mut vm,1,name)
+    let method = nd_func(mut vm,"inspect",op,3)
+    bi_core_def_sym(mut vm,val_as_id(proto),val_as_id(key),method,PROP_HIDDEN)
+}
+
+priv fn nperf_string(mut vm: Vm, obj: Slot, key: str, text: str) {
+    let s = nd_str(mut vm,text)
+    nd_set(mut vm,obj,key,s)
+}
+
+priv fn nperf_num(mut vm: Vm, obj: Slot, key: str) -> f64 needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    let v = nd_get(mut vm,obj,key)
+    if val_is_num(v) { val_as_num(v) } else { ops_to_number(mut vm,v) ?? std.f64.NAN }
+}
+
+priv fn nperf_timing(mut vm: Vm, live: bool) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    let out = nd_obj(mut vm)
+    nperf_string(mut vm,out,"name","node")
+    nperf_string(mut vm,out,"entryType","node")
+    for key in ["startTime","nodeStart","v8Start","environment","bootstrapComplete","loopStart","idleTime"] {
+        nd_set(mut vm,out,key,val_num(0.0))
+    }
+    nd_set(mut vm,out,"loopExit",val_num(-1.0))
+    if live {
+        nperf_getter(mut vm,out,"duration",4503)
+        nd_method(mut vm,out,"toJSON",4506,0)
+    } else {
+        let now = nperf_clock(mut vm)
+        nd_set(mut vm,out,"duration",val_num(now))
+    }
+    out
+}
+
+priv fn nperf_utilization(mut vm: Vm, a: Slot, b: Slot) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    let active = nperf_clock(mut vm)
+    let idle = 0.0
+    let ratio = 1.0
+    if ops_truthy(vm,a) {
+        let y = a
+        if ops_truthy(vm,b) {
+            active = nperf_num(mut vm,a,"active")
+            idle = nperf_num(mut vm,a,"idle")
+            y = b
+        }
+        active -= nperf_num(mut vm,y,"active")
+        idle -= nperf_num(mut vm,y,"idle")
+        ratio = if active+idle == 0.0 { 0.0 } else { active/(active+idle) }
+    }
+    let out = nd_obj(mut vm)
+    nd_set(mut vm,out,"active",val_num(active))
+    nd_set(mut vm,out,"idle",val_num(idle))
+    nd_set(mut vm,out,"utilization",val_num(ratio))
+    out
+}
+
+priv fn nperf_module(mut vm: Vm, _name: str) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    nh_init(mut vm)
+    let out = nd_obj(mut vm)
+    let _ = nh_class(mut vm,out,"Performance",4500,[
+        ("now",4503,0),("toJSON",4507,0),("eventLoopUtilization",4508,2),("timerify",4560,2),
+        ("mark",4510,2),("measure",4511,3),("clearMarks",4512,1),("clearMeasures",4513,1),
+        ("clearResourceTimings",4514,1),("getEntries",4515,0),("getEntriesByName",4516,2),
+        ("getEntriesByType",4517,1),("setResourceTimingBufferSize",4518,1),("markResourceTiming",4519,6)
+    ])
+    let proto = nh_lookup(mut vm,"Performance")
+    nperf_getter(mut vm,proto,"timeOrigin",4504)
+    nperf_getter(mut vm,proto,"nodeTiming",4505)
+    let tag = nd_str(mut vm,"Performance")
+    bi_core_def_sym(mut vm,val_as_id(proto),SYM_TO_STRING_TAG,tag,0u8)
+    let events = nd_load(mut vm,"internal/events")
+    let target = nd_get(mut vm,events,"EventTarget")
+    let parent = nd_get(mut vm,target,"prototype")
+    if vm.has_exception || !val_is_obj(parent) { return SLOT_UNDEF }
+    vm.heap.objs[val_as_id(proto).to_u64()].proto = val_as_id(parent).to_i32()
+    let event = nd_str(mut vm,"resourcetimingbufferfull")
+    let _ = nd_invoke(mut vm,events,"handler",[proto,event])
+    let perf = nd_new(mut vm,target,[])
+    if vm.has_exception || !val_is_obj(perf) { return SLOT_UNDEF }
+    vm.heap.objs[val_as_id(perf).to_u64()].proto = val_as_id(proto).to_i32()
+    nd_set(mut vm,out,"performance",perf)
+    let origin = vm_now_ms().to_f64()-nperf_clock(mut vm)
+    nh_reg(mut vm,"timeOrigin",val_num(origin))
+    let timing = nperf_timing(mut vm,true)
+    nh_reg(mut vm,"nodeTiming",timing)
+    let entries = nperf_array(mut vm)
+    nh_reg(mut vm,"entries",entries)
+    nh_reg(mut vm,"resourceLimit",val_num(250.0))
+    nh_reg(mut vm,"resourceCount",val_num(0.0))
+    let observers = nh_map(mut vm)
+    nh_reg(mut vm,"observers",observers)
+    nperf_define_entries(mut vm,out)
+    nperf_define_observers(mut vm,out)
+    nperf_define_histograms(mut vm,out)
+    nd_method(mut vm,out,"eventLoopUtilization",4508,2)
+    nd_method(mut vm,out,"timerify",4560,2)
+    let constants = nd_obj(mut vm)
+    for pair in [("MAJOR",4.0f64),("MINOR",1.0),("INCREMENTAL",8.0),("WEAKCB",16.0),
+        ("FLAGS_NO",0.0),("FLAGS_CONSTRUCT_RETAINED",2.0),("FLAGS_FORCED",4.0),
+        ("FLAGS_SYNCHRONOUS_PHANTOM_PROCESSING",8.0),("FLAGS_ALL_AVAILABLE_GARBAGE",16.0),
+        ("FLAGS_ALL_EXTERNAL_MEMORY",32.0),("FLAGS_SCHEDULE_IDLE",64.0)] {
+        let key = pair.0.clone()
+        nd_set(mut vm,constants,"NODE_PERFORMANCE_GC_${key}",val_num(pair.1))
+    }
+    let object = nd_global(mut vm,"Object")
+    let _ = nd_invoke(mut vm,object,"freeze",[constants])
+    nd_set(mut vm,out,"constants",constants)
+    out
+}
+
+priv fn nperf_call(mut vm: Vm, op: u64, receiver: Slot, args: Vec<Slot>, ctor: bool) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    let a = bi_core_arg(args,0)
+    let b = bi_core_arg(args,1)
+    if op == 4500 || ((op == 4501 || op == 4502) && !ctor) {
+        return nh_error(mut vm,"TypeError","ERR_ILLEGAL_CONSTRUCTOR","Illegal constructor")
+    }
+    if op == 4502 || (op >= 4540 && op < 4560) { return nperf_observer(mut vm,op,receiver,args) }
+    if op == 4503 { return val_num(nperf_clock(mut vm)) }
+    if op == 4504 { return nh_lookup(mut vm,"timeOrigin") }
+    if op == 4505 { return nh_lookup(mut vm,"nodeTiming") }
+    if op == 4506 { return nperf_timing(mut vm,false) }
+    if op == 4507 {
+        let result = nd_obj(mut vm)
+        let origin = nh_lookup(mut vm,"timeOrigin")
+        let timing = nperf_timing(mut vm,false)
+        let usage = nperf_utilization(mut vm,SLOT_UNDEF,SLOT_UNDEF)
+        nd_set(mut vm,result,"timeOrigin",origin)
+        nd_set(mut vm,result,"nodeTiming",timing)
+        nd_set(mut vm,result,"eventLoopUtilization",usage)
+        return result
+    }
+    if op == 4508 { return nperf_utilization(mut vm,a,b) }
+    if op < 4540 { return nperf_entries(mut vm,op,receiver,args) }
+    if op < 4600 { return nperf_timerify(mut vm,op,receiver,args,ctor) }
+    nperf_histogram(mut vm,op,receiver,args)
+}

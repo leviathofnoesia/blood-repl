@@ -1,0 +1,165 @@
+namespace ps
+
+priv fn nblob_class(mut vm: Vm, exports: Slot, name: str, op: u64, length: u8) -> Slot {
+    let ctor = nd_ctor(mut vm,name,op,length)
+    let proto = nd_obj(mut vm)
+    nd_hide(mut vm,ctor,"prototype",proto)
+    nd_hide(mut vm,proto,"constructor",ctor)
+    nd_set(mut vm,exports,name,ctor)
+    let tag = nd_str(mut vm,name)
+    obj_define_prop(mut vm.heap,val_as_id(proto),SYM_TO_STRING_TAG,true,tag,PROP_FIXED)
+    proto
+}
+
+priv fn nblob_method(mut vm: Vm, proto: Slot, name: str, op: u64, length: u8) {
+    let f = nd_func(mut vm,name,op,length)
+    nd_hide(mut vm,proto,name,f)
+}
+
+priv fn nblob_getter(mut vm: Vm, proto: Slot, name: str, op: u64) {
+    bi_core_getter(mut vm,val_as_id(proto),name,BI_GLOBAL_FN,op.to_i64(),0u32,0i64)
+}
+
+priv fn nblob_module(mut vm: Vm, name: str) -> Slot
+    needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    if name == "internal/navigator" { return nblob_navigator(mut vm) }
+    let exports = nd_obj(mut vm)
+    let blob = nblob_class(mut vm,exports,"Blob",3700u64,0u8)
+    let file = nblob_class(mut vm,exports,"File",3701u64,2u8)
+    let form = nblob_class(mut vm,exports,"FormData",3702u64,1u8)
+    vm.std_state.blob_proto = val_as_id(blob)
+    vm.std_state.file_proto = val_as_id(file)
+    vm.std_state.form_data_proto = val_as_id(form)
+    vm.heap.objs[val_as_id(file).to_u64()].proto = val_as_id(blob).to_i32()
+    let file_ctor = nd_get(mut vm,exports,"File")
+    let blob_ctor = nd_get(mut vm,exports,"Blob")
+    vm.heap.objs[val_as_id(file_ctor).to_u64()].proto = val_as_id(blob_ctor).to_i32()
+    let data = sym_new(mut vm,.Some("data"))
+    nd_hide(mut vm,exports,"dataKey",data)
+    nd_method(mut vm,exports,"bytes",3703u64,1u8)
+    nd_method(mut vm,exports,"data",3704u64,1u8)
+    nblob_getter(mut vm,blob,"size",3705u64)
+    nblob_getter(mut vm,blob,"type",3706u64)
+    nblob_getter(mut vm,file,"name",3707u64)
+    nblob_getter(mut vm,file,"lastModified",3708u64)
+    nblob_getter(mut vm,file,"webkitRelativePath",3709u64)
+    nblob_method(mut vm,blob,"text",3710u64,0u8)
+    nblob_method(mut vm,blob,"arrayBuffer",3711u64,0u8)
+    nblob_method(mut vm,blob,"bytes",3712u64,0u8)
+    nblob_method(mut vm,blob,"slice",3713u64,0u8)
+    nblob_method(mut vm,blob,"stream",3714u64,0u8)
+    nblob_method(mut vm,blob,"textStream",3715u64,0u8)
+    let custom_name = nd_str(mut vm,"nodejs.util.inspect.custom")
+    let symbol = sym_call(mut vm,1i64,custom_name)
+    let show_blob = nd_func(mut vm,"inspect",3716u64,3u8)
+    let show_file = nd_func(mut vm,"inspect",3717u64,3u8)
+    obj_define_prop(mut vm.heap,val_as_id(blob),val_as_id(symbol),true,show_blob,PROP_HIDDEN)
+    obj_define_prop(mut vm.heap,val_as_id(file),val_as_id(symbol),true,show_file,PROP_HIDDEN)
+    nblob_form_methods(mut vm,form)
+    exports
+}
+
+priv fn nblob_data(vm: Vm, object: Slot, key: u32) -> Slot {
+    if val_is_obj(object) && obj_get_own(vm.heap,val_as_id(object),key,true) is .Some(prop) {
+        if prop.flags & PROP_ACCESSOR == 0 { return prop.val }
+    }
+    SLOT_UNDEF
+}
+
+priv fn nblob_buffer(mut vm: Vm, part: Slot, key: u32, native_endings: bool) -> Slot
+    needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    let data = nblob_data(vm,part,key)
+    if !val_is_undef(data) { return nd_root(mut vm,data) }
+    if val_is_obj(part) && std_extract_bytes(vm,part) is .Some(bytes) {
+        let .Some(id) = bi_typed_new_buf(mut vm,move bytes) else { return SLOT_UNDEF }
+        return nd_root(mut vm,val_obj(id))
+    }
+    let text = nd_text(mut vm,part)
+    if vm.has_exception || vm.has_fatal { return SLOT_UNDEF }
+    if native_endings && val_is_str(part) {
+        text = std.text.replace(std.text.replace(text,"\r\n","\n"),"\n","\r\n")
+    }
+    let arg = val_str(str_alloc(mut vm.strs,text))
+    let bytes = bi_typed_buf_from(mut vm,[arg])
+    nd_root(mut vm,bytes)
+}
+
+priv fn nblob_collect(mut vm: Vm, parts: Slot, key: u32, native_endings: bool) -> Slot
+    needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    let list = bi_core_new_array(mut vm)
+    vm.stack.push(val_obj(list))
+    if !val_is_undef(parts) {
+        let method = if val_is_obj(parts) { ops_get_prop(mut vm,parts,SYM_ITERATOR,true) ?? SLOT_UNDEF } else { SLOT_UNDEF }
+        if vm.has_exception { return SLOT_UNDEF }
+        if !ops_is_callable(vm,method) {
+            let bad_type = nd_internal(mut vm,"badType")
+            let sources = nd_str(mut vm,"sources")
+            let kind = nd_str(mut vm,"a sequence")
+            let error = nd_call(mut vm,bad_type,SLOT_UNDEF,[sources,kind,parts])
+            if !vm.has_exception { vm_throw(mut vm,error) }
+            return SLOT_UNDEF
+        }
+        let .Some(it) = iter_get_ctx(mut vm,parts,0u32) else { return SLOT_UNDEF }
+        vm.stack.push(it)
+        let mark = vm.stack.len()
+        loop {
+            let .Some(pair) = iter_next(mut vm,it,SLOT_UNDEF) else { return SLOT_UNDEF }
+            if pair.1 { break }
+            vm.stack.push(pair.0)
+            let value = nblob_buffer(mut vm,pair.0,key,native_endings)
+            if vm.has_exception || vm.has_fatal { return SLOT_UNDEF }
+            bi_core_array_push(mut vm,list,value)
+            vm.stack.truncate(mark)
+        }
+    }
+    if bi_core_array_len(vm,list) == 1 { return bi_core_array_get(vm,list,0u64) }
+    let data = bi_typed_buf_concat(mut vm,[val_obj(list)])
+    nd_root(mut vm,data)
+}
+
+priv fn nblob_make(mut vm: Vm, key: u32, data: Slot, media_type: Slot, file: bool, name: Slot, modified: Slot) -> Slot
+    needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    let text = if val_is_nullish(media_type) { "" } else { nd_text(mut vm,media_type) }
+    for i in 0u64..text.len() {
+        if text.byte(i) < 32u8 || text.byte(i) > 126u8 { text = ""; break }
+    }
+    let proto = if file { std_file_proto_id(vm) } else { std_blob_proto_id(vm) }
+    let id = bi_core_new_object(mut vm,proto)
+    let result = nd_root(mut vm,val_obj(id))
+    obj_define_prop(mut vm.heap,id,key,true,data,PROP_HIDDEN)
+    let mime = nd_str(mut vm,std_ascii_lower(text))
+    nd_hide(mut vm,result,"_type",mime)
+    if file {
+        let filename = nd_text(mut vm,name)
+        let label = val_str(str_alloc(mut vm.strs,filename))
+        nd_hide(mut vm,result,"_name",label)
+        let time = if val_is_undef(modified) { vm_now_ms().to_f64() } else { ops_to_number(mut vm,modified) ?? 0.0 }
+        nd_hide(mut vm,result,"_time",val_num(if std.f64.is_nan(time) { 0.0 } else { time }))
+    }
+    result
+}
+
+priv fn nblob_construct(mut vm: Vm, op: u64, args: Vec<Slot>, key: u32) -> Slot
+    needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    let parts = bi_core_arg(args,0u64)
+    if op == 3702 {
+        if !val_is_undef(parts) {
+            vm_throw_type(mut vm,"Failed to construct 'FormData': parameter 1 is not of type 'HTMLFormElement'.")
+            return SLOT_UNDEF
+        }
+        return std_make_form_data_obj(mut vm,[])
+    }
+    let file = op == 3701
+    if file && args.len() < 2 {
+        bi_typed_buf_throw_coded(mut vm,"TypeError","The \"fileBits\" and \"fileName\" arguments must be specified","ERR_MISSING_ARGS")
+        return SLOT_UNDEF
+    }
+    let options = bi_core_arg(args,if file { 2u64 } else { 1u64 })
+    let endings = if val_is_obj(options) { nd_get(mut vm,options,"endings") } else { SLOT_UNDEF }
+    let windows = val_is_str(endings) && str_get_utf8(vm.strs,val_as_id(endings)) == "native"
+    let data = nblob_collect(mut vm,parts,key,windows)
+    if vm.has_exception || vm.has_fatal { return SLOT_UNDEF }
+    let media = if val_is_obj(options) { nd_get(mut vm,options,"type") } else { SLOT_UNDEF }
+    let modified = if file && val_is_obj(options) { nd_get(mut vm,options,"lastModified") } else { SLOT_UNDEF }
+    nblob_make(mut vm,key,data,media,file,bi_core_arg(args,1u64),modified)
+}

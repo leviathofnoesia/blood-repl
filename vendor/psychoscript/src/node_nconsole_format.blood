@@ -1,0 +1,173 @@
+namespace ps
+
+priv fn nconsole_options(mut vm: Vm, state: Slot, level: str) -> Slot
+    needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    let options = nd_get(mut vm,state,"inspect")
+    if !val_is_obj(options) { return SLOT_UNDEF }
+    if ops_obj_kind(vm,val_as_id(options)) != KIND_MAP { return options }
+    let stream = nd_get(mut vm,state,if level == "error" { "err" } else { "out" })
+    nd_invoke(mut vm,options,"get",[stream])
+}
+
+priv fn nconsole_format(mut vm: Vm, options: Slot, args: Vec<Slot>) -> str
+    needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    if !ops_truthy(vm,options) && args.len() > 0 && val_is_str(args[0u64]) {
+        let text = str_get_utf8(vm.strs,val_as_id(args[0u64]))
+        if args.len() == 1 { return text }
+        if !text.contains("%") {
+            let plain = for arg in args { if !val_is_str(arg) { break false } } else { true }
+            if plain {
+                for i in 1u64..args.len() {
+                    text.push(" ")
+                    text.push(str_get_utf8(vm.strs,val_as_id(args[i])))
+                }
+                return text
+            }
+        }
+    }
+    let inspect = nd_load(mut vm,"internal/inspect")
+    let value = SLOT_UNDEF
+    if ops_truthy(vm,options) {
+        let all: Vec<Slot> = [options]
+        for x in args { all.push(x) }
+        value = nd_invoke(mut vm,inspect,"formatWithOptions",all)
+    } else { value = nd_invoke(mut vm,inspect,"format",args) }
+    nd_text(mut vm,value)
+}
+
+priv fn nconsole_put(mut vm: Vm, state: Slot, level: str, text: str)
+    needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    if vm.has_exception || vm.has_fatal { return }
+    let padding = nd_get(mut vm,state,"indent")
+    let indent = nd_text(mut vm,padding)
+    let line = indent.clone()
+    if indent.len() > 0 { line.push(std.text.replace(text,"\n","\n$indent")) }
+    else { line.push(text) }
+    let out = nd_get(mut vm,state,"out")
+    if val_is_undef(out) {
+        let native = nd_internal(mut vm,"nativeConsole")
+        let s = nd_str(mut vm,line)
+        let _ = nd_invoke(mut vm,native,level,[s])
+        return
+    }
+    let stream = if level == "log" { out } else { nd_get(mut vm,state,"err") }
+    let ignore = nd_get(mut vm,state,"ignore")
+    let s = nd_str(mut vm,"$line\n")
+    if !ops_truthy(vm,ignore) {
+        let _ = nd_invoke(mut vm,stream,"write",[s])
+        return
+    }
+    // Keep the temporary listener until the write returns, including on a throw.
+    let drop = nd_func(mut vm,"drop",2811u64,0u8)
+    let event = nd_str(mut vm,"error")
+    let once = nd_get(mut vm,stream,"once")
+    let remove = nd_get(mut vm,stream,"removeListener")
+    let listen = ops_is_callable(vm,once) && ops_is_callable(vm,remove)
+    if listen { let _ = nd_call(mut vm,once,stream,[event,drop]) }
+    if vm.has_exception || vm.has_fatal { return }
+    let _ = nd_invoke(mut vm,stream,"write",[s])
+    if vm.has_exception {
+        vm.has_exception = false
+        vm.exception = SLOT_UNDEF
+    }
+    if listen { let _ = nd_call(mut vm,remove,stream,[event,drop]) }
+}
+
+priv fn nconsole_trace(mut vm: Vm, state: Slot, args: Vec<Slot>)
+    needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    let opts = nconsole_options(mut vm,state,"error")
+    let body = nconsole_format(mut vm,opts,args)
+    let trace = if body.len() == 0 { "Trace" } else { "Trace: $body" }
+    // This native frame is absent from the JS stack. Keep the immediate caller.
+    let error = vm_make_error(mut vm,"Error","")
+    vm.stack.push(error)
+    let value = nd_get(mut vm,error,"stack")
+    if val_is_str(value) {
+        let frames = nd_text(mut vm,value)
+        for i in 0u64..frames.len() {
+            if frames.byte(i) == 10 { trace.push(frames[i..frames.len()]); break }
+        }
+    }
+    nconsole_put(mut vm,state,"trace",trace)
+}
+
+priv fn nconsole_duration(ms: f64) -> str {
+    if ms < 1000.0 {
+        let rounded = val_str_to_f64(bi_core_to_fixed(ms,3u64))
+        return "${val_f64_to_str(rounded)}ms"
+    }
+    if ms < 60000.0 { return "${bi_core_to_fixed(ms / 1000.0,3u64)}s" }
+    let total = ms.to_u64()
+    let s = bi_core_pad_left(bi_core_dec_u64((total / 1000u64) % 60u64),2u64)
+    let minutes = total / 60000u64
+    if minutes >= 60 {
+        let m = bi_core_pad_left(bi_core_dec_u64(minutes % 60u64),2u64)
+        return "${minutes / 60u64}:$m:$s (h:mm:ss)"
+    }
+    let f = bi_core_pad_left(bi_core_dec_u64(total % 1000u64),3u64)
+    "$minutes:${s}.$f (m:ss.mmm)"
+}
+
+priv fn nconsole_warn(mut vm: Vm, message: str)
+    needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    let process = nd_load(mut vm,"process")
+    let s = nd_str(mut vm,message)
+    let _ = nd_invoke(mut vm,process,"emitWarning",[s])
+}
+
+priv fn nconsole_metric(mut vm: Vm, state: Slot, op: u64, args: Vec<Slot>)
+    needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    let first = bi_core_arg(args,0u64)
+    let label = "default"
+    if !val_is_undef(first) {
+        let stringify = nd_global(mut vm,"String")
+        let value = nd_call(mut vm,stringify,SLOT_UNDEF,[first])
+        label = nd_text(mut vm,value)
+    }
+    let key = nd_str(mut vm,label)
+    let counts = op == 2812 || op == 2813
+    let table = nd_get(mut vm,state,if counts { "counts" } else { "times" })
+    let before = nd_invoke(mut vm,table,"get",[key])
+    if vm.has_exception || vm.has_fatal { return }
+    if counts {
+        if op == 2813 && val_is_undef(before) {
+            nconsole_warn(mut vm,"Count for '$label' does not exist")
+            return
+        }
+        let n = if op == 2813 { 0.0 } else if val_is_num(before) { val_as_num(before) + 1.0 } else { 1.0 }
+        let _ = nd_invoke(mut vm,table,"set",[key,val_num(n)])
+        if op == 2812 { nconsole_put(mut vm,state,"log","$label: ${val_f64_to_str(n)}") }
+        return
+    }
+    let clock = nd_internal(mut vm,"now")
+    if op == 2806 {
+        if !val_is_undef(before) {
+            nconsole_warn(mut vm,"Label '$label' already exists for console.time()")
+            return
+        }
+        let start = nd_call(mut vm,clock,SLOT_UNDEF,[])
+        let _ = nd_invoke(mut vm,table,"set",[key,start])
+        return
+    }
+    if val_is_undef(before) {
+        let name = if op == 2807 { "timeEnd" } else { "timeLog" }
+        nconsole_warn(mut vm,"No such label '$label' for console.${name}()")
+        return
+    }
+    let now = nd_call(mut vm,clock,SLOT_UNDEF,[])
+    let start = ops_to_number(mut vm,before) ?? 0.0
+    if !val_is_num(now) || vm.has_exception { return }
+    let duration = nconsole_duration(val_as_num(now) - start)
+    if op == 2807 {
+        nconsole_put(mut vm,state,"log","$label: $duration")
+        let _ = nd_invoke(mut vm,table,"delete",[key])
+    } else {
+        let fmt = nd_str(mut vm,"%s: %s")
+        let stamp = nd_str(mut vm,duration)
+        let values: Vec<Slot> = [fmt,key,stamp]
+        for i in 1u64..args.len() { values.push(args[i]) }
+        let line = nconsole_format(mut vm,SLOT_UNDEF,values)
+        nconsole_put(mut vm,state,"log",line)
+    }
+}
+

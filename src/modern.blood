@@ -1,0 +1,93 @@
+namespace blood_repl
+
+priv fn absolute(path: str) -> bool {
+    path.len() >= 3 && path.byte(1) == ':' && (path.byte(2) == '\\' || path.byte(2) == '/')
+}
+
+priv fn directory(path: str) -> bool needs { std.sys.Fs } {
+    let st = std.sys.Fs.stat(path) catch { std.sys.IoError { .. } => return false }
+    st.kind is .Dir
+}
+
+priv fn arg_text(args: Vec<ps.Value>, index: u64) -> str {
+    if index < args.len() && args[index] is .Str { value, .. } { return value.clone() }
+    ""
+}
+
+priv fn string_value(s: str) -> ps.Value { .Str { value: s.clone(), utf16: [] } }
+priv fn fault(msg: str) -> ps.Return { .Fail { failure: ps.failure("Error",msg) } }
+
+priv layer Access(grants: Grants, addons: bool, thread: u64, worker_data: str, cwd: str, dirs: Vec<str>, timeout: u64): ps.Host needs { std.sys.Fs, Http, Icu, WorkerBus, Connections, std.sys.Clock, std.Unsafe, Win, Library } {
+    fn call(name: str, args: Vec<ps.Value>) -> ps.Return {
+        if Library.library(name,args,grants) is .Some(out) { return out }
+        if name == "tls.roots" { return sch_roots() }
+        if name == "tls.ciphers" { return sch_ciphers() }
+        if name.starts_with("ffi.") {
+            if !addons || thread != 0 { return fault("Dynamic libraries require --allow-addons on the main thread") }
+            return ffi_library(name,args)
+        }
+        if name.starts_with("addon.") {
+            if !addons { return fault("Native addons require --allow-addons") }
+            return addon_call(name,args)
+        }
+        if name == "ip" { return number_return(ip_kind(arg_text(args,0)).to_f64()) }
+        if name == "random" {
+            let n = number_arg(args,0).to_u64()
+            if n > 16777216 { return fault("Invalid byte count") }
+            let out = Vec.filled<u8>(n,0u8)
+            if n != 0 && Win.random_bytes(0u64,mut out,n.to_u32(),2u32) < 0 { return fault("Random byte generation failed") }
+            return .Value { value: .Bytes { data: move out } }
+        }
+        if name == "aes.cbc" && args.len() == 5 { return aes_cbc(args) }
+        if name == "digest" && args.len() == 4 {
+            let .Bytes { data } = args[1u64] else { return fault("Expected binary data") }
+            let .Bytes { data: key } = args[2u64] else { return fault("Expected binary key") }
+            let out = Vec.filled<u8>(64u64,0u8)
+            let n = provider_hash(number_arg(args,0).to_u32(),number_arg(args,3).to_u32(),key,data,mut out)
+            if n == 0 || n > 64 { return fault("Digest operation failed") }
+            let result: Vec<u8> = []
+            for i in 0u64..n.to_u64() { result.push(out[i]) }
+            return .Value { value: .Bytes { data: move result } }
+        }
+        if name == "intl" { return international(args) }
+        if name.starts_with("worker.") {
+            if !WorkerBus.workers() { return number_return(-1.0) }
+            return worker_request(name,args,thread,worker_data,cwd,grants)
+        }
+        if name.starts_with("child.") {
+            if !grants.process { return fault("Starting a process requires --allow-process") }
+            return child_process(name,args,timeout)
+        }
+        if name.starts_with("tls.") {
+            if !grants.net { return fault("TLS requires --allow-net") }
+            return tls(name,args)
+        }
+        if name == "module.dirs" {
+            let paths: Vec<ps.Value> = []
+            if grants.read { for path in dirs { paths.push(string_value(path)) } }
+            return array_return(move paths)
+        }
+        if name.starts_with("ws.") {
+            if !grants.net { return fault("WebSocket requires --allow-net") }
+            return websocket(name,args,timeout)
+        }
+        if name == "http" {
+            if !grants.net { return fault("HTTP requires --allow-net") }
+            return request(args, timeout)
+        }
+        fault("Unknown host operation")
+    }
+    fn module(name: str) -> ps.ModuleSource {
+        .Missing { failure: ps.failure("ModuleNotFound","Cannot load module '$name'") }
+    }
+    fn address(data: [u8]) -> u64 { if data.len() == 0 { 0u64 } else { Win.find_byte(data,data[0u64].to_i32(),1u64) } }
+    fn idle(ns: u64) -> bool {
+        if native_active() { return wait_native(((ns + 999999u64) / 1000000u64).to_u32()) }
+        std.sys.Clock.sleep(std.time.nanos(ns))
+        false
+    }
+    fn decide(_d: ps.Decision) -> ps.Verdict { .Allow }
+    fn derive(_d: ps.Derivation) -> ps.Derived { .Allow }
+    fn resolve(ns: str,_path: Vec<str>) -> ps.Resolved { .Missing { failure: ps.failure("NotFound",ns) } }
+    fn fetch(_req: ps.FetchRequest) -> ps.FetchResponse { .Unhandled }
+}

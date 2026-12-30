@@ -1,0 +1,64 @@
+namespace ps
+
+priv fn nperf_finish_call(mut vm: Vm, env: Slot) needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    let start = nperf_num(mut vm,env,"start")
+    let elapsed = nperf_clock(mut vm)-start
+    let hist = nd_get(mut vm,env,"histogram")
+    if val_is_obj(hist) {
+        let ns = (elapsed*1000000.0).ceil()
+        let _ = nd_invoke(mut vm,hist,"record",[val_num(if ns < 1.0 { 1.0 } else { ns })])
+    }
+    let name = nd_get(mut vm,env,"name")
+    let detail = nd_get(mut vm,env,"args")
+    let entry = nperf_entry(mut vm,"function",name,start,elapsed,detail)
+    if !vm.has_exception { nperf_publish(mut vm,entry) }
+}
+
+priv fn nperf_timerify(mut vm: Vm, op: u64, receiver: Slot, args: Vec<Slot>, ctor: bool) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    if op == 4560 {
+        let f = bi_core_arg(args,0)
+        if !nh_check(mut vm,f,"fn") { return SLOT_UNDEF }
+        let opts = bi_core_arg(args,1)
+        let hist = if val_is_undef(opts) { SLOT_UNDEF } else { nd_get(mut vm,opts,"histogram") }
+        if !val_is_undef(hist) && !nperf_is_recordable(mut vm,hist) {
+            return nh_error(mut vm,"TypeError","ERR_INVALID_ARG_TYPE","options.histogram must be an instance of RecordableHistogram")
+        }
+        let env = nd_obj(mut vm)
+        nd_set(mut vm,env,"fn",f)
+        nd_set(mut vm,env,"histogram",hist)
+        let label = nd_get(mut vm,f,"name")
+        let key = nd_text(mut vm,label)
+        let length = nd_get(mut vm,f,"length")
+        let packed = ((val_as_id(env).to_u64()+1u64) << 16u64) | 4561u64
+        let wrapped = nd_ctor(mut vm,"timerified ${key}",packed,0)
+        bi_core_def(mut vm,val_as_id(wrapped),"length",length,0u8)
+        return wrapped
+    }
+    let capture = nd_env(vm)
+    if op == 4562 { nperf_finish_call(mut vm,capture); return SLOT_UNDEF }
+    let f = nd_get(mut vm,capture,"fn")
+    let hist = nd_get(mut vm,capture,"histogram")
+    let name = nd_get(mut vm,f,"name")
+    let call = nd_obj(mut vm)
+    nd_set(mut vm,call,"name",name)
+    nd_set(mut vm,call,"histogram",hist)
+    let detail = vm_args_array(mut vm,args,0)
+    nd_set(mut vm,call,"args",detail)
+    let start = nperf_clock(mut vm)
+    nd_set(mut vm,call,"start",val_num(start))
+    let result = if ctor { nd_new(mut vm,f,args) } else { nd_call(mut vm,f,receiver,args) }
+    if vm.has_exception || vm.has_fatal { return SLOT_UNDEF }
+    if prom_is_promise(vm,result) {
+        let done = nd_closure(mut vm,"",4562,0,call)
+        return prom_finally_call(mut vm,result,[done])
+    }
+    if val_is_obj(result) {
+        let finally_fn = nd_get(mut vm,result,"finally")
+        if ops_is_callable(vm,finally_fn) {
+            let done = nd_closure(mut vm,"",4562,0,call)
+            return nd_call(mut vm,finally_fn,result,[done])
+        }
+    }
+    nperf_finish_call(mut vm,call)
+    result
+}

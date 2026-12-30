@@ -1,0 +1,131 @@
+namespace ps
+
+// Windows resolves environment variable names without case. Keep the original spelling for enumeration.
+priv fn nps_env_key(mut vm: Vm, key: Slot) -> Slot {
+    let upper = bi_str_case_id(mut vm,val_as_id(key),true)
+    nd_root(mut vm,val_str(upper))
+}
+
+priv fn nps_environment(mut vm: Vm, ctx: Slot) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    let target = nd_obj(mut vm)
+    if !nps_access(mut vm,ctx) { return target }
+    let list = nd_host(mut vm,"os.env",[])
+    if !bi_arr_is_dense(vm,list) { return SLOT_UNDEF }
+    let map = nd_global(mut vm,"Map")
+    let names = nd_new(mut vm,map,[])
+    let handler = nd_obj(mut vm)
+    let traps = nd_obj(mut vm)
+    nd_set(mut vm,traps,"names",names)
+    let shared = !nps_worker(mut vm)
+    nd_set(mut vm,traps,"shared",val_bool(shared))
+    let n = bi_arr_len(mut vm,list)
+    let i = 0u64
+    while i+1u64 < n {
+        let key = bi_arr_get(mut vm,list,i)
+        let value = bi_arr_get(mut vm,list,i+1u64)
+        if val_is_str(key) {
+            let field = str_get_utf8(vm.strs,val_as_id(key))
+            nd_set(mut vm,target,field,value)
+            let upper = nps_env_key(mut vm,key)
+            let _ = nd_invoke(mut vm,names,"set",[upper,key])
+        }
+        i += 2u64
+    }
+    for t in [("get",3240u64),("has",3241u64),("getOwnPropertyDescriptor",3242u64),
+              ("set",3243u64),("defineProperty",3244u64),("deleteProperty",3245u64)] {
+        nps_member(mut vm,handler,t.0,t.1,if t.1 == 3243 || t.1 == 3244 { 3u8 } else { 2u8 },traps)
+    }
+    let proxy = nd_global(mut vm,"Proxy")
+    nd_new(mut vm,proxy,[target,handler])
+}
+
+priv fn nps_trap(mut vm: Vm, ctx: Slot, op: u64, args: Vec<Slot>) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    let target = bi_core_arg(args,0)
+    let key = bi_core_arg(args,1)
+    let value = bi_core_arg(args,2)
+    let names = nd_get(mut vm,ctx,"names")
+    let upper = if val_is_str(key) { nps_env_key(mut vm,key) } else { key }
+    let found = nd_invoke(mut vm,names,"get",[upper])
+    let real = if val_is_nullish(found) { key } else { found }
+    if op == 3240 { return ops_get_elem(mut vm,target,real) ?? SLOT_UNDEF }
+    if op == 3241 { return val_bool(ops_in(mut vm,real,target) ?? false) }
+    if op == 3242 {
+        let object = nd_global(mut vm,"Object")
+        return nd_invoke(mut vm,object,"getOwnPropertyDescriptor",[target,real])
+    }
+    let sharing = nd_get(mut vm,ctx,"shared")
+    let shared = ops_truthy(vm,sharing)
+    if op == 3245 {
+        if val_is_str(real) && !val_is_undef(found) {
+            if shared { let _ = nd_host(mut vm,"os.unsetenv",[real]) }
+            let _ = nd_invoke(mut vm,names,"delete",[upper])
+            let _ = ops_del_prop(mut vm,target,val_as_id(real),false)
+        }
+        return SLOT_TRUE
+    }
+    if val_is_sym(key) { vm_throw_type(mut vm,"Cannot convert a Symbol value to a string"); return SLOT_UNDEF }
+    if op == 3244 {
+        let field = nd_str(mut vm,"value")
+        if !(ops_in(mut vm,field,value) ?? false) {
+            return nps_fail(mut vm,"TypeError","ERR_INVALID_OBJECT_DEFINE_PROPERTY","'process.env' does not accept an accessor(getter/setter) descriptor")
+        }
+        value = nd_get(mut vm,value,"value")
+    }
+    let text = nd_text(mut vm,value)
+    if vm.has_exception || vm.has_fatal { return SLOT_UNDEF }
+    let content = nd_str(mut vm,text)
+    if shared {
+        let reply = nd_host(mut vm,"os.setenv",[real,content])
+        let _ = nps_ok(mut vm,reply,"uv_os_setenv",SLOT_UNDEF,SLOT_UNDEF)
+        if vm.has_exception || vm.has_fatal { return SLOT_UNDEF }
+    }
+    let _ = nd_invoke(mut vm,names,"set",[upper,real])
+    let field = nd_text(mut vm,real)
+    nd_set(mut vm,target,field,content)
+    SLOT_TRUE
+}
+
+priv fn nps_properties(mut vm: Vm, ctx: Slot, op: u64, args: Vec<Slot>) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    if op >= 3240 { return nps_trap(mut vm,ctx,op,args) }
+    let a = bi_core_arg(args,0)
+    if op == 3231 {
+        nd_set(mut vm,ctx,"env",a)
+        return SLOT_UNDEF
+    }
+    if op == 3232 { return nd_get(mut vm,ctx,"ppid") }
+    if op == 3234 {
+        let text = nd_text(mut vm,a)
+        if vm.has_exception || vm.has_fatal { return SLOT_UNDEF }
+        let title = nd_str(mut vm,text)
+        nd_set(mut vm,ctx,"title",title)
+        if nps_access(mut vm,ctx) { let _ = nd_host(mut vm,"os.title",[title]) }
+        return SLOT_UNDEF
+    }
+    if op == 3235 { return nd_get(mut vm,ctx,"sourceMaps") }
+    if op == 3239 {
+        let text = a
+        if !val_is_str(a) {
+            let buffer = nd_global(mut vm,"Buffer")
+            let bytes = nd_invoke(mut vm,buffer,"from",[a])
+            text = nd_invoke(mut vm,bytes,"toString",[])
+        }
+        let repl = nd_global(mut vm,"nodeRepl")
+        return nd_invoke(mut vm,repl,"write",[text])
+    }
+    let name = if op == 3230 { "env" } else if op == 3233 { "title" }
+        else if op == 3236 { "stdin" } else if op == 3237 { "stdout" } else { "stderr" }
+    let cached = nd_get(mut vm,ctx,name)
+    if !val_is_nullish(cached) { return cached }
+    let result = if op == 3230 {
+        nps_environment(mut vm,ctx)
+    } else if op == 3233 {
+        let info = nd_host(mut vm,"os.process",[])
+        bi_arr_get(mut vm,info,3)
+    } else {
+        let streams = nd_load(mut vm,"internal/stdio")
+        let write = nd_closure(mut vm,"write",3239,1,ctx)
+        nd_invoke(mut vm,streams,if op == 3236 { "input" } else { "output" },[val_u32((op-3236u64).to_u32()),write])
+    }
+    if !vm.has_exception && !vm.has_fatal { nd_set(mut vm,ctx,name,result) }
+    result
+}

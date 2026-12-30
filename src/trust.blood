@@ -1,0 +1,42 @@
+namespace blood_repl
+
+// Only the DER certificate is exported. CertEnumCertificatesInStore releases
+// the previous CERT_CONTEXT as enumeration advances.
+priv fn sch_roots() -> ps.Return needs { std.Unsafe, Win } {
+    let store = Win.root_store(0,std.sys.utf8_to_utf16_nul("ROOT"))
+    if store == 0 { return fault("Cannot open Windows ROOT store") }
+    defer { let _ = Win.close_store(store,0) }
+    let entries: Vec<ps.Value> = []
+    let cert = 0u64
+    loop {
+        cert = Win.next_certificate(store,cert)
+        if cert == 0 { break }
+        let data = load64(cert+8)
+        let length = load32(cert+16)
+        let size = 0u32
+        if Win.pem_text(data,length,0x80000000u32,0,mut size) == 0 || size == 0 { continue }
+        let buf = alloc(size.to_u64())
+        if buf == 0 { let _ = Win.sch_free_cert(cert); return fault("Certificate allocation failed") }
+        if Win.pem_text(data,length,0x80000000u32,buf,mut size) != 0 {
+            entries.push(string_value(text_at(buf,size.to_u64())))
+        }
+        free_mem(buf)
+    }
+    array_return(move entries)
+}
+
+priv fn sch_ciphers() -> ps.Return needs { std.Unsafe, Win } {
+    let size = 0u32
+    let result = 0u64
+    if Win.cipher_list(1,std.sys.utf8_to_utf16_nul("SSL"),0x10002u32,mut size,mut result) < 0 || result == 0 {
+        return fault("Cannot enumerate Schannel ciphers")
+    }
+    defer Win.cipher_free(result)
+    let entries: Vec<ps.Value> = []
+    let names = load64(result+8)
+    for i in 0u64..load32(result).to_u64() {
+        let name = wide_text(load64(names+i*8))
+        if name.starts_with("TLS_") { entries.push(string_value(name)) }
+    }
+    array_return(move entries)
+}

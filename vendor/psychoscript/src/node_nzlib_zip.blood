@@ -1,0 +1,525 @@
+namespace ps
+
+// Node 26's ZIP surface is implemented over the existing Blood deflate and
+// zstd host codecs.  The implementation deliberately keeps a bounded in-memory
+// view: this is the same 64 MiB safety ceiling used by the regular zlib calls.
+
+priv const NZZIP_MAX: u64 = 64u64 * 1024u64 * 1024u64
+priv const NZZIP_STORE: u64 = 0u64
+priv const NZZIP_DEFLATE: u64 = 8u64
+priv const NZZIP_ZSTD: u64 = 93u64
+
+priv fn nzzip_u16(mut data: Vec<u8>, value: u64) {
+    data.push((value & 255u64).to_u8())
+    data.push(((value >> 8u64) & 255u64).to_u8())
+}
+
+priv fn nzzip_u32(mut data: Vec<u8>, value: u64) {
+    data.push((value & 255u64).to_u8())
+    data.push(((value >> 8u64) & 255u64).to_u8())
+    data.push(((value >> 16u64) & 255u64).to_u8())
+    data.push(((value >> 24u64) & 255u64).to_u8())
+}
+
+priv fn nzzip_get16(data: [u8], at: u64) -> u64 {
+    data[at].to_u64() | (data[at + 1u64].to_u64() << 8u64)
+}
+
+priv fn nzzip_get32(data: [u8], at: u64) -> u64 {
+    data[at].to_u64()
+        | (data[at + 1u64].to_u64() << 8u64)
+        | (data[at + 2u64].to_u64() << 16u64)
+        | (data[at + 3u64].to_u64() << 24u64)
+}
+
+priv fn nzzip_buf(mut vm: Vm, move data: Vec<u8>) -> Slot {
+    let .Some(id) = bi_typed_new_buf(mut vm,move data) else { return SLOT_UNDEF }
+    val_obj(id)
+}
+
+priv fn nzzip_input(mut vm: Vm, value: Slot) -> Option<Vec<u8>> needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    let buf = nzlib_bytes(mut vm,value)
+    if vm.has_exception { return .None }
+    bi_typed_input_bytes(vm,buf)
+}
+
+priv fn nzzip_text(mut vm: Vm, data: [u8]) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    let bytes: Vec<u8> = []
+    for b in data { bytes.push(b) }
+    let buf = nzzip_buf(mut vm,move bytes)
+    if vm.has_exception { return SLOT_UNDEF }
+    nd_invoke(mut vm,buf,"toString",[nd_str(mut vm,"utf8")])
+}
+
+priv fn nzzip_error(mut vm: Vm, code: str, message: str) -> Slot {
+    let err = nzlib_error(mut vm,"Error",code,message)
+    vm_throw(mut vm,err)
+    SLOT_UNDEF
+}
+
+priv fn nzzip_resolve(mut vm: Vm, value: Slot) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    let pid = prom_new(mut vm)
+    if pid == PROM_BAD { return SLOT_UNDEF }
+    prom_resolve(mut vm,pid,value)
+    val_obj(pid)
+}
+
+priv fn nzzip_reject(mut vm: Vm, err: Slot) -> Slot {
+    let pid = prom_new(mut vm)
+    if pid == PROM_BAD { return SLOT_UNDEF }
+    prom_reject(mut vm,pid,err)
+    val_obj(pid)
+}
+
+priv fn nzzip_option(mut vm: Vm, options: Slot, name: str) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    if val_is_nullish(options) || !val_is_obj(options) { return SLOT_UNDEF }
+    nd_get(mut vm,options,name)
+}
+
+priv fn nzzip_option_comment(mut vm: Vm, options: Slot) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    if val_is_str(options) { return options }
+    let value = nzzip_option(mut vm,options,"comment")
+    if val_is_nullish(value) { return nd_str(mut vm,"") }
+    let text = nd_text(mut vm,value)
+    if vm.has_exception { return SLOT_UNDEF }
+    nd_str(mut vm,text)
+}
+
+priv fn nzzip_method(mut vm: Vm, options: Slot, directory: bool) -> str needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    if directory { return "store" }
+    let value = nzzip_option(mut vm,options,"method")
+    if val_is_undef(value) || val_is_null(value) { return "deflate" }
+    let method = nd_text(mut vm,value)
+    if method != "store" && method != "deflate" && method != "zstd" {
+        nzzip_error(mut vm,"ERR_INVALID_ARG_VALUE","The ZIP method must be 'store', 'deflate', or 'zstd'")
+        return "store"
+    }
+    method
+}
+
+priv fn nzzip_mode(mut vm: Vm, options: Slot, directory: bool) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    let value = nzzip_option(mut vm,options,"mode")
+    if val_is_num(value) { return value }
+    val_num(if directory { 16877.0 } else { 33188.0 })
+}
+
+priv fn nzzip_limit(mut vm: Vm) -> u64 needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    let value = nh_lookup(mut vm,"zipLimit")
+    if val_is_num(value) { val_as_num(value).to_u64() } else { NZZIP_MAX }
+}
+
+priv fn nzzip_compress(mut vm: Vm, method: str, raw: Vec<u8>) -> Vec<u8> needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    if method == "store" || raw.len() == 0u64 { return raw.clone() }
+    let input = nzzip_buf(mut vm,raw.clone())
+    if vm.has_exception { return [] }
+    let mode = if method == "zstd" { "zstdCompress" } else { "deflateRaw" }
+    let packed = nd_host(mut vm,"compression",[nd_str(mut vm,mode),input,val_num(6.0),val_num(NZZIP_MAX.to_f64())])
+    if vm.has_exception { return [] }
+    bi_typed_input_bytes(vm,packed) ?? []
+}
+
+priv fn nzzip_entry(mut vm: Vm, filename: str, raw: Vec<u8>, options: Slot) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    if filename.len() == 0u64 { return nzzip_error(mut vm,"ERR_INVALID_ARG_VALUE","The ZIP entry name must not be empty") }
+    let directory = filename.ends_with("/")
+    if directory && raw.len() != 0u64 { return nzzip_error(mut vm,"ERR_INVALID_ARG_VALUE","Directory ZIP entries must have empty content") }
+    if raw.len() > nzzip_limit(mut vm) { return nzzip_error(mut vm,"ERR_ZIP_ENTRY_TOO_LARGE","ZIP entry exceeds the content limit") }
+    let method = nzzip_method(mut vm,options,directory)
+    if vm.has_exception { return SLOT_UNDEF }
+    let packed = nzzip_compress(mut vm,method,raw)
+    if vm.has_exception { return SLOT_UNDEF }
+    let actual = if method != "store" && packed.len() < raw.len() { method.clone() } else { "store" }
+    let body = if actual == "store" { raw.clone() } else { packed.clone() }
+    let input = nzzip_buf(mut vm,raw.clone())
+    let crc = nd_host(mut vm,"compression",[nd_str(mut vm,"crc32"),input,val_num(0.0),val_num(0.0)])
+    if vm.has_exception { return SLOT_UNDEF }
+    let api = nd_load(mut vm,"zlib")
+    let cls = nd_get(mut vm,api,"ZipEntry")
+    let out = vm_new_instance(mut vm,cls)
+    vm.stack.push(out)
+    nd_set(mut vm,out,"_data",input)
+    nd_set(mut vm,out,"_raw",nzzip_buf(mut vm,move body))
+    nd_set(mut vm,out,"_method",nd_str(mut vm,actual))
+    nd_set(mut vm,out,"_mode",nzzip_mode(mut vm,options,directory))
+    nd_set(mut vm,out,"_crc32",crc)
+    nd_set(mut vm,out,"name",nd_str(mut vm,filename))
+    let comment = nzzip_option_comment(mut vm,options)
+    if vm.has_exception { return SLOT_UNDEF }
+    nd_set(mut vm,out,"comment",comment)
+    nd_set(mut vm,out,"method",nd_str(mut vm,actual))
+    nd_set(mut vm,out,"compressed",val_bool(actual != "store"))
+    let packed_bytes = bi_typed_input_bytes(vm,nd_get(mut vm,out,"_raw")) ?? []
+    let raw_bytes = bi_typed_input_bytes(vm,nd_get(mut vm,out,"_data")) ?? []
+    nd_set(mut vm,out,"compressedSize",val_num(packed_bytes.len().to_f64()))
+    nd_set(mut vm,out,"crc32",crc)
+    nd_set(mut vm,out,"size",val_num(raw_bytes.len().to_f64()))
+    nd_set(mut vm,out,"mode",nd_get(mut vm,out,"_mode"))
+    nd_set(mut vm,out,"isDirectory",val_bool(directory))
+    nd_set(mut vm,out,"isSymlink",SLOT_FALSE)
+    let date = nd_global(mut vm,"Date")
+    nd_set(mut vm,out,"modified",nd_new(mut vm,date,[]))
+    out
+}
+
+priv fn nzzip_archive_state(mut vm: Vm, data: Vec<u8>) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    if data.len() > NZZIP_MAX { return nzzip_error(mut vm,"ERR_ZIP_ARCHIVE_TOO_LARGE","ZIP archives are limited to 64 MiB") }
+    if data.len() < 22u64 { return nzzip_error(mut vm,"ERR_ZIP_INVALID_ARCHIVE","Invalid ZIP archive") }
+
+    let found: Option<u64> = .None
+    let scan = data.len() - 4u64
+    loop {
+        if nzzip_get32(data.view_of(),scan) == 0x06054b50u64 { found = .Some(scan); break }
+        if scan == 0u64 { break }
+        scan -= 1u64
+    }
+    let end = match found { .Some(at) => at, .None => return nzzip_error(mut vm,"ERR_ZIP_INVALID_ARCHIVE","Invalid ZIP archive") }
+    if end + 22u64 > data.len() { return nzzip_error(mut vm,"ERR_ZIP_INVALID_ARCHIVE","Invalid ZIP archive") }
+    let remaining = nzzip_limit(mut vm)
+    let count = nzzip_get16(data.view_of(),end + 10u64)
+    let dir_off = nzzip_get32(data.view_of(),end + 16u64)
+    let dir_size = nzzip_get32(data.view_of(),end + 12u64)
+    if dir_off + dir_size > data.len() { return nzzip_error(mut vm,"ERR_ZIP_INVALID_ARCHIVE","Invalid ZIP archive") }
+    let comment_len = nzzip_get16(data.view_of(),end + 20u64)
+    if end + 22u64 + comment_len > data.len() { return nzzip_error(mut vm,"ERR_ZIP_INVALID_ARCHIVE","Invalid ZIP archive") }
+    let comment = nzzip_text(mut vm,data[(end + 22u64)..(end + 22u64 + comment_len)])
+    let entries = val_obj(bi_core_new_array(mut vm))
+    let at = dir_off
+    for _i in 0u64..count {
+        if at + 46u64 > data.len() || nzzip_get32(data.view_of(),at) != 0x02014b50u64 {
+            return nzzip_error(mut vm,"ERR_ZIP_INVALID_ARCHIVE","Invalid ZIP central directory")
+        }
+        let method = nzzip_get16(data.view_of(),at + 10u64)
+        let crc = nzzip_get32(data.view_of(),at + 16u64)
+        let packed_size = nzzip_get32(data.view_of(),at + 20u64)
+        let size = nzzip_get32(data.view_of(),at + 24u64)
+        let name_len = nzzip_get16(data.view_of(),at + 28u64)
+        let extra_len = nzzip_get16(data.view_of(),at + 30u64)
+        let entry_comment_len = nzzip_get16(data.view_of(),at + 32u64)
+        let ext_attrs = nzzip_get32(data.view_of(),at + 38u64)
+        let local_off = nzzip_get32(data.view_of(),at + 42u64)
+        let next = at + 46u64 + name_len + extra_len + entry_comment_len
+        if next > data.len() || local_off + 30u64 > data.len() || nzzip_get32(data.view_of(),local_off) != 0x04034b50u64 {
+            return nzzip_error(mut vm,"ERR_ZIP_INVALID_ARCHIVE","Invalid ZIP entry header")
+        }
+        let name = nd_text(mut vm,nzzip_text(mut vm,data[(at + 46u64)..(at + 46u64 + name_len)]))
+        let entry_comment = nzzip_text(mut vm,data[(at + 46u64 + name_len + extra_len)..next])
+        let local_name_len = nzzip_get16(data.view_of(),local_off + 26u64)
+        let local_extra_len = nzzip_get16(data.view_of(),local_off + 28u64)
+        let body_start = local_off + 30u64 + local_name_len + local_extra_len
+        let body_end = body_start + packed_size
+        if body_end > data.len() || size > remaining { return nzzip_error(mut vm,"ERR_ZIP_ENTRY_TOO_LARGE","ZIP entry content exceeds the safety limit") }
+        remaining -= size
+        let compressed = data[body_start..body_end]
+        let body: Vec<u8> = if method == NZZIP_STORE {
+            let out: Vec<u8> = []
+            for b in compressed { out.push(b) }
+            out
+        } else if method == NZZIP_DEFLATE || method == NZZIP_ZSTD {
+            let input: Vec<u8> = []
+            for b in compressed { input.push(b) }
+            let input_slot = nzzip_buf(mut vm,move input)
+            let mode = if method == NZZIP_ZSTD { "zstdDecompress" } else { "inflateRaw" }
+            let decoded = nd_host(mut vm,"compression",[nd_str(mut vm,mode),input_slot,val_num(0.0),val_num(if size == 0 { 1.0 } else { size.to_f64() })])
+            if vm.has_exception { return SLOT_UNDEF }
+            bi_typed_input_bytes(vm,decoded) ?? []
+        } else { return nzzip_error(mut vm,"ERR_ZIP_UNSUPPORTED_FEATURE","Unsupported ZIP compression method") }
+        if body.len() != size { return nzzip_error(mut vm,"ERR_ZIP_INVALID_ARCHIVE","ZIP entry size does not match its header") }
+        let check = nd_host(mut vm,"compression",[nd_str(mut vm,"crc32"),nzzip_buf(mut vm,body.clone()),val_num(0.0),val_num(0.0)])
+        if vm.has_exception || val_as_num(check) != crc.to_f64() { return nzzip_error(mut vm,"ERR_ZIP_INVALID_ARCHIVE","ZIP entry checksum does not match its header") }
+        let options = nd_obj(mut vm)
+        nd_set(mut vm,options,"method",nd_str(mut vm,if method == NZZIP_ZSTD { "zstd" } else if method == NZZIP_DEFLATE { "deflate" } else { "store" }))
+        nd_set(mut vm,options,"comment",entry_comment)
+        nd_set(mut vm,options,"mode",val_num((ext_attrs >> 16u64).to_f64()))
+        let entry = nzzip_entry(mut vm,name,body,options)
+        if vm.has_exception { return SLOT_UNDEF }
+        let packed_copy: Vec<u8> = []
+        for b in compressed { packed_copy.push(b) }
+        nd_set(mut vm,entry,"_raw",nzzip_buf(mut vm,move packed_copy))
+        nd_set(mut vm,entry,"_crc32",val_num(crc.to_f64()))
+        nd_set(mut vm,entry,"crc32",val_num(crc.to_f64()))
+        nd_set(mut vm,entry,"compressedSize",val_num(packed_size.to_f64()))
+        let _ = nd_invoke(mut vm,entries,"push",[entry])
+        at = next
+    }
+    let state = nd_obj(mut vm)
+    nd_set(mut vm,state,"entries",entries)
+    nd_set(mut vm,state,"comment",comment)
+    state
+}
+
+priv fn nzzip_entry_bytes(mut vm: Vm, entry: Slot, name: str) -> Vec<u8> needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    let value = nd_get(mut vm,entry,name)
+    bi_typed_input_bytes(vm,value) ?? []
+}
+
+priv fn nzzip_pack(mut vm: Vm, entries: Slot, comment: Slot, base_offset: f64) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    if !val_is_obj(entries) { return nzzip_error(mut vm,"ERR_INVALID_ARG_TYPE","ZIP entries must be iterable") }
+    let out: Vec<u8> = []
+    let dir: Vec<u8> = []
+    let count = nd_get(mut vm,entries,"length")
+    let n = if val_is_num(count) { val_as_num(count).to_u64() } else { 0u64 }
+    for i in 0u64..n {
+        let entry = nd_get(mut vm,entries,"${i}")
+        let name = nd_text(mut vm,nd_get(mut vm,entry,"name"))
+        let name_b = std.bytes.of_str(name)
+        let body = nzzip_entry_bytes(mut vm,entry,"_raw")
+        let raw = nzzip_entry_bytes(mut vm,entry,"_data")
+        if out.len() > 0xffff_ffffu64 || body.len() > 0xffff_ffffu64 || raw.len() > 0xffff_ffffu64 || name_b.len() > 65535u64 {
+            return nzzip_error(mut vm,"ERR_ZIP_ARCHIVE_TOO_LARGE","ZIP archive exceeds the classic ZIP size limits")
+        }
+        let method = nd_text(mut vm,nd_get(mut vm,entry,"_method"))
+        let method_code = if method == "zstd" { NZZIP_ZSTD } else if method == "deflate" { NZZIP_DEFLATE } else { NZZIP_STORE }
+        let crc = val_as_num(nd_get(mut vm,entry,"_crc32")).to_u64()
+        let mode = val_as_num(nd_get(mut vm,entry,"_mode")).to_u64()
+        let offset = out.len() + base_offset.to_u64()
+        nzzip_u32(mut out,0x04034b50u64)
+        nzzip_u16(mut out,20u64)
+        nzzip_u16(mut out,0x0800u64)
+        nzzip_u16(mut out,method_code)
+        nzzip_u16(mut out,0u64)
+        nzzip_u16(mut out,0x0021u64)
+        nzzip_u32(mut out,crc)
+        nzzip_u32(mut out,body.len())
+        nzzip_u32(mut out,raw.len())
+        nzzip_u16(mut out,name_b.len())
+        nzzip_u16(mut out,0u64)
+        for b in name_b { out.push(b) }
+        for b in body { out.push(b) }
+        nzzip_u32(mut dir,0x02014b50u64)
+        nzzip_u16(mut dir,20u64)
+        nzzip_u16(mut dir,20u64)
+        nzzip_u16(mut dir,0x0800u64)
+        nzzip_u16(mut dir,method_code)
+        nzzip_u16(mut dir,0u64)
+        nzzip_u16(mut dir,0x0021u64)
+        nzzip_u32(mut dir,crc)
+        nzzip_u32(mut dir,body.len())
+        nzzip_u32(mut dir,raw.len())
+        nzzip_u16(mut dir,name_b.len())
+        nzzip_u16(mut dir,0u64)
+        nzzip_u16(mut dir,0u64)
+        nzzip_u16(mut dir,0u64)
+        nzzip_u16(mut dir,0u64)
+        nzzip_u32(mut dir,mode << 16u64)
+        nzzip_u32(mut dir,offset)
+        for b in name_b { dir.push(b) }
+    }
+    let dir_off = out.len() + base_offset.to_u64()
+    let dir_len = dir.len()
+    for b in dir { out.push(b) }
+    let comment_text = nd_text(mut vm,comment)
+    let comment_b = std.bytes.of_str(comment_text)
+    if comment_b.len() > 65535u64 { return nzzip_error(mut vm,"ERR_INVALID_ARG_VALUE","ZIP archive comment is too long") }
+    nzzip_u32(mut out,0x06054b50u64)
+    nzzip_u16(mut out,0u64)
+    nzzip_u16(mut out,0u64)
+    nzzip_u16(mut out,n)
+    nzzip_u16(mut out,n)
+    nzzip_u32(mut out,dir_len)
+    nzzip_u32(mut out,dir_off)
+    nzzip_u16(mut out,comment_b.len())
+    for b in comment_b { out.push(b) }
+    if out.len() > NZZIP_MAX { return nzzip_error(mut vm,"ERR_ZIP_ARCHIVE_TOO_LARGE","ZIP archive exceeds the 64 MiB safety limit") }
+    nzzip_buf(mut vm,move out)
+}
+
+priv fn nzzip_entries(mut vm: Vm, iterable: Slot) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    let out = val_obj(bi_core_new_array(mut vm))
+    let .Some(it) = iter_get(mut vm,iterable) else { return SLOT_UNDEF }
+    loop {
+        let .Some(step) = iter_next(mut vm,it,SLOT_UNDEF) else { return SLOT_UNDEF }
+        if step.1 { break }
+        let value = step.0
+        let entry = if val_is_obj(value) && val_is_str(nd_get(mut vm,value,"name")) { value } else {
+            return nzzip_error(mut vm,"ERR_INVALID_ARG_TYPE","ZIP entries must be ZipEntry objects")
+        }
+        let _ = nd_invoke(mut vm,out,"push",[entry])
+    }
+    out
+}
+
+priv fn nzzip_stream(mut vm: Vm, bytes: Slot) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    let stream = nd_load(mut vm,"stream")
+    let readable = nd_get(mut vm,stream,"Readable")
+    let array = val_obj(bi_core_new_array(mut vm))
+    let _ = nd_invoke(mut vm,array,"push",[bytes])
+    nd_invoke(mut vm,readable,"from",[array])
+}
+
+priv fn nzzip_attach_entry(mut vm: Vm, ctor: Slot, proto: Slot) {
+    nd_method(mut vm,ctor,"create",8310u64,3u8)
+    nd_method(mut vm,ctor,"createSync",8311u64,3u8)
+    nd_method(mut vm,ctor,"createSymlink",8313u64,3u8)
+    nd_method(mut vm,ctor,"read",8314u64,1u8)
+    for item in [("content",8320u64,0u8),("contentSync",8321u64,0u8),("rawContent",8322u64,0u8),("rawContentSync",8323u64,0u8),("contentIterator",8324u64,1u8),("rawContentIterator",8325u64,1u8)] {
+        nd_method(mut vm,proto,item.0,item.1,item.2)
+    }
+    nd_hide(mut vm,proto,"constructor",ctor)
+}
+
+priv fn nzzip_attach_buffer(mut vm: Vm, ctor: Slot, proto: Slot) {
+    for item in [("add",8340u64,3u8),("addSync",8341u64,3u8),("addEntry",8342u64,1u8),("clear",8343u64,0u8),("delete",8344u64,1u8),("entries",8345u64,0u8),("forEach",8346u64,2u8),("get",8347u64,1u8),("has",8348u64,1u8),("keys",8349u64,0u8),("values",8350u64,0u8),("toBuffer",8351u64,1u8),("toBufferSync",8352u64,1u8)] { nd_method(mut vm,proto,item.0,item.1,item.2) }
+    bi_core_getter(mut vm,val_as_id(proto),"comment",BI_GLOBAL_FN,8353i64,0u32,0i64)
+    bi_core_getter(mut vm,val_as_id(proto),"writable",BI_GLOBAL_FN,8354i64,0u32,0i64)
+    nd_hide(mut vm,proto,"constructor",ctor)
+    obj_define_prop(mut vm.heap,val_as_id(proto),SYM_ITERATOR,true,nd_func(mut vm,"[Symbol.iterator]",8355u64,0u8),PROP_HIDDEN)
+}
+
+
+priv fn nzzip_module(mut vm: Vm, api: Slot) {
+    let entry = nd_ctor(mut vm,"ZipEntry",8301u64,0u8)
+    let entry_proto = nd_obj(mut vm)
+    nd_hide(mut vm,entry,"prototype",entry_proto)
+    nzzip_attach_entry(mut vm,entry,entry_proto)
+    nd_set(mut vm,api,"ZipEntry",entry)
+    nh_init(mut vm)
+    let buffer = nd_ctor(mut vm,"ZipBuffer",8300u64,1u8)
+    let buffer_proto = nd_obj(mut vm)
+    nd_hide(mut vm,buffer,"prototype",buffer_proto)
+    nzzip_attach_buffer(mut vm,buffer,buffer_proto)
+    nd_set(mut vm,api,"ZipBuffer",buffer)
+    let file = nd_ctor(mut vm,"ZipFile",8360,0)
+    let proto = nd_obj(mut vm)
+    nd_hide(mut vm,file,"prototype",proto)
+    nd_hide(mut vm,proto,"constructor",file)
+    nd_method(mut vm,file,"openSync",8361,1)
+    nd_method(mut vm,file,"open",8362,1)
+    for item in [("getSync",8347u64),("has",8348u64),("valuesSync",8350u64),("keys",8365u64),("closeSync",8366u64),("close",8367u64),("get",8368u64)] {
+        nd_method(mut vm,proto,item.0,item.1,1)
+    }
+    bi_core_getter(mut vm,val_as_id(proto),"comment",BI_GLOBAL_FN,8353i64,0u32,0i64)
+    bi_core_getter(mut vm,val_as_id(proto),"size",BI_GLOBAL_FN,8369i64,0u32,0i64)
+    bi_core_getter(mut vm,val_as_id(proto),"writable",BI_GLOBAL_FN,8370i64,0u32,0i64)
+    nd_set(mut vm,api,"ZipFile",file)
+    nd_method(mut vm,api,"zipFiles",8363,1)
+    nd_method(mut vm,api,"createZipArchive",8303u64,2u8)
+    nd_method(mut vm,api,"createZipArchiveSync",8304u64,2u8)
+    nd_method(mut vm,api,"getMaxZipContentSize",8305u64,0u8)
+    nd_method(mut vm,api,"setMaxZipContentSize",8306u64,1u8)
+}
+
+priv fn nzzip_find(mut vm: Vm, entries: Slot, name: str) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    let n = val_as_num(nd_get(mut vm,entries,"length")).to_u64()
+    let found = SLOT_UNDEF
+    for i in 0u64..n {
+        let item = nd_get(mut vm,entries,"${i}")
+        if nd_text(mut vm,nd_get(mut vm,item,"name")) == name { found = item }
+    }
+    found
+}
+
+priv fn nzzip_buffer_call(mut vm: Vm, op: u64, receiver: Slot, args: Vec<Slot>) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    if op == 8300u64 {
+        if val_is_undef(bi_core_arg(args,0u64)) {
+            let empty = nl_list(mut vm,[])
+            nd_set(mut vm,receiver,"_entries",empty)
+            nd_set(mut vm,receiver,"_comment",nd_str(mut vm,""))
+            return receiver
+        }
+        let input = nzzip_input(mut vm,bi_core_arg(args,0u64))
+        if input is .None { return SLOT_UNDEF }
+        let state = nzzip_archive_state(mut vm,input ?? [])
+        if vm.has_exception { return SLOT_UNDEF }
+        nd_set(mut vm,receiver,"_entries",nd_get(mut vm,state,"entries"))
+        nd_set(mut vm,receiver,"_comment",nd_get(mut vm,state,"comment"))
+        nd_set(mut vm,receiver,"writable",SLOT_TRUE)
+        return receiver
+    }
+    let entries = nd_get(mut vm,receiver,"_entries")
+    let first = bi_core_arg(args,0u64)
+    if op == 8343u64 { nd_set(mut vm,receiver,"_entries",val_obj(bi_core_new_array(mut vm))); return SLOT_UNDEF }
+    if op == 8344u64 {
+        let name = nd_text(mut vm,first)
+        let item = nzzip_find(mut vm,entries,name)
+        if val_is_undef(item) { return SLOT_FALSE }
+        let n = val_as_num(nd_get(mut vm,entries,"length")).to_u64()
+        for i in 0u64..n { if nd_get(mut vm,entries,"${i}").raw == item.raw { let _ = nd_invoke(mut vm,entries,"splice",[val_num(i.to_f64()),val_num(1.0)]); break } }
+        return SLOT_TRUE
+    }
+    if op == 8345u64 || op == 8349u64 || op == 8350u64 || op == 8355u64 { return nd_invoke(mut vm,entries,if op == 8345u64 { "entries" } else if op == 8349u64 { "keys" } else if op == 8350u64 { "values" } else { "values" },[]) }
+    if op == 8347u64 || op == 8348u64 {
+        let item = nzzip_find(mut vm,entries,nd_text(mut vm,first))
+        if op == 8348u64 { return val_bool(!val_is_undef(item)) }
+        return item
+    }
+    if op == 8353u64 { return nd_get(mut vm,receiver,"_comment") }
+    if op == 8354u64 { return SLOT_TRUE }
+    if op == 8351u64 || op == 8352u64 {
+        let packed = nzzip_pack(mut vm,entries,nd_get(mut vm,receiver,"_comment"),0.0)
+        if op == 8351u64 { return nzzip_resolve(mut vm,packed) }
+        return packed
+    }
+    if op == 8340u64 || op == 8341u64 {
+        let name = nd_text(mut vm,first)
+        let raw = nzzip_input(mut vm,bi_core_arg(args,1u64))
+        if raw is .None { return SLOT_UNDEF }
+        let item = nzzip_entry(mut vm,name,raw ?? [],bi_core_arg(args,2u64))
+        if vm.has_exception { return SLOT_UNDEF }
+        let _ = nd_invoke(mut vm,entries,"push",[item])
+        return if op == 8340u64 { nzzip_resolve(mut vm,item) } else { item }
+    }
+    if op == 8342u64 { let _ = nd_invoke(mut vm,entries,"push",[first]); return first }
+    SLOT_UNDEF
+}
+
+priv fn nzzip_entry_call(mut vm: Vm, op: u64, receiver: Slot, args: Vec<Slot>, ctor: bool) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    if op == 8301u64 { return nzzip_error(mut vm,"ERR_ILLEGAL_CONSTRUCTOR","The ZipEntry constructor is not public") }
+    if op == 8314u64 {
+        let input = nzzip_input(mut vm,bi_core_arg(args,0u64))
+        if input is .None { return SLOT_UNDEF }
+        let state = nzzip_archive_state(mut vm,input ?? [])
+        if vm.has_exception { return SLOT_UNDEF }
+        return nd_invoke(mut vm,nd_get(mut vm,state,"entries"),"values",[])
+    }
+    if op == 8310u64 || op == 8311u64 || op == 8313u64 {
+        let name = nd_text(mut vm,bi_core_arg(args,0u64))
+        let raw = if op == 8313u64 { std.bytes.of_str(nd_text(mut vm,bi_core_arg(args,1u64))) } else { nzzip_input(mut vm,bi_core_arg(args,1u64)) ?? [] }
+        let opts = bi_core_arg(args,2u64)
+        if op == 8313u64 { let o = if val_is_obj(opts) { opts } else { nd_obj(mut vm) }; nd_set(mut vm,o,"method",nd_str(mut vm,"store")); nd_set(mut vm,o,"mode",val_num(41471.0)); let item = nzzip_entry(mut vm,name,raw,o); nd_set(mut vm,item,"isSymlink",SLOT_TRUE); return item }
+        let item = nzzip_entry(mut vm,name,raw,opts)
+        if vm.has_exception { return if op == 8310u64 { nzzip_reject(mut vm,nzlib_take_error(mut vm)) } else { SLOT_UNDEF } }
+        return if op == 8310u64 { nzzip_resolve(mut vm,item) } else { item }
+    }
+    if op >= 8320u64 && op <= 8325u64 {
+        let value = nd_get(mut vm,receiver,if op == 8322u64 || op == 8323u64 || op == 8325u64 { "_raw" } else { "_data" })
+        if op == 8321u64 || op == 8323u64 { return value }
+        if op == 8324u64 || op == 8325u64 { let chunks = nl_list(mut vm,[value]); return iter_get_async(mut vm,chunks) ?? SLOT_UNDEF }
+        return nzzip_resolve(mut vm,value)
+    }
+    SLOT_UNDEF
+}
+
+priv fn nzzip_call(mut vm: Vm, op: u64, receiver: Slot, args: Vec<Slot>, ctor: bool) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    if op >= 8360 && op <= 8370 { return nx_zip(mut vm,op,receiver,args) }
+    if op >= 8340u64 && op < 8360u64 { return nzzip_buffer_call(mut vm,op,receiver,args) }
+    if op == 8300u64 {
+        if !ctor { vm_throw_type(mut vm,"ZipBuffer requires new"); return SLOT_UNDEF }
+        let api = nd_load(mut vm,"zlib")
+        let cls = nd_get(mut vm,api,"ZipBuffer")
+        let obj = vm_new_instance(mut vm,cls)
+        vm.stack.push(obj)
+        return nzzip_buffer_call(mut vm,op,obj,args)
+    }
+    if op == 8301u64 || (op >= 8310u64 && op < 8340u64) { return nzzip_entry_call(mut vm,op,receiver,args,ctor) }
+    if op == 8303u64 || op == 8304u64 {
+        let entries = nzzip_entries(mut vm,bi_core_arg(args,0u64))
+        if vm.has_exception { return SLOT_UNDEF }
+        let opts = bi_core_arg(args,1u64)
+        let comment = nzzip_option_comment(mut vm,opts)
+        let packed = nzzip_pack(mut vm,entries,comment,0.0)
+        if op == 8304u64 { let out = val_obj(bi_core_new_array(mut vm)); let _ = nd_invoke(mut vm,out,"push",[packed]); return nd_invoke(mut vm,out,"values",[]) }
+        return nzzip_stream(mut vm,packed)
+    }
+    if op == 8305u64 { return val_num(nzzip_limit(mut vm).to_f64()) }
+    if op == 8306u64 {
+        let limit = bi_core_arg(args,0u64)
+        if !val_is_num(limit) { vm_throw_type(mut vm,"Expected a numeric limit"); return SLOT_UNDEF }
+        let size = val_as_num(limit)
+        if size < 0.0 || size > NZZIP_MAX.to_f64() || size.trunc() != size {
+            vm_throw_range(mut vm,"ZIP content limit must be an integer from 0 to 67108864")
+            return SLOT_UNDEF
+        }
+        nh_reg(mut vm,"zipLimit",limit)
+    }
+    SLOT_UNDEF
+}
+

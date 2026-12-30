@@ -1,0 +1,181 @@
+namespace ps
+
+priv fn nurl_query(mut vm: Vm, op: u64, args: Vec<Slot>) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    let value = bi_core_arg(args,0)
+    if op < 1113 {
+        let .Some(id) = ops_to_string(mut vm,value) else { return SLOT_UNDEF }
+        if op == 1112 { return nurl_escape(mut vm,id) }
+        let spaces = ops_truthy(vm,bi_core_arg(args,1))
+        if op == 1111 { return nurl_unescape(mut vm,id,spaces) }
+        let bytes = nurl_unescape_bytes(vm.strs,id,spaces)
+        let .Some(buf) = bi_typed_new_buf(mut vm,move bytes) else { return SLOT_UNDEF }
+        return val_obj(buf)
+    }
+    let delim = bi_core_arg(args,1)
+    let pair = bi_core_arg(args,2)
+    let options = bi_core_arg(args,3)
+    let sep = if ops_truthy(vm,delim) { nd_text(mut vm,delim) } else { "&" }
+    if vm.has_exception || vm.has_fatal { return SLOT_UNDEF }
+    let eq = if ops_truthy(vm,pair) { nd_text(mut vm,pair) } else { "=" }
+    if vm.has_exception || vm.has_fatal { return SLOT_UNDEF }
+    let parse = op == 1114
+    let method = if parse { "decodeURIComponent" } else { "encodeURIComponent" }
+    let codec = if val_is_obj(options) { nd_get(mut vm,options,method) } else { SLOT_UNDEF }
+    if vm.has_exception || vm.has_fatal { return SLOT_UNDEF }
+    if !ops_is_callable(vm,codec) {
+        let m = nd_load(mut vm,"querystring")
+        codec = nd_get(mut vm,m,if parse { "unescape" } else { "escape" })
+    }
+    if parse {
+        let max = if val_is_obj(options) { nd_get(mut vm,options,"maxKeys") } else { SLOT_UNDEF }
+        if vm.has_exception || vm.has_fatal { return SLOT_UNDEF }
+        let limit = if val_is_num(max) { val_as_num(max) } else { 1000.0f64 }
+        return nurl_parse(mut vm,value,sep,eq,codec,limit)
+    }
+    nurl_stringify(mut vm,value,sep,eq,codec)
+}
+
+priv fn nurl_escape(mut vm: Vm, id: u32) -> Slot {
+    if !str_is_well_formed(vm.strs,id) {
+        bi_typed_buf_throw_coded(mut vm,"URIError","URI malformed","ERR_INVALID_URI")
+        return SLOT_UNDEF
+    }
+    let text = str_get_utf8(vm.strs,id)
+    bi_web_str_slot(mut vm,bi_web_uri_encode(text,true))
+}
+
+// Malformed escapes are left in place. The byte API truncates each other UTF-16 unit.
+priv fn nurl_unescape_bytes(tbl: StrTable, id: u32, spaces: bool) -> Vec<u8> {
+    let n = str_len_utf16(tbl,id)
+    let bytes = Vec.with_capacity<u8>(n)
+    let i = 0u64
+    while i < n {
+        let c = str_unit(tbl,id,i)
+        if c == 37 && i+2u64 < n {
+            let hi = bi_json_hex_digit(str_unit(tbl,id,i+1u64))
+            let lo = bi_json_hex_digit(str_unit(tbl,id,i+2u64))
+            if hi >= 0 && lo >= 0 {
+                bytes.push((hi*16i32+lo).to_u8())
+                i += 3u64
+                continue
+            }
+        }
+        bytes.push(if c == 43 && spaces { 32u8 } else { (c & 255u16).to_u8() })
+        i += 1u64
+    }
+    bytes
+}
+
+priv fn nurl_unescape(mut vm: Vm, id: u32, spaces: bool) -> Slot {
+    let text = str_get_utf8(vm.strs,id)
+    if !text.contains("%") { return val_str(id) }
+    if bi_web_uri_decode(mut vm,text,false) is .Some(decoded) { return bi_web_str_slot(mut vm,decoded) }
+    if vm.has_fatal { return SLOT_UNDEF }
+    vm.has_exception = false
+    vm.exception = SLOT_UNDEF
+    let bytes = nurl_unescape_bytes(vm.strs,id,spaces)
+    bi_web_str_slot(mut vm,std.text.from_utf8_lossy(bytes))
+}
+
+priv fn nurl_read(mut vm: Vm, text: str, codec: Slot) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    let piece = nd_str(mut vm,std.text.replace(text,"+"," "))
+    let value = nd_call(mut vm,codec,SLOT_UNDEF,[piece])
+    if vm.has_fatal || !vm.has_exception { return value }
+    vm.has_exception = false
+    vm.exception = SLOT_UNDEF
+    nurl_unescape(mut vm,val_as_id(piece),true)
+}
+
+// Query keys, including __proto__, are ordinary own properties of a null-prototype object.
+priv fn nurl_parse(mut vm: Vm, value: Slot, sep: str, eq: str, codec: Slot, limit: f64) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    let oid = bi_core_new_object(mut vm,-1i32)
+    let result = val_obj(oid)
+    vm.stack.push(result)
+    if !val_is_str(value) || sep.len() == 0 { return result }
+    let text = str_get_utf8(vm.strs,val_as_id(value))
+    let n = text.len()
+    let start = 0u64
+    let count = 0u64
+    let mark = vm.stack.len()
+    while start < n {
+        vm.stack.truncate(mark)
+        if !vm_budget_point(mut vm,count) { return SLOT_UNDEF }
+        let end = std.bytes.find(std.bytes.of_str(text),start,n,std.bytes.of_str(sep))
+        if end > n { end = n }
+        let part = start
+        start = end + sep.len()
+        if part == end { continue }
+        count += 1u64
+        if limit > 0.0f64 && count.to_f64() > limit { break }
+        let split = std.bytes.find(std.bytes.of_str(text),part,end,std.bytes.of_str(eq))
+        if split > end { split = end }
+        let key = nurl_read(mut vm,text[part..split].clone(),codec)
+        if vm.has_exception || vm.has_fatal { return SLOT_UNDEF }
+        let name = nd_text(mut vm,key)
+        if vm.has_exception || vm.has_fatal { return SLOT_UNDEF }
+        let item = if split == end { val_str(ATOM_EMPTY) } else { nurl_read(mut vm,text[split+eq.len()..end].clone(),codec) }
+        if vm.has_exception || vm.has_fatal { return SLOT_UNDEF }
+        let k = str_intern(mut vm.strs,name)
+        if obj_get_own(vm.heap,oid,k,false) is .Some(prop) {
+            if bi_arr_is_dense(vm,prop.val) {
+                let length = vm.heap.arrays[bi_arr_payload(vm,prop.val)].len()
+                if !bi_arr_reserve_ok(mut vm,length+1u64) { return SLOT_UNDEF }
+                bi_core_array_push(mut vm,val_as_id(prop.val),item)
+                continue
+            }
+            item = as_array(mut vm,[prop.val,item])
+        }
+        obj_define_prop(mut vm.heap,oid,k,false,item,PROP_DEFAULT)
+    }
+    result
+}
+
+priv fn nurl_write(mut vm: Vm, value: Slot, codec: Slot) -> str needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    let text = val_str(ATOM_EMPTY)
+    if val_is_str(value) {
+        text = value
+    } else if val_is_big(value) || val_is_bool(value) || (val_is_num(value) && std.f64.is_finite(val_as_num(value))) {
+        let .Some(id) = ops_to_string(mut vm,value) else { return "" }
+        text = val_str(id)
+    }
+    let encoded = nd_call(mut vm,codec,SLOT_UNDEF,[text])
+    if vm.has_exception || vm.has_fatal { return "" }
+    nd_text(mut vm,encoded)
+}
+
+priv fn nurl_stringify(mut vm: Vm, value: Slot, sep: str, eq: str, codec: Slot) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    if !val_is_obj(value) || ops_is_callable(vm,value) { return val_str(ATOM_EMPTY) }
+    let .Some(keys) = bi_core_own_keys_vec(mut vm,value,false,false) else { return SLOT_UNDEF }
+    for key in keys { vm.stack.push(val_str(key.key)) }
+    let out = ""
+    let first = true
+    let mark = vm.stack.len()
+    for key in keys {
+        vm.stack.truncate(mark)
+        let name = nurl_write(mut vm,val_str(key.key),codec)
+        if vm.has_exception || vm.has_fatal { return SLOT_UNDEF }
+        let .Some(item) = ops_get_prop(mut vm,value,key.key,false) else { return SLOT_UNDEF }
+        vm.stack.push(item)
+        let array = bi_arr_is_array(vm,item)
+        let n = if array { bi_arr_len(mut vm,item) } else { 1u64 }
+        let checkpoint = vm.stack.len()
+        for i in 0u64..n {
+            vm.stack.truncate(checkpoint)
+            if !vm_budget_point(mut vm,i) { return SLOT_UNDEF }
+            let v = if array { bi_arr_get(mut vm,item,i) } else { item }
+            if vm.has_exception || vm.has_fatal { return SLOT_UNDEF }
+            let encoded = nurl_write(mut vm,v,codec)
+            if vm.has_exception || vm.has_fatal { return SLOT_UNDEF }
+            if !first { out.push(sep) }
+            first = false
+            out.push(name)
+            out.push(eq)
+            out.push(encoded)
+            if out.len() > MAX_STRING_LEN {
+                vm_throw_range(mut vm,"Invalid string length")
+                return SLOT_UNDEF
+            }
+        }
+    }
+    bi_web_str_slot(mut vm,out)
+}

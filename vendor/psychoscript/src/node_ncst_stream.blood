@@ -1,0 +1,196 @@
+namespace ps
+
+priv fn ncst_module(mut vm: Vm, name: str) -> Slot
+    needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    if name == "constants" || name == "internal/constants" { return ncst_tables(mut vm, name) }
+    if name == "sys" { return nd_load(mut vm, "util") }
+    if name == "http" || name == "https" {
+        let factory = nd_load(mut vm, "internal/http")
+        if vm.has_exception || vm.has_fatal { return SLOT_UNDEF }
+        return nd_call(mut vm, factory, SLOT_UNDEF, [val_bool(name == "https")])
+    }
+    if name == "dns/promises" || name == "readline/promises" || name == "assert/strict" {
+        let base = if name == "dns/promises" { "dns" } else if name == "assert/strict" { "assert" } else { "readline" }
+        let source = nd_load(mut vm, base)
+        if vm.has_exception || vm.has_fatal { return SLOT_UNDEF }
+        return nd_get(mut vm, source, if name == "assert/strict" { "strict" } else { "promises" })
+    }
+    if name == "stream/web" {
+        let web = nd_load(mut vm, "internal/webstreams")
+        if vm.has_exception || vm.has_fatal { return SLOT_UNDEF }
+        let state = nd_str(mut vm, "state")
+        let excluded = as_array(mut vm, [state])
+        return ops_obj_rest(mut vm, web, excluded) ?? SLOT_UNDEF
+    }
+    if name == "stream/promises" {
+        let out = nd_obj(mut vm)
+        let state = nd_load(mut vm, "internal/stream_state")
+        if vm.has_exception || vm.has_fatal { return SLOT_UNDEF }
+        ncst_export(mut vm, out, "finished", state, "finished")
+        let compose = nd_load(mut vm, "internal/stream_compose")
+        if vm.has_exception || vm.has_fatal { return SLOT_UNDEF }
+        ncst_export(mut vm, out, "pipeline", compose, "pipelinePromise")
+        return out
+    }
+    if name == "stream" { return ncst_stream(mut vm) }
+    SLOT_UNDEF
+}
+
+priv fn ncst_export(mut vm: Vm, out: Slot, key: str, source: Slot, field: str)
+    needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    let value = nd_get(mut vm, source, field)
+    nd_set(mut vm, out, key, value)
+}
+
+priv const NCST_PAIR: u64 = 1000u64
+priv const NCST_FINISHED: u64 = 1001u64
+priv const NCST_DESTROY: u64 = 1002u64
+priv const NCST_IS_BYTES: u64 = 1003u64
+priv const NCST_BUFFER: u64 = 1004u64
+priv const NCST_PROMISES: u64 = 1005u64
+priv const NCST_READ: u64 = 1006u64
+priv const NCST_WRITE: u64 = 1007u64
+priv const NCST_FINAL: u64 = 1008u64
+priv const NCST_SET_CALLBACK: u64 = 1009u64
+priv const NCST_SET_PEER: u64 = 1010u64
+
+// The constructor itself is the CommonJS export. Its promise helpers share
+// the callbacks exposed by util.promisify and by the stream/promises module.
+priv fn ncst_stream(mut vm: Vm) -> Slot
+    needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    let state = nd_load(mut vm, "internal/stream_state")
+    if vm.has_exception || vm.has_fatal { return SLOT_UNDEF }
+    let readable = nd_load(mut vm, "internal/readable")
+    if vm.has_exception || vm.has_fatal { return SLOT_UNDEF }
+    let writable = nd_load(mut vm, "internal/writable")
+    if vm.has_exception || vm.has_fatal { return SLOT_UNDEF }
+    let compose = nd_load(mut vm, "internal/stream_compose")
+    if vm.has_exception || vm.has_fatal { return SLOT_UNDEF }
+    let stream = nd_get(mut vm, readable, "Stream")
+    let pipeline = nd_get(mut vm, compose, "pipeline")
+    let finished = nd_func(mut vm, "finished", NCST_FINISHED, 0u8)
+    let custom = nd_str(mut vm, "nodejs.util.promisify.custom")
+    let symbol = sym_call(mut vm, 1i64, custom)
+    let done = nd_get(mut vm, state, "finished")
+    let pipe = nd_get(mut vm, compose, "pipelinePromise")
+    if vm.has_exception || vm.has_fatal || !val_is_obj(pipeline) || !val_is_obj(stream) { return SLOT_UNDEF }
+    bi_core_def_sym(mut vm, val_as_id(finished), val_as_id(symbol), done, PROP_HIDDEN)
+    bi_core_def_sym(mut vm, val_as_id(pipeline), val_as_id(symbol), pipe, PROP_HIDDEN)
+    for key in ["isDestroyed", "isDisturbed", "isErrored", "isReadable", "isWritable"] {
+        ncst_export(mut vm, stream, key, state, key)
+    }
+    ncst_export(mut vm, stream, "Readable", readable, "Readable")
+    for key in ["Writable", "Duplex", "Transform", "PassThrough"] {
+        ncst_export(mut vm, stream, key, writable, key)
+    }
+    nd_method(mut vm, stream, "duplexPair", NCST_PAIR, 1u8)
+    nd_set(mut vm, stream, "pipeline", pipeline)
+    ncst_export(mut vm, stream, "addAbortSignal", state, "addAbortSignal")
+    nd_set(mut vm, stream, "finished", finished)
+    nd_method(mut vm, stream, "destroy", NCST_DESTROY, 2u8)
+    ncst_export(mut vm, stream, "compose", compose, "compose")
+    ncst_export(mut vm, stream, "setDefaultHighWaterMark", state, "setDefault")
+    ncst_export(mut vm, stream, "getDefaultHighWaterMark", state, "getDefault")
+    nd_set(mut vm, stream, "Stream", stream)
+    let buffers = nd_global(mut vm, "ArrayBuffer")
+    ncst_export(mut vm, stream, "_isArrayBufferView", buffers, "isView")
+    nd_method(mut vm, stream, "_isUint8Array", NCST_IS_BYTES, 1u8)
+    nd_method(mut vm, stream, "_uint8ArrayToBuffer", NCST_BUFFER, 1u8)
+    let getter = nd_func(mut vm, "get promises", NCST_PROMISES, 0u8)
+    let key = str_intern(mut vm.strs, "promises")
+    vm_define_accessor(mut vm, stream, key, false, getter, false)
+    stream
+}
+
+// A pending write completes when the reading end asks for more data.
+priv fn ncst_endpoint(mut vm: Vm, duplex: Slot, options: Slot) -> Slot
+    needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    let env = nd_obj(mut vm)
+    nd_set(mut vm, env, "callback", SLOT_NULL)
+    let opts = nd_obj(mut vm)
+    if !ops_object_spread(mut vm, opts, options) { return SLOT_UNDEF }
+    let read = nd_closure(mut vm, "read", NCST_READ, 0u8, env)
+    let write = nd_closure(mut vm, "write", NCST_WRITE, 3u8, env)
+    let finish = nd_closure(mut vm, "final", NCST_FINAL, 1u8, env)
+    nd_set(mut vm, opts, "read", read)
+    nd_set(mut vm, opts, "write", write)
+    nd_set(mut vm, opts, "final", finish)
+    let endpoint = nd_new(mut vm, duplex, [opts])
+    if vm.has_exception || vm.has_fatal { return SLOT_UNDEF }
+    let set_cb = nd_closure(mut vm, "", NCST_SET_CALLBACK, 1u8, env)
+    let set_peer = nd_closure(mut vm, "", NCST_SET_PEER, 1u8, env)
+    nd_hide(mut vm, endpoint, "_setCb", set_cb)
+    nd_hide(mut vm, endpoint, "_pair", set_peer)
+    endpoint
+}
+
+priv fn ncst_pair(mut vm: Vm, opts: Slot) -> Slot
+    needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    let writable = nd_load(mut vm, "internal/writable")
+    let duplex = nd_get(mut vm, writable, "Duplex")
+    let left = ncst_endpoint(mut vm, duplex, opts)
+    if vm.has_exception || vm.has_fatal { return SLOT_UNDEF }
+    let right = ncst_endpoint(mut vm, duplex, opts)
+    if vm.has_exception || vm.has_fatal { return SLOT_UNDEF }
+    let _ = nd_invoke(mut vm, left, "_pair", [right])
+    let _ = nd_invoke(mut vm, right, "_pair", [left])
+    as_array(mut vm, [left, right])
+}
+
+priv fn ncst_pair_call(mut vm: Vm, op: u64, args: Vec<Slot>) -> Slot
+    needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    let env = nd_env(vm)
+    let first = bi_core_arg(args, 0u64)
+    if op == NCST_SET_CALLBACK || op == NCST_SET_PEER {
+        nd_set(mut vm, env, if op == NCST_SET_CALLBACK { "callback" } else { "peer" }, first)
+    } else if op == NCST_READ {
+        let cb = nd_get(mut vm, env, "callback")
+        nd_set(mut vm, env, "callback", SLOT_NULL)
+        if !val_is_nullish(cb) { let _ = nd_call(mut vm, cb, SLOT_UNDEF, []) }
+    } else if op == NCST_WRITE {
+        let cb = bi_core_arg(args, 2u64)
+        let length = nd_get(mut vm, first, "length")
+        if vm.has_exception || vm.has_fatal { return SLOT_UNDEF }
+        if !ops_truthy(vm, length) {
+            let tick = nd_internal(mut vm, "nextTick")
+            let _ = nd_call(mut vm, tick, SLOT_UNDEF, [cb])
+        } else {
+            let peer = nd_get(mut vm, env, "peer")
+            let _ = nd_invoke(mut vm, peer, "push", [first])
+            if !vm.has_exception && !vm.has_fatal { let _ = nd_invoke(mut vm, peer, "_setCb", [cb]) }
+        }
+    } else if op == NCST_FINAL {
+        let peer = nd_get(mut vm, env, "peer")
+        let end = nd_str(mut vm, "end")
+        let _ = nd_invoke(mut vm, peer, "on", [end, first])
+        if !vm.has_exception && !vm.has_fatal { let _ = nd_invoke(mut vm, peer, "push", [SLOT_NULL]) }
+    }
+    SLOT_UNDEF
+}
+
+priv fn ncst_call(mut vm: Vm, op: u64, _receiver: Slot, args: Vec<Slot>, _ctor: bool) -> Slot
+    needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    let first = bi_core_arg(args, 0u64)
+    if op == NCST_PAIR { return ncst_pair(mut vm, first) }
+    if op == NCST_PROMISES { return nd_load(mut vm, "stream/promises") }
+    if op == NCST_FINISHED || op == NCST_DESTROY {
+        let state = nd_load(mut vm, "internal/stream_state")
+        if op == NCST_FINISHED { return nd_invoke(mut vm, state, "eos", args) }
+        let _ = nd_invoke(mut vm, state, "destroyer", [first, bi_core_arg(args, 1u64)])
+        return first
+    }
+    if op == NCST_IS_BYTES {
+        let uint8 = nd_global(mut vm, "Uint8Array")
+        return val_bool(ops_instanceof(mut vm, first, uint8) ?? false)
+    }
+    if op == NCST_BUFFER {
+        let buffer = nd_global(mut vm, "Buffer")
+        let data = nd_get(mut vm, first, "buffer")
+        let offset = nd_get(mut vm, first, "byteOffset")
+        let len = nd_get(mut vm, first, "byteLength")
+        if vm.has_exception || vm.has_fatal { return SLOT_UNDEF }
+        return nd_invoke(mut vm, buffer, "from", [data, offset, len])
+    }
+    ncst_pair_call(mut vm, op, args)
+}
+

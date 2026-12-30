@@ -1,0 +1,123 @@
+namespace ps
+
+priv fn nwritable_call(mut vm: Vm, op: u64, receiver: Slot, args: Vec<Slot>, ctor: bool) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    let a = bi_core_arg(args,0u64)
+    let b = bi_core_arg(args,1u64)
+    let c = bi_core_arg(args,2u64)
+    if op <= 5303 { return nwr_init(mut vm,op,receiver,a,ctor) }
+    if op == 5304 {
+        if !ctor { vm_throw_type(mut vm,"Class constructor WritableState cannot be invoked without 'new'"); return SLOT_UNDEF }
+        let duplex = ops_truthy(vm,c)
+        return nwr_state(mut vm,a,b,duplex)
+    }
+    if op == 5305 { return val_bool(nwr_has_instance(mut vm,receiver,a)) }
+    if op == 5306 {
+        let list = nd_get(mut vm,receiver,"buffered")
+        let index = nd_get(mut vm,receiver,"bufferedIndex")
+        return nd_invoke(mut vm,list,"slice",[index])
+    }
+    if op == 5307 { return val_num(nwr_count(mut vm,receiver)) }
+    if op == 5308 { return SLOT_UNDEF }
+    if op < 5330 { nwr_callback(mut vm,op,receiver,a,b); return SLOT_UNDEF }
+    if op >= 5390 { nwr_transform(mut vm,op,receiver,a,b,c); return SLOT_UNDEF }
+    if op >= 5380 { return nwr_convert(mut vm,op,a,b) }
+    if op == 5330 {
+        let err = nwr_error(mut vm,"ERR_STREAM_CANNOT_PIPE","Cannot pipe, not readable")
+        nwr_fail(mut vm,receiver,err,false)
+        return SLOT_UNDEF
+    }
+    if op == 5335 {
+        let writev = nd_get(mut vm,receiver,"_writev")
+        if ops_truthy(vm,writev) {
+            let item = nwr_item(mut vm,a,b,SLOT_UNDEF)
+            let chunks = nwr_array(mut vm,[item])
+            let _ = nd_call(mut vm,writev,receiver,[chunks,c])
+        } else {
+            let err = nwr_error(mut vm,"ERR_METHOD_NOT_IMPLEMENTED","The _write() method is not implemented")
+            vm_throw(mut vm,err)
+        }
+        return SLOT_UNDEF
+    }
+    if op == 5339 { let _ = nd_call(mut vm,b,SLOT_UNDEF,[a]); return SLOT_UNDEF }
+    if op == 5340 { let _ = nd_invoke(mut vm,receiver,"destroy",[a]); return SLOT_UNDEF }
+    if op == 5341 { return nwr_dispose(mut vm,receiver) }
+    let s = nd_get(mut vm,receiver,"_writableState")
+    if op == 5331 { return val_bool(nwr_write(mut vm,receiver,s,a,b,c).raw == SLOT_TRUE.raw) }
+    if op == 5332 { nwr_add(mut vm,s,"corked",1.0); return SLOT_UNDEF }
+    if op == 5333 {
+        if nwr_yes(mut vm,s,"corked") {
+            nwr_add(mut vm,s,"corked",-1.0)
+            if !nwr_yes(mut vm,s,"writing") { nwr_clear(mut vm,receiver,s) }
+        }
+        return SLOT_UNDEF
+    }
+    if op == 5334 {
+        let enc = if val_is_str(a) { nd_invoke(mut vm,a,"toLowerCase",[]) } else { a }
+        if !nwr_encoding(mut vm,enc) { return SLOT_UNDEF }
+        nd_set(mut vm,s,"defaultEncoding",enc)
+        return receiver
+    }
+    if op == 5336 { return nwr_end(mut vm,receiver,s,a,b,c) }
+    if op == 5337 {
+        let finish = nd_get(mut vm,s,"finish")
+        if !nwr_yes(mut vm,s,"destroyed") && (nwr_count(mut vm,s) > 0.0 || nwr_yes(mut vm,finish,"length")) {
+            nwr_queue(mut vm,5315u64,s)
+        }
+        let helper = nd_load(mut vm,"internal/stream_state")
+        let destroy = nd_get(mut vm,helper,"destroy")
+        let _ = nd_call(mut vm,destroy,receiver,[a,b])
+        return receiver
+    }
+    if op == 5338 || op == 5377 {
+        if op == 5377 {
+            let mod_read = nd_load(mut vm,"internal/readable")
+            let read = nd_get(mut vm,mod_read,"Readable")
+            let proto = nd_get(mut vm,read,"prototype")
+            let reset = nd_get(mut vm,proto,"_undestroy")
+            let _ = nd_call(mut vm,reset,receiver,[])
+        }
+        nd_set(mut vm,s,"constructed",SLOT_TRUE)
+        nd_set(mut vm,s,"errored",SLOT_NULL)
+        for key in ["destroyed","closed","closeEmitted","errorEmitted","finalCalled","prefinished","ended","ending","finished"] {
+            nd_set(mut vm,s,key,SLOT_FALSE)
+        }
+        return SLOT_UNDEF
+    }
+    nwr_accessor(mut vm,op,receiver,s,a)
+}
+
+priv fn nwr_accessor(mut vm: Vm, op: u64, stream: Slot, s: Slot, value: Slot) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    if op == 5375 || op == 5376 {
+        let r = nd_get(mut vm,stream,"_readableState")
+        let both = val_is_obj(s) && val_is_obj(r)
+        if op == 5375 { return val_bool(both && nwr_yes(mut vm,r,"destroyed") && nwr_yes(mut vm,s,"destroyed")) }
+        if both { nd_set(mut vm,s,"destroyed",value); nd_set(mut vm,r,"destroyed",value) }
+        return SLOT_UNDEF
+    }
+    if op == 5371 || op == 5372 {
+        if val_is_obj(s) {
+            if op == 5371 { nd_set(mut vm,s,"destroyed",value) }
+            else {
+                let active = ops_truthy(vm,value)
+                nd_set(mut vm,s,"writable",val_bool(active))
+            }
+        }
+        return SLOT_UNDEF
+    }
+    if !val_is_obj(s) {
+        if op == 5359 { return SLOT_NULL }
+        if op <= 5355 || op == 5361 || op == 5362 { return SLOT_FALSE }
+        return SLOT_UNDEF
+    }
+    if op == 5352 {
+        return val_bool(nwr_default(mut vm,s,"writable") && !nwr_yes(mut vm,s,"destroyed") && !nwr_yes(mut vm,s,"errored")
+            && !nwr_yes(mut vm,s,"ending") && !nwr_yes(mut vm,s,"ended"))
+    }
+    if op == 5360 { return nd_invoke(mut vm,s,"getBuffer",[]) }
+    if op == 5361 { return val_bool(!nwr_yes(mut vm,s,"destroyed") && !nwr_yes(mut vm,s,"ending") && nwr_yes(mut vm,s,"needDrain")) }
+    if op == 5362 {
+        return val_bool(nwr_default(mut vm,s,"writable") && (nwr_yes(mut vm,s,"destroyed") || nwr_yes(mut vm,s,"errored")) && !nwr_yes(mut vm,s,"finished"))
+    }
+    if op >= 5350 && op <= 5359 { return nd_get(mut vm,s,NWR_KEYS[op-5350u64]) }
+    SLOT_UNDEF
+}

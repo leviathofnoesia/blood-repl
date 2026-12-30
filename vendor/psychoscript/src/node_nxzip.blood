@@ -1,0 +1,63 @@
+namespace ps
+
+// File archives use the same bounded decoder as ZipBuffer. Reads go through fs permissions.
+priv fn nx_zip_open(mut vm: Vm, path: Slot, options: Slot) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    if !val_is_undef(options) && !val_is_nullish(options) {
+        let mode = nd_get(mut vm,options,"mode")
+        if !val_is_undef(mode) && nd_text(mut vm,mode) != "r" { return nl_error(mut vm,"ERR_NOT_SUPPORTED","Only read-only ZIP archives are supported") }
+    }
+    let bytes = nd_invoke(mut vm,nd_load(mut vm,"fs"),"readFileSync",[path])
+    if vm.has_exception || vm.has_fatal { return SLOT_UNDEF }
+    let cls = nd_get(mut vm,nd_load(mut vm,"zlib"),"ZipFile")
+    let file = vm_new_instance(mut vm,cls)
+    vm.stack.push(file)
+    let .Some(raw) = nzzip_input(mut vm,bytes) else { return SLOT_UNDEF }
+    let state = nzzip_archive_state(mut vm,raw)
+    if vm.has_exception { return SLOT_UNDEF }
+    nd_hide(mut vm,file,"_entries",nd_get(mut vm,state,"entries"))
+    nd_hide(mut vm,file,"_comment",nd_get(mut vm,state,"comment"))
+    file
+}
+
+priv fn nx_zip(mut vm: Vm, op: u64, receiver: Slot, args: Vec<Slot>) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    let a = bi_core_arg(args,0)
+    let b = bi_core_arg(args,1)
+    if op == 8360 { return nl_error(mut vm,"ERR_ILLEGAL_CONSTRUCTOR","Use ZipFile.open or ZipFile.openSync") }
+    if op == 8361 || op == 8362 {
+        let file = nx_zip_open(mut vm,a,b)
+        if op == 8361 || vm.has_fatal { return file }
+        if vm.has_exception { return nzzip_reject(mut vm,nzlib_take_error(mut vm)) }
+        return nzzip_resolve(mut vm,file)
+    }
+    if op == 8363 {
+        let entries = nl_list(mut vm,[])
+        let fs = nd_load(mut vm,"fs")
+        let .Some(iter) = iter_get(mut vm,a) else { return SLOT_UNDEF }
+        loop {
+            let .Some(step) = iter_next(mut vm,iter,SLOT_UNDEF) else { return SLOT_UNDEF }
+            if step.1 { break }
+            let pair = bi_core_array_like(mut vm,step.0) ?? []
+            let source = bi_core_arg(pair,0)
+            let name = bi_core_arg(pair,1)
+            if !val_is_str(source) || !val_is_str(name) { vm_throw_type(mut vm,"Expected [sourcePath, archivePath]"); return SLOT_UNDEF }
+            let bytes = nd_invoke(mut vm,fs,"readFileSync",[source])
+            if vm.has_exception || vm.has_fatal { return SLOT_UNDEF }
+            let .Some(raw) = nzzip_input(mut vm,bytes) else { return SLOT_UNDEF }
+            let entry = nzzip_entry(mut vm,nd_text(mut vm,name),raw,b)
+            if vm.has_exception { return SLOT_UNDEF }
+            let _ = nd_invoke(mut vm,entries,"push",[entry])
+        }
+        return nzzip_call(mut vm,8303,SLOT_UNDEF,[entries,b],false)
+    }
+    if op == 8370 { return SLOT_FALSE }
+    if op == 8366 || op == 8367 {
+        nd_hide(mut vm,receiver,"_entries",nl_list(mut vm,[]))
+        return if op == 8366 { SLOT_UNDEF } else { nzzip_resolve(mut vm,SLOT_UNDEF) }
+    }
+    let entries = nd_get(mut vm,receiver,"_entries")
+    if op == 8369 { return nd_get(mut vm,entries,"length") }
+    if op == 8368 { return nzzip_resolve(mut vm,nzzip_find(mut vm,entries,nd_text(mut vm,a))) }
+    let names: Vec<Slot> = []
+    for entry in bi_core_array_like(mut vm,entries) ?? [] { names.push(nd_get(mut vm,entry,"name")) }
+    nd_invoke(mut vm,nl_list(mut vm,move names),"values",[])
+}

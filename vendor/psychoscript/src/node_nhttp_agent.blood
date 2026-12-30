@@ -1,0 +1,165 @@
+namespace ps
+
+// The HTTP agent keeps the same observable queues as Node's Agent.  The
+// transport still owns socket lifetime, but using an Agent here gives callers
+// a useful pool key, queue state and connection factory without a second loop.
+priv fn nhttp_agent_new(mut vm: Vm, config: Slot, options: Slot) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    let ctor = nd_get(mut vm,config,"Agent")
+    let proto = nd_get(mut vm,ctor,"prototype")
+    let object = nd_global(mut vm,"Object")
+    let agent = nd_new(mut vm,object,[])
+    if !val_is_obj(agent) || !val_is_obj(proto) { return SLOT_UNDEF }
+    vm.heap.objs[val_as_id(agent).to_u64()].proto = val_as_id(proto).to_i32()
+    let events = nd_load(mut vm,"events")
+    let init = nd_get(mut vm,events,"init")
+    let _ = nd_call(mut vm,init,agent,[])
+    let opts = nd_obj(mut vm)
+    if val_is_obj(options) && !ops_is_callable(vm,options) { let _ = bi_core_object_assign(mut vm,[opts,options]) }
+    let secure = nhttp_flag(mut vm,config,"tls")
+    nd_hide(mut vm,agent,"_secure",val_bool(secure))
+    nd_hide(mut vm,agent,"_options",opts)
+    nd_set(mut vm,agent,"options",opts)
+    nd_set(mut vm,agent,"defaultPort",val_num(if secure { 443.0 } else { 80.0 }))
+    nd_set(mut vm,agent,"protocol",nd_str(mut vm,if secure { "https:" } else { "http:" }))
+    let keep = nd_get(mut vm,opts,"keepAlive")
+    if !ops_truthy(vm,keep) { keep = SLOT_FALSE }
+    nd_set(mut vm,agent,"keepAlive",keep)
+    let keep_msecs = nd_get(mut vm,opts,"keepAliveMsecs")
+    if !ops_truthy(vm,keep_msecs) { keep_msecs = val_num(1000.0) }
+    nd_set(mut vm,agent,"keepAliveMsecs",keep_msecs)
+    let max_sockets = nd_get(mut vm,opts,"maxSockets")
+    if !ops_truthy(vm,max_sockets) { max_sockets = nd_global(mut vm,"Infinity") }
+    nd_set(mut vm,agent,"maxSockets",max_sockets)
+    let max_free = nd_get(mut vm,opts,"maxFreeSockets")
+    if !ops_truthy(vm,max_free) { max_free = val_num(256.0) }
+    nd_set(mut vm,agent,"maxFreeSockets",max_free)
+    let max_total = nd_get(mut vm,opts,"maxTotalSockets")
+    if !ops_truthy(vm,max_total) { max_total = nd_global(mut vm,"Infinity") }
+    nd_set(mut vm,agent,"maxTotalSockets",max_total)
+    let scheduling = nd_get(mut vm,opts,"scheduling")
+    if !val_is_str(scheduling) { scheduling = nd_str(mut vm,"lifo") }
+    nd_set(mut vm,agent,"scheduling",scheduling)
+    for key in ["freeSockets","sockets","requests"] { nd_set(mut vm,agent,key,nhttp_dict(mut vm)) }
+    nd_set(mut vm,agent,"freeSocketKeepAliveTimeout",val_num(1500.0))
+    agent
+}
+
+priv fn nhttp_agent_name(mut vm: Vm, agent: Slot, options: Slot) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    let opts = if val_is_obj(options) && !ops_is_callable(vm,options) { options } else { nd_obj(mut vm) }
+    let host = nd_get(mut vm,opts,"host")
+    if !ops_truthy(vm,host) { host = nd_get(mut vm,opts,"hostname") }
+    if !ops_truthy(vm,host) { host = nd_str(mut vm,"localhost") }
+    let port = nd_get(mut vm,opts,"port")
+    if !ops_truthy(vm,port) {
+        let secure = nhttp_flag(mut vm,agent,"_secure")
+        port = val_num(if secure { 443.0 } else { 80.0 })
+    }
+    let local = nd_get(mut vm,opts,"localAddress")
+    let family = nd_get(mut vm,opts,"family")
+    let out = nd_text(mut vm,host)
+    out.push(":")
+    out.push(nd_text(mut vm,port))
+    if ops_truthy(vm,local) { out.push(":"); out.push(nd_text(mut vm,local)) }
+    if ops_truthy(vm,family) { out.push(":"); out.push(nd_text(mut vm,family)) }
+    nd_str(mut vm,out)
+}
+
+priv fn nhttp_agent_queue(mut vm: Vm, table: Slot, key: str, value: Slot) needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    let bucket = nd_get(mut vm,table,key)
+    if !val_is_obj(bucket) {
+        bucket = nhttp_array(mut vm,[])
+        nd_set(mut vm,table,key,bucket)
+    }
+    let _ = nd_invoke(mut vm,bucket,"push",[value])
+}
+
+priv fn nhttp_agent_remove(mut vm: Vm, table: Slot, key: str, socket: Slot) needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    let bucket = nd_get(mut vm,table,key)
+    if !val_is_obj(bucket) { return }
+    let at = nd_invoke(mut vm,bucket,"indexOf",[socket])
+    if val_is_num(at) && val_as_num(at) >= 0.0 {
+        let _ = nd_invoke(mut vm,bucket,"splice",[at,val_num(1.0)])
+    }
+}
+
+priv fn nhttp_agent_destroy_table(mut vm: Vm, table: Slot) needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    if !val_is_obj(table) { return }
+    let object = nd_global(mut vm,"Object")
+    let keys = nd_invoke(mut vm,object,"keys",[table])
+    let list = bi_core_array_like(mut vm,keys) ?? []
+    for key in list {
+        let name = nd_text(mut vm,key)
+        let bucket = nd_get(mut vm,table,name)
+        let values = bi_core_array_like(mut vm,bucket) ?? []
+        for socket in values { if val_is_obj(socket) { let _ = nd_invoke(mut vm,socket,"destroy",[]) } }
+        let property = str_intern(mut vm.strs,name)
+        let _ = obj_delete_prop(mut vm.heap,val_as_id(table),property,false)
+    }
+}
+
+priv fn nhttp_agent_call(mut vm: Vm, op: u64, receiver: Slot, args: Vec<Slot>, ctor: bool) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    let a = bi_core_arg(args,0u64)
+    if op == 7400 {
+        if !ctor { vm_throw_type(mut vm,"Agent constructor requires new"); return SLOT_UNDEF }
+        let config = nd_env(vm)
+        return nhttp_agent_new(mut vm,config,a)
+    }
+    if op == 7411 {
+        let config = nd_env(vm)
+        let value = ops_to_number(mut vm,a) ?? -1.0
+        if !std.f64.is_finite(value) || value.floor() != value || value < 0.0 {
+            vm_throw_range(mut vm,"max must be a non-negative integer")
+            return SLOT_UNDEF
+        }
+        nd_set(mut vm,config,"maxIdleHTTPParsers",val_num(value))
+        return SLOT_UNDEF
+    }
+    if !val_is_obj(receiver) { vm_throw_type(mut vm,"Invalid Agent receiver"); return SLOT_UNDEF }
+    if op == 7401 { return nhttp_agent_name(mut vm,receiver,a) }
+    if op == 7402 {
+        let options = bi_core_arg(args,1u64)
+        let key = nd_text(mut vm,nhttp_agent_name(mut vm,receiver,options))
+        let requests = nd_get(mut vm,receiver,"requests")
+        nhttp_agent_queue(mut vm,requests,key,a)
+        return SLOT_UNDEF
+    }
+    if op == 7403 {
+        let options = bi_core_arg(args,1u64)
+        let key = nd_text(mut vm,nhttp_agent_name(mut vm,receiver,options))
+        for table_name in ["freeSockets","sockets"] {
+            let table = nd_get(mut vm,receiver,table_name)
+            nhttp_agent_remove(mut vm,table,key,a)
+        }
+        return SLOT_UNDEF
+    }
+    if op == 7404 {
+        nhttp_agent_destroy_table(mut vm,nd_get(mut vm,receiver,"freeSockets"))
+        nhttp_agent_destroy_table(mut vm,nd_get(mut vm,receiver,"sockets"))
+        nhttp_agent_destroy_table(mut vm,nd_get(mut vm,receiver,"requests"))
+        return SLOT_UNDEF
+    }
+    if op == 7405 {
+        if !val_is_obj(a) { return SLOT_FALSE }
+        let _ = nd_invoke(mut vm,a,"setKeepAlive",[SLOT_TRUE,nd_get(mut vm,receiver,"keepAliveMsecs")])
+        let _ = nd_invoke(mut vm,a,"unref",[])
+        return SLOT_TRUE
+    }
+    if op == 7406 {
+        if val_is_obj(a) { let _ = nd_invoke(mut vm,a,"ref",[]) }
+        return SLOT_UNDEF
+    }
+    if op == 7407 {
+        let config = bi_core_arg(args,0u64)
+        let callback = bi_core_arg(args,1u64)
+        let secure = nhttp_flag(mut vm,receiver,"_secure")
+        let transport = nd_load(mut vm,if secure { "tls" } else { "net" })
+        let connect = nd_get(mut vm,transport,"connect")
+        return nd_call(mut vm,connect,SLOT_UNDEF,[config,callback])
+    }
+    if op == 7408 {
+        let out = nd_obj(mut vm)
+        for key in ["freeSockets","sockets","requests"] { nd_set(mut vm,out,key,nd_get(mut vm,receiver,key)) }
+        return out
+    }
+    SLOT_UNDEF
+}

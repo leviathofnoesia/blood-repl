@@ -1,0 +1,184 @@
+namespace ps
+
+priv fn nperf_define_histograms(mut vm: Vm, exports: Slot) needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    let _ = nh_class(mut vm,SLOT_UNDEF,"Histogram",4500,[
+        ("_bucket",4600,1),("_put",4601,1),("percentile",4602,1),("percentileBigInt",4603,1),
+        ("reset",4604,0),("toJSON",4605,0)
+    ])
+    let proto = nh_lookup(mut vm,"Histogram")
+    nperf_inspector(mut vm,proto,4606)
+    let index = 4610u64
+    for key in ["count","countBigInt","exceeds","exceedsBigInt","min","minBigInt","max","maxBigInt","mean","stddev","percentiles","percentilesBigInt"] {
+        nperf_getter(mut vm,proto,key,index)
+        index += 1u64
+    }
+    let _ = nh_class(mut vm,SLOT_UNDEF,"RecordableHistogram",4500,[("record",4630,1),("recordDelta",4631,0),("add",4632,1)])
+    let _ = nh_class(mut vm,SLOT_UNDEF,"IntervalHistogram",4500,[("enable",4640,0),("disable",4641,0)])
+    for key in ["RecordableHistogram","IntervalHistogram"] {
+        let derived = nh_lookup(mut vm,key)
+        vm.heap.objs[val_as_id(derived).to_u64()].proto = val_as_id(proto).to_i32()
+        if key == "IntervalHistogram" {
+            let method = nd_func(mut vm,"[Symbol.dispose]",4642,0)
+            bi_core_def_sym(mut vm,val_as_id(derived),13u32,method,PROP_HIDDEN)
+        }
+    }
+    nd_method(mut vm,exports,"createHistogram",4650,0)
+    nd_method(mut vm,exports,"monitorEventLoopDelay",4651,0)
+    nd_method(mut vm,exports,"createSlidingWindowHistogram",4652,0)
+    nd_method(mut vm,exports,"importHistogram",4653,1)
+}
+
+priv fn nperf_reset(mut vm: Vm, h: Slot) {
+    let map = nh_map(mut vm)
+    nd_set(mut vm,h,"map",map)
+    nd_set(mut vm,h,"count",val_num(0.0))
+    nd_set(mut vm,h,"exceeds",val_num(0.0))
+    nd_set(mut vm,h,"smallest",SLOT_UNDEF)
+}
+
+// Match the histogram's significant-digit precision using the bucket width
+// at this binary exponent. A bucket reports its inclusive upper endpoint.
+priv fn nperf_bucket(v: f64, figures: f64) -> f64 {
+    let bound: f64 = if figures == 1.0 { 32.0 } else if figures == 2.0 { 256.0 }
+        else if figures == 3.0 { 2048.0 } else if figures == 4.0 { 32768.0 } else { 262144.0 }
+    let step: f64 = 1.0
+    if !std.f64.is_finite(v) { return v }
+    while v >= bound { step *= 2.0; bound *= 2.0 }
+    (v/step).floor()*step+step-1.0
+}
+
+priv fn nperf_put(mut vm: Vm, h: Slot, v: f64, n: f64) needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    let high = nperf_num(mut vm,h,"high")
+    if v > high {
+        let exceeds = nperf_num(mut vm,h,"exceeds")
+        nd_set(mut vm,h,"exceeds",val_num(exceeds+n))
+        return
+    }
+    let map = nd_get(mut vm,h,"map")
+    let bucket = val_num(nperf_bucket(v,nperf_num(mut vm,h,"figures")))
+    let old = nh_find(mut vm,map,bucket,BI_MP_GET)
+    let times = if val_is_num(old) { val_as_num(old) } else { 0.0 }
+    nh_put(mut vm,map,bucket,val_num(times+n))
+    let count = nperf_num(mut vm,h,"count")
+    nd_set(mut vm,h,"count",val_num(count+n))
+    let low = nd_get(mut vm,h,"smallest")
+    if !val_is_num(low) || v < val_as_num(low) { nd_set(mut vm,h,"smallest",val_num(v)) }
+}
+
+priv fn nperf_big(mut vm: Vm, v: f64) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    let big = nd_global(mut vm,"BigInt")
+    nd_call(mut vm,big,SLOT_UNDEF,[val_num(v)])
+}
+
+priv fn nperf_values(mut vm: Vm, h: Slot) -> Vec<(f64,f64)> needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    let map = nd_get(mut vm,h,"map")
+    let out: Vec<(f64,f64)> = []
+    for pair in nh_pairs(mut vm,map) {
+        if val_is_num(pair.0) && val_is_num(pair.1) {
+            out.push((val_as_num(pair.0),val_as_num(pair.1)))
+        }
+    }
+    out.sort_by(|x: (f64,f64), y: (f64,f64)| -> std.Ordering {
+        if x.0 < y.0 { .Less } else if x.0 > y.0 { .Greater } else { .Equal }
+    })
+    out
+}
+
+priv fn nperf_percentile(values: Vec<(f64,f64)>, count: f64, p: f64) -> f64 {
+    let want = (p/100.0*count).ceil()
+    let seen = 0.0
+    for pair in values {
+        seen += pair.1
+        if seen >= want { return pair.0 }
+    }
+    0.0
+}
+
+priv fn nperf_stats(mut vm: Vm, op: u64, h: Slot, p: Slot) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    let count = nperf_num(mut vm,h,"count")
+    if op == 4610 { return val_num(count) }
+    if op == 4611 { return nperf_big(mut vm,count) }
+    if op == 4612 { return nd_get(mut vm,h,"exceeds") }
+    if op == 4613 {
+        let exceeds = nperf_num(mut vm,h,"exceeds")
+        return nperf_big(mut vm,exceeds)
+    }
+    let low = if count == 0.0 { 9223372036854775808.0 } else { nperf_num(mut vm,h,"smallest") }
+    if op == 4614 { return val_num(low) }
+    if op == 4615 {
+        if count == 0.0 {
+            let id = heap_alloc_bigint(mut vm.heap,big_from_u64(9223372036854775807u64))
+            return nd_root(mut vm,val_big(id))
+        }
+        return nperf_big(mut vm,low)
+    }
+    let values = nperf_values(mut vm,h)
+    let high = if values.len() == 0 { 0.0 } else { values[values.len()-1u64].0 }
+    if op == 4616 { return val_num(high) }
+    if op == 4617 { return nperf_big(mut vm,high) }
+    if op == 4618 || op == 4619 {
+        if count == 0.0 { return val_num(std.f64.NAN) }
+        let sum = 0.0
+        for pair in values { sum += pair.0*pair.1 }
+        let mean = sum/count
+        if op == 4618 { return val_num(mean) }
+        let variance = 0.0
+        for pair in values { variance += (pair.0-mean)*(pair.0-mean)*pair.1 }
+        return val_num((variance/count).sqrt())
+    }
+    if op == 4602 || op == 4603 {
+        if !val_is_num(p) { return nh_error(mut vm,"TypeError","ERR_INVALID_ARG_TYPE","percentile must be a number") }
+        let percent = val_as_num(p)
+        if !(percent > 0.0 && percent <= 100.0) {
+            return nh_error(mut vm,"RangeError","ERR_OUT_OF_RANGE","percentile must be > 0 && <= 100")
+        }
+        let found = nperf_percentile(values,count,percent)
+        return if op == 4602 { val_num(found) } else { nperf_big(mut vm,found) }
+    }
+    let result = nh_map(mut vm)
+    let x: f64 = 0.0
+    while count > 0.0 && x < 100.0 {
+        let value = if x == 0.0 { low } else { nperf_percentile(values,count,x) }
+        let number = if op == 4620 { val_num(value) } else { nperf_big(mut vm,value) }
+        nh_put(mut vm,result,val_num(x),number)
+        if 100.0-x < 0.1 { break }
+        x += (100.0-x)/2.0
+    }
+    let top = if op == 4620 { val_num(high) } else { nperf_big(mut vm,high) }
+    nh_put(mut vm,result,val_num(100.0),top)
+    result
+}
+
+priv fn nperf_histogram(mut vm: Vm, op: u64, receiver: Slot, args: Vec<Slot>) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    let a = bi_core_arg(args,0)
+    if op >= 4650 { return nperf_create(mut vm,op,a) }
+    let owner = if op == 4643 { nd_env(vm) } else { receiver }
+    let h = nd_get(mut vm,owner,"_h")
+    if !val_is_obj(h) { vm_throw_type(mut vm,"Invalid histogram receiver"); return SLOT_UNDEF }
+    if op >= 4630 { return nperf_change(mut vm,op,owner,h,a) }
+    if op == 4604 { nperf_reset(mut vm,h); return SLOT_UNDEF }
+    if op == 4600 || op == 4601 {
+        let v = ops_to_number(mut vm,a) ?? 0.0
+        if op == 4600 { return val_num(nperf_bucket(v,nperf_num(mut vm,h,"figures"))) }
+        let b = bi_core_arg(args,1)
+        let n = if val_is_num(b) { val_as_num(b) } else { 1.0 }
+        nperf_put(mut vm,h,v,n)
+        return SLOT_UNDEF
+    }
+    if op == 4605 || op == 4606 {
+        let result = nd_obj(mut vm)
+        for key in ["count","min","max","mean","exceeds","stddev","percentiles"] {
+            let val = nd_get(mut vm,owner,key)
+            if op == 4605 && key == "percentiles" {
+                let obj = nd_global(mut vm,"Object")
+                val = nd_invoke(mut vm,obj,"fromEntries",[val])
+            }
+            nd_set(mut vm,result,key,val)
+        }
+        if op == 4605 { return result }
+        let shown = nd_call(mut vm,bi_core_arg(args,2),SLOT_UNDEF,[result,bi_core_arg(args,1)])
+        let text = nd_text(mut vm,shown)
+        return nd_str(mut vm,"Histogram ${text}")
+    }
+    nperf_stats(mut vm,op,h,a)
+}

@@ -1,0 +1,161 @@
+namespace ps
+
+priv fn na_take_exception(mut vm: Vm) -> Slot {
+    if !vm.has_exception { return SLOT_UNDEF }
+    let value = vm.exception
+    vm.has_exception = false
+    nd_root(mut vm,value)
+}
+
+priv fn na_type(mut vm: Vm, value: Slot) -> str {
+    let sid = ops_typeof(mut vm,value)
+    str_get_utf8(vm.strs,sid)
+}
+
+priv fn na_test(mut vm: Vm, pattern: Slot, value: Slot) -> bool needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    let text = nd_text(mut vm,value)
+    let input = nd_str(mut vm,text)
+    let result = nd_invoke(mut vm,pattern,"test",[input])
+    ops_truthy(vm,result)
+}
+
+priv fn na_expect_call(mut vm: Vm, op: u64, args: Vec<Slot>) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    let a = bi_core_arg(args,0u64)
+    let b = bi_core_arg(args,1u64)
+    let c = bi_core_arg(args,2u64)
+    if op == 5927 || op == 5928 {
+        let env = nd_env(vm)
+        let label = na_field(mut vm,env,"operator")
+        let expected = nd_get(mut vm,env,"expected")
+        let message = nd_get(mut vm,env,"message")
+        let supplied = nd_get(mut vm,env,"supplied")
+        return na_expect(mut vm,label,op == 5928,a,expected,message,supplied.raw == SLOT_TRUE.raw)
+    }
+    if op == 5924 {
+        if val_is_nullish(a) { return SLOT_UNDEF }
+        let msg = if na_obj(vm,a) { nd_get(mut vm,a,"message") } else { SLOT_UNDEF }
+        let text = if val_is_str(msg) { nd_text(mut vm,msg) } else { na_inspect(mut vm,a,SLOT_UNDEF) }
+        if val_is_str(msg) && text == "" {
+            let ctor = nd_get(mut vm,a,"constructor")
+            if ops_truthy(vm,ctor) { text = na_field(mut vm,ctor,"name") }
+        }
+        let message = nd_str(mut vm,"ifError got unwanted exception: $text")
+        return na_raise(mut vm,a,SLOT_NULL,"ifError",message,SLOT_TRUE)
+    }
+    if op == 5925 || op == 5926 {
+        if !na_kind(vm,b,KIND_REGEXP) { return na_bad_type(mut vm,"regexp","an instance of RegExp",b) }
+        if val_is_str(a) && na_test(mut vm,b,a) == (op == 5925) { return SLOT_UNDEF }
+        if na_error_value(mut vm,c) { vm_throw(mut vm,c); return SLOT_UNDEF }
+        let generated = !ops_truthy(vm,c)
+        let message = if !generated { na_format(mut vm,c,args,3u64) } else if !val_is_str(a) {
+            let kind = na_type(mut vm,a)
+            let text = na_inspect(mut vm,a,SLOT_UNDEF)
+            nd_str(mut vm,"The \"string\" argument must be of type string. Received type $kind ($text)")
+        } else { na_pattern_msg(mut vm,a,b,op == 5925) }
+        return na_raise(mut vm,a,b,na_label(op),message,val_bool(generated))
+    }
+    if op == 5922 || op == 5923 {
+        let promise = nd_global(mut vm,"Promise")
+        let result = na_attempt(mut vm,a)
+        if vm.has_exception {
+            let reason = na_take_exception(mut vm)
+            return nd_invoke(mut vm,promise,"reject",[reason])
+        }
+        let env = nd_obj(mut vm)
+        let label = nd_str(mut vm,na_label(op))
+        nd_set(mut vm,env,"operator",label)
+        nd_set(mut vm,env,"expected",b)
+        nd_set(mut vm,env,"message",c)
+        nd_set(mut vm,env,"supplied",val_bool(args.len() >= 3))
+        let success = nd_closure(mut vm,"",5927u64,1u8,env)
+        let failure = nd_closure(mut vm,"",5928u64,1u8,env)
+        let resolved = nd_invoke(mut vm,promise,"resolve",[result])
+        return nd_invoke(mut vm,resolved,"then",[success,failure])
+    }
+    let need = nd_internal(mut vm,"need")
+    let name = nd_str(mut vm,"fn")
+    let _ = nd_invoke(mut vm,need,"fn",[a,name])
+    if vm.has_exception { return SLOT_UNDEF }
+    let _ = nd_call(mut vm,a,SLOT_UNDEF,[])
+    let threw = vm.has_exception
+    let actual = na_take_exception(mut vm)
+    na_expect(mut vm,na_label(op),threw,actual,b,c,args.len() >= 3)
+}
+
+priv fn na_pattern_msg(mut vm: Vm, input: Slot, regex: Slot, wanted: bool) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    let label = if wanted { "The input did not match the regular expression " } else { "The input was expected to not match the regular expression " }
+    let pattern = na_inspect(mut vm,regex,SLOT_UNDEF)
+    let text = na_inspect(mut vm,input,SLOT_UNDEF)
+    nd_str(mut vm,"$label$pattern. Input:\n\n$text\n")
+}
+
+priv fn na_attempt(mut vm: Vm, source: Slot) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    let callback = ops_is_callable(vm,source)
+    let p = if callback { nd_call(mut vm,source,SLOT_UNDEF,[]) } else { source }
+    if vm.has_exception { return SLOT_UNDEF }
+    if ops_truthy(vm,p) {
+        let then = nd_get(mut vm,p,"then")
+        if ops_is_callable(vm,then) {
+            if callback { return p }
+            let catcher = nd_get(mut vm,p,"catch")
+            if ops_is_callable(vm,catcher) { return p }
+        }
+    }
+    if vm.has_exception { return SLOT_UNDEF }
+    if callback {
+        let label = if val_is_nullish(p) { nd_text(mut vm,p) } else { let t = na_type(mut vm,p); "type $t" }
+        return na_bad(mut vm,"ERR_INVALID_RETURN_VALUE","Expected instance of Promise to be returned from the \"promiseFn\" function but got $label.")
+    }
+    na_bad_type(mut vm,"promiseFn","of type function or an instance of Promise",p)
+}
+
+priv fn na_expect(mut vm: Vm, operator: str, threw: bool, a: Slot, expected: Slot, msg: Slot, supplied: bool) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    let negative = operator == "doesNotThrow" || operator == "doesNotReject"
+    let kind = if operator == "rejects" || operator == "doesNotReject" { "rejection" } else { "exception" }
+    let b = expected
+    let message = msg
+    if negative && !threw { return SLOT_UNDEF }
+    if val_is_str(b) {
+        if !negative && supplied { return na_invalid_expected(mut vm,"error",b) }
+        if !negative && threw {
+            let detail = if na_obj(vm,a) { nd_get(mut vm,a,"message") } else { a }
+            if ops_strict_eq(vm,detail,b) {
+                let prefix = if na_obj(vm,a) { "message " } else { "" }
+                let s = nd_text(mut vm,b)
+                return na_bad(mut vm,"ERR_AMBIGUOUS_ARGUMENT","The \"error/message\" argument is ambiguous. The error $prefix\"$s\" is identical to the message.")
+            }
+        }
+        message = b
+        b = SLOT_UNDEF
+    }
+    if negative {
+        let matched = !ops_truthy(vm,b)
+        if !matched {
+            if na_kind(vm,b,KIND_REGEXP) { matched = na_test(mut vm,b,a) }
+            else {
+                matched = na_instance(mut vm,a,b)
+                if !matched && !vm.has_exception {
+                    let obj = nd_obj(mut vm)
+                    let res = nd_invoke(mut vm,b,"call",[obj,a])
+                    matched = res.raw == SLOT_TRUE.raw
+                }
+            }
+        }
+        if vm.has_exception { return SLOT_UNDEF }
+        if !matched { vm_throw(mut vm,a); return SLOT_UNDEF }
+        let suffix = if ops_truthy(vm,message) { let s = nd_text(mut vm,message); ": $s" } else { "." }
+        let detail = if ops_truthy(vm,a) { na_field(mut vm,a,"message") } else { nd_text(mut vm,a) }
+        let text = nd_str(mut vm,"Got unwanted $kind$suffix\nActual message: \"$detail\"")
+        return na_raise(mut vm,a,b,operator,text,SLOT_UNDEF)
+    }
+    if !threw {
+        let name = if val_is_nullish(b) { SLOT_UNDEF } else { nd_get(mut vm,b,"name") }
+        let label = if ops_truthy(vm,name) { let s = nd_text(mut vm,name); " ($s)" } else { "" }
+        if na_error_value(mut vm,message) { vm_throw(mut vm,message); return SLOT_UNDEF }
+        let suffix = if ops_truthy(vm,message) { let s = nd_text(mut vm,message); ": $s" } else { "." }
+        let text = nd_str(mut vm,"Missing expected $kind$label$suffix")
+        return na_raise(mut vm,SLOT_UNDEF,b,operator,text,SLOT_UNDEF)
+    }
+    if val_is_undef(b) { return SLOT_UNDEF }
+    na_match_error(mut vm,a,b,message,operator)
+}

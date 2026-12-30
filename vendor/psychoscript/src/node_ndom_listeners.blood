@@ -1,0 +1,219 @@
+namespace ps
+
+priv fn ndom_target(mut vm: Vm, env: Slot, op: u64) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    let target = ndom_instance(mut vm,env,op)
+    let state = ndom_private(mut vm)
+    let ctor = nd_global(mut vm,"Map")
+    let listeners = nd_new(mut vm,ctor,[])
+    nd_set(mut vm,state,"listeners",listeners)
+    if op == 3508 {
+        nd_set(mut vm,state,"aborted",SLOT_FALSE)
+        nd_set(mut vm,state,"reason",SLOT_UNDEF)
+    }
+    ndom_store(mut vm,env,target,state)
+    target
+}
+
+priv fn ndom_register(mut vm: Vm, target: Slot, listeners: Slot, args: Vec<Slot>, add: bool) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    let f = bi_core_arg(args,1u64)
+    let options = bi_core_arg(args,2u64)
+    if add && args.len() < 2 {
+        return ndom_error(mut vm,"TypeError","ERR_MISSING_ARGS","The \"type\" and \"listener\" arguments must be specified")
+    }
+    if val_is_nullish(f) { return SLOT_UNDEF }
+    if add && !val_is_obj(f) { return ndom_bad(mut vm,"listener","an instance of EventListener",f) }
+    let capture = if val_is_bool(options) { options } else { val_bool(ndom_flag(mut vm,options,"capture")) }
+    let signal = if add { ndom_prop(mut vm,options,"signal") } else { SLOT_UNDEF }
+    if !val_is_undef(signal) {
+        let need = nd_internal(mut vm,"need")
+        let _ = nd_invoke(mut vm,need,"signal",[signal])
+        if vm.has_exception || ndom_flag(mut vm,signal,"aborted") { return SLOT_UNDEF }
+    }
+    let text = nd_text(mut vm,bi_core_arg(args,0u64))
+    let key = nd_str(mut vm,text)
+    let list = nd_invoke(mut vm,listeners,"get",[key])
+    if vm.has_exception { return SLOT_UNDEF }
+    if !val_is_obj(list) {
+        if !add { return SLOT_UNDEF }
+        list = vm_args_array(mut vm,[],0u64)
+        vm.stack.push(list)
+        let _ = nd_invoke(mut vm,listeners,"set",[key,list])
+    }
+    let .Some(items) = bi_core_array_like(mut vm,list) else { return SLOT_UNDEF }
+    for i in 0u64..items.len() {
+        let item = items[i]
+        if nd_get(mut vm,item,"fn").raw != f.raw || nd_get(mut vm,item,"capture").raw != capture.raw { continue }
+        if add { return SLOT_UNDEF }
+        vm.stack.push(item)
+        nd_set(mut vm,item,"gone",SLOT_TRUE)
+        let _ = nd_invoke(mut vm,list,"splice",[val_num(i.to_f64()),val_num(1.0)])
+        // An old signal must not remove a later registration of the same function.
+        let source = nd_get(mut vm,item,"signal")
+        if val_is_obj(source) {
+            let abort = nd_str(mut vm,"abort")
+            let remove = nd_get(mut vm,item,"abort")
+            let _ = nd_invoke(mut vm,source,"removeEventListener",[abort,remove])
+        }
+        let removed = nd_get(mut vm,target,"_removed")
+        if ops_is_callable(vm,removed) { let _ = nd_call(mut vm,removed,target,[key,val_num(items.len().to_f64()-1.0)]) }
+        return SLOT_UNDEF
+    }
+    if !add { return SLOT_UNDEF }
+    let entry = ndom_private(mut vm)
+    nd_set(mut vm,entry,"fn",f)
+    nd_set(mut vm,entry,"capture",capture)
+    for flag in ["passive","once"] {
+        let enabled = ndom_flag(mut vm,options,flag)
+        nd_set(mut vm,entry,flag,val_bool(enabled))
+    }
+    let count = nd_invoke(mut vm,list,"push",[entry])
+    let added = nd_get(mut vm,target,"_added")
+    if ops_is_callable(vm,added) { let _ = nd_call(mut vm,added,target,[key,count]) }
+    if !val_is_undef(signal) {
+        let ctx = ndom_private(mut vm)
+        nd_set(mut vm,ctx,"target",target)
+        nd_set(mut vm,ctx,"listener",f)
+        nd_set(mut vm,ctx,"type",key)
+        nd_set(mut vm,ctx,"capture",capture)
+        let remove = nd_closure(mut vm,"",3515u64,0u8,ctx)
+        nd_set(mut vm,entry,"signal",signal)
+        nd_set(mut vm,entry,"abort",remove)
+        ndom_once(mut vm,signal,remove)
+    }
+    SLOT_UNDEF
+}
+
+priv fn ndom_once(mut vm: Vm, signal: Slot, handler: Slot) needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    let opts = ndom_private(mut vm)
+    nd_set(mut vm,opts,"once",SLOT_TRUE)
+    let evt = nd_str(mut vm,"abort")
+    let _ = nd_invoke(mut vm,signal,"addEventListener",[evt,handler,opts])
+}
+
+priv fn ndom_report(mut vm: Vm, reason: Slot) needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    let ctx = ndom_private(mut vm)
+    nd_set(mut vm,ctx,"error",reason)
+    let callback = nd_closure(mut vm,"",3517u64,0u8,ctx)
+    let next = nd_internal(mut vm,"nextTick")
+    let _ = nd_call(mut vm,next,SLOT_UNDEF,[callback])
+}
+
+priv fn ndom_dispatch(mut vm: Vm, env: Slot, target: Slot, listeners: Slot, event: Slot) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    let c = nd_get(mut vm,env,"Event")
+    if !(ops_instanceof(mut vm,event,c) ?? false) { return ndom_bad(mut vm,"event","an instance of Event",event) }
+    let state = ndom_slot(mut vm,env,event)
+    if !val_is_obj(state) { return ndom_bad(mut vm,"event","an instance of Event",event) }
+    let key = nd_get(mut vm,state,"type")
+    if ndom_flag(mut vm,state,"active") {
+        let text = nd_text(mut vm,key)
+        return ndom_error(mut vm,"Error","ERR_EVENT_RECURSION","The event \"$text\" is already being dispatched")
+    }
+    nd_set(mut vm,state,"target",target)
+    nd_set(mut vm,state,"active",SLOT_TRUE)
+    nd_set(mut vm,state,"stop",SLOT_FALSE)
+    let list = nd_invoke(mut vm,listeners,"get",[key])
+    if val_is_obj(list) && bi_core_array_like(mut vm,list) is .Some(items) {
+        // Removing a listener during a dispatch must not collect its snapshot entry.
+        for item in items { vm.stack.push(item) }
+        let mark = vm.stack.len()
+        for item in items {
+            vm.stack.truncate(mark)
+            if ndom_flag(mut vm,item,"gone") { continue }
+            let f = nd_get(mut vm,item,"fn")
+            if ndom_flag(mut vm,item,"once") {
+                let _ = nd_invoke(mut vm,target,"removeEventListener",[key,f,item])
+            }
+            let passive = nd_get(mut vm,item,"passive")
+            nd_set(mut vm,state,"passive",passive)
+            let r = if ops_is_callable(vm,f) { nd_call(mut vm,f,target,[event]) } else { nd_invoke(mut vm,f,"handleEvent",[event]) }
+            if !vm.has_exception && val_is_obj(r) {
+                let report = nd_func(mut vm,"",3516u64,1u8)
+                if prom_is_promise(vm,r) { let _ = prom_then(mut vm,val_as_id(r),SLOT_UNDEF,report) }
+                else {
+                    let then = nd_get(mut vm,r,"then")
+                    if ops_is_callable(vm,then) { let _ = nd_call(mut vm,then,r,[SLOT_UNDEF,report]) }
+                }
+            }
+            nd_set(mut vm,state,"passive",SLOT_FALSE)
+            if vm.has_fatal { break }
+            if vm.has_exception {
+                let error = vm.exception
+                vm.stack.push(error)
+                vm.has_exception = false
+                vm.exception = SLOT_UNDEF
+                ndom_report(mut vm,error)
+            }
+            if ndom_flag(mut vm,state,"stop") { break }
+        }
+    }
+    nd_set(mut vm,state,"active",SLOT_FALSE)
+    val_bool(!ndom_flag(mut vm,event,"defaultPrevented"))
+}
+
+priv fn ndom_handler(mut vm: Vm, proto: Slot, name: str, after: Slot) {
+    let ctx = ndom_private(mut vm)
+    let key = sym_new(mut vm,.Some("on$name"))
+    nd_set(mut vm,ctx,"slot",key)
+    let kind = nd_str(mut vm,name)
+    nd_set(mut vm,ctx,"name",kind)
+    nd_set(mut vm,ctx,"after",after)
+    ndom_access(mut vm,ctx,proto,"on$name",3518u64,false)
+    ndom_access(mut vm,ctx,proto,"on$name",3519u64,true)
+}
+
+priv fn ndom_listener_call(mut vm: Vm, env: Slot, op: u64, receiver: Slot, args: Vec<Slot>) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    let first = bi_core_arg(args,0u64)
+    if op == 3510 {
+        let name = nd_text(mut vm,bi_core_arg(args,1u64))
+        ndom_handler(mut vm,first,name,bi_core_arg(args,2u64))
+        return SLOT_UNDEF
+    }
+    if op == 3515 {
+        let target = nd_get(mut vm,env,"target")
+        let key = nd_get(mut vm,env,"type")
+        let listener = nd_get(mut vm,env,"listener")
+        let capture = nd_get(mut vm,env,"capture")
+        return nd_invoke(mut vm,target,"removeEventListener",[key,listener,capture])
+    }
+    if op == 3516 { ndom_report(mut vm,first); return SLOT_UNDEF }
+    if op == 3517 {
+        let err = nd_get(mut vm,env,"error")
+        vm_throw(mut vm,err)
+        return SLOT_UNDEF
+    }
+    if op == 3527 {
+        let f = nd_get(mut vm,env,"fn")
+        if ops_is_callable(vm,f) { return nd_call(mut vm,f,receiver,[first]) }
+        let handle = nd_get(mut vm,f,"handleEvent")
+        if !val_is_nullish(handle) { return nd_call(mut vm,handle,f,[first]) }
+        return SLOT_UNDEF
+    }
+    let target = if op == 3511 { first } else { receiver }
+    let state = ndom_slot(mut vm,env,target)
+    if op == 3518 {
+        if val_is_obj(state) { return nd_get(mut vm,state,"fn") }
+        return SLOT_NULL
+    }
+    if op == 3519 {
+        let key = nd_get(mut vm,env,"name")
+        if val_is_obj(state) {
+            let prev = nd_get(mut vm,state,"run")
+            let _ = nd_invoke(mut vm,target,"removeEventListener",[key,prev])
+        }
+        if !val_is_obj(first) { ndom_store(mut vm,env,target,SLOT_UNDEF); return SLOT_UNDEF }
+        let entry = ndom_private(mut vm)
+        nd_set(mut vm,entry,"fn",first)
+        let run = nd_closure(mut vm,"",3527u64,1u8,entry)
+        nd_set(mut vm,entry,"run",run)
+        ndom_store(mut vm,env,target,entry)
+        let _ = nd_invoke(mut vm,target,"addEventListener",[key,run])
+        let after = nd_get(mut vm,env,"after")
+        if !val_is_nullish(after) { let _ = nd_call(mut vm,after,target,[]) }
+        return SLOT_UNDEF
+    }
+    if !val_is_obj(state) { vm_throw_type(mut vm,"Invalid EventTarget receiver"); return SLOT_UNDEF }
+    let listeners = nd_get(mut vm,state,"listeners")
+    if op == 3511 { return listeners }
+    if op == 3514 { return ndom_dispatch(mut vm,env,target,listeners,first) }
+    ndom_register(mut vm,target,listeners,args,op == 3512)
+}

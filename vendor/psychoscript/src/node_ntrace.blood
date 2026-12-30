@@ -1,0 +1,69 @@
+namespace ps
+
+// Keep trace delivery in the VM. Enabling a category never grants disk access.
+priv fn ntrace_module(mut vm: Vm, _name: str) -> Slot {
+    nh_init(mut vm)
+    let api = nd_obj(mut vm)
+    let active = nl_list(mut vm,[])
+    nh_reg(mut vm,"traces",active)
+    nd_method(mut vm,api,"createTracing",9400,1)
+    nd_method(mut vm,api,"getEnabledCategories",9401,0)
+    api
+}
+
+priv fn ntrace_call(mut vm: Vm, op: u64, receiver: Slot, args: Vec<Slot>, _ctor: bool) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    let active = nh_lookup(mut vm,"traces")
+    if op == 9400 {
+        let options = bi_core_arg(args,0u64)
+        let categories = nl_opt(mut vm,options,"categories")
+        let array = nd_global(mut vm,"Array")
+        let valid = nd_invoke(mut vm,array,"isArray",[categories])
+        if !ops_truthy(vm,valid) || bi_core_array_len(vm,val_as_id(categories)) == 0 {
+            vm_throw_type(mut vm,"Expected a non-empty categories array")
+            return SLOT_UNDEF
+        }
+        let trace = nd_obj(mut vm)
+        let labels = nl_list(mut vm,[])
+        for i in 0u64..bi_core_array_len(vm,val_as_id(categories)) {
+            let label = bi_core_array_get(vm,val_as_id(categories),i)
+            if !val_is_str(label) { vm_throw_type(mut vm,"Expected a category string"); return SLOT_UNDEF }
+            bi_core_array_push(mut vm,val_as_id(labels),label)
+        }
+        let text = nd_invoke(mut vm,labels,"join",[])
+        nd_set(mut vm,trace,"categories",text)
+        nd_set(mut vm,trace,"enabled",SLOT_FALSE)
+        nd_method(mut vm,trace,"enable",9402,0)
+        nd_method(mut vm,trace,"disable",9403,0)
+        return trace
+    }
+    if op == 9401 { return nh_lookup(mut vm,"traceCategories") }
+    let index = nd_invoke(mut vm,active,"indexOf",[receiver])
+    if !val_is_num(index) { return SLOT_UNDEF }
+    let enabled = val_as_num(index) >= 0.0
+    if enabled == (op == 9402) { return SLOT_UNDEF }
+    if enabled { let _ = nd_invoke(mut vm,active,"splice",[index,val_num(1.0)]) }
+    else { let _ = nd_invoke(mut vm,active,"push",[receiver]) }
+    nd_set(mut vm,receiver,"enabled",val_bool(!enabled))
+    let unique = nl_list(mut vm,[])
+    let user_timing = false
+    for i in 0u64..bi_core_array_len(vm,val_as_id(active)) {
+        let trace = bi_core_array_get(vm,val_as_id(active),i)
+        let text = nl_text(mut vm,trace,"categories")
+        for name in text.split(",") {
+            if name == "node.perf.usertiming" || name == "node.perf" || name == "node" { user_timing = true }
+            let item = nd_str(mut vm,name)
+            let present = nd_invoke(mut vm,unique,"includes",[item])
+            if !ops_truthy(vm,present) { bi_core_array_push(mut vm,val_as_id(unique),item) }
+        }
+    }
+    let names = if bi_core_array_len(vm,val_as_id(unique)) == 0 { SLOT_UNDEF } else { nd_invoke(mut vm,unique,"join",[]) }
+    nh_reg(mut vm,"traceCategories",names)
+    let channel = SLOT_UNDEF
+    if user_timing {
+        let diag = nd_load(mut vm,"diagnostics_channel")
+        let label = nd_str(mut vm,"node.perf.usertiming")
+        channel = nd_invoke(mut vm,diag,"channel",[label])
+    }
+    nh_reg(mut vm,"traceUserTiming",channel)
+    SLOT_UNDEF
+}

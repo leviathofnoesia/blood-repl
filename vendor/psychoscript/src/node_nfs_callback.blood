@@ -1,0 +1,117 @@
+namespace ps
+
+priv fn nfs_is_view(vm: Vm, v: Slot) -> bool {
+    val_is_obj(v) && bi_typed_view_of(vm,val_as_id(v)) is .Some(_)
+}
+
+// The callback form permits read(fd, cb) and read(fd, options, cb).
+priv fn nfs_read_args(mut vm: Vm, args: Vec<Slot>) -> Vec<Slot> needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    let opts = bi_core_arg(args,1u64)
+    if args.len() > 2 || (!val_is_nullish(opts) && (!val_is_obj(opts) || nfs_is_view(vm,opts))) { return args.clone() }
+    let options = if val_is_nullish(opts) { nd_obj(mut vm) } else { opts }
+    let buf = nd_get(mut vm,options,"buffer")
+    if val_is_undef(buf) {
+        let buffer = nd_global(mut vm,"Buffer")
+        buf = nd_invoke(mut vm,buffer,"alloc",[val_num(16384.0)])
+    }
+    let offset = nd_get(mut vm,options,"offset")
+    if val_is_undef(offset) { offset = val_num(0.0) }
+    let length = nd_get(mut vm,options,"length")
+    if val_is_undef(length) && val_is_num(offset) && val_is_obj(buf) {
+        let size = nd_get(mut vm,buf,"byteLength")
+        if val_is_num(size) { length = val_num(val_as_num(size) - val_as_num(offset)) }
+    }
+    let position = nd_get(mut vm,options,"position")
+    [bi_core_arg(args,0u64),buf,offset,length,position]
+}
+
+priv fn nfs_callback(mut vm: Vm, op: u64, args: Vec<Slot>) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    let n = if args.len() == 0 { 0u64 } else { args.len() - 1u64 }
+    let cb = bi_core_arg(args,n)
+    if !ops_is_callable(vm,cb) {
+        let need = nd_internal(mut vm,"need")
+        let field = nd_str(mut vm,if op == 2241 { "callback" } else { "cb" })
+        return nd_invoke(mut vm,need,"fn",[cb,field])
+    }
+    let inputs = args.clone()
+    inputs.truncate(n)
+    if op == 2206 {
+        let dir = nd_load(mut vm,"internal/fs_dir")
+        let p = nd_invoke(mut vm,dir,"cp",inputs)
+        if vm.has_exception { return SLOT_UNDEF }
+        let ok = nfs_bound(mut vm,2244u64,cb)
+        let err = nfs_bound(mut vm,2245u64,cb)
+        let _ = nd_invoke(mut vm,p,"then",[ok,err])
+        return SLOT_UNDEF
+    }
+    let f = nfs_core(mut vm)
+    if op == 2240 {
+        let exists = nd_invoke(mut vm,f,"existsSync",inputs)
+        if vm.has_exception { let _ = nfs_error(mut vm); exists = SLOT_FALSE }
+        return nfs_later(mut vm,[cb,exists])
+    }
+    if op == 2236 { inputs = nfs_read_args(mut vm,inputs) }
+    let name = if op == 2241 { "glob" } else { NFS_NAMES[op - 2200u64].clone() }
+    let result = nd_invoke(mut vm,f,"${name}Sync",inputs)
+    if vm.has_exception {
+        let err = nfs_error(mut vm)
+        if op != 2241 && val_is_obj(err) {
+            let code = nd_get(mut vm,err,"code")
+            if val_is_str(code) {
+                let text = nd_text(mut vm,code)
+                if text.starts_with("ERR_INVALID_ARG") || text.starts_with("ERR_OUT_OF") {
+                    vm_throw(mut vm,err)
+                    return SLOT_UNDEF
+                }
+            }
+        }
+        return nfs_later(mut vm,[cb,err])
+    }
+    if op >= 2236 && op <= 2239 {
+        return nfs_later(mut vm,[cb,SLOT_NULL,result,bi_core_arg(inputs,1u64)])
+    }
+    if val_is_undef(result) { return nfs_later(mut vm,[cb,SLOT_NULL]) }
+    nfs_later(mut vm,[cb,SLOT_NULL,result])
+}
+
+priv fn nfs_io_result(mut vm: Vm, i: u64, count: Slot, buffer: Slot) -> Slot {
+    let out = nd_obj(mut vm)
+    nd_set(mut vm,out,if i % 2u64 == 0 { "bytesRead" } else { "bytesWritten" },count)
+    nd_set(mut vm,out,if i < 2 { "buffer" } else { "buffers" },buffer)
+    out
+}
+
+priv fn nfs_promisify(mut vm: Vm, op: u64, args: Vec<Slot>) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    let f = nfs_core(mut vm)
+    if op == 2246 {
+        let result = nd_invoke(mut vm,f,"existsSync",args)
+        if vm.has_exception { let _ = nfs_error(mut vm); result = SLOT_FALSE }
+        return nfs_settle(mut vm,result,true)
+    }
+    let i = op - 2247u64
+    let inputs = if i == 0 { nfs_read_args(mut vm,args) } else { args.clone() }
+    let result = nfs_io(mut vm,f,i,inputs)
+    nfs_settle(mut vm,result,true)
+}
+
+priv fn nfs_io(mut vm: Vm, f: Slot, i: u64, args: Vec<Slot>) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    let name = NFS_NAMES[36u64 + i].clone()
+    let count = nd_invoke(mut vm,f,"${name}Sync",args)
+    if vm.has_exception { return SLOT_UNDEF }
+    nfs_io_result(mut vm,i,count,bi_core_arg(args,1u64))
+}
+
+priv fn nfs_blob(mut vm: Vm, args: Vec<Slot>) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    let f = nfs_core(mut vm)
+    let data = nd_invoke(mut vm,f,"readFileSync",[bi_core_arg(args,0u64)])
+    if vm.has_exception { return SLOT_UNDEF }
+    let options = bi_core_arg(args,1u64)
+    let opts = nd_obj(mut vm)
+    if !val_is_undef(options) {
+        let mime = nd_get(mut vm,options,"type")
+        if !val_is_nullish(mime) { nd_set(mut vm,opts,"type",mime) }
+    }
+    let blob = nd_global(mut vm,"Blob")
+    let array = vm_args_array(mut vm,[data],0u64)
+    nd_new(mut vm,blob,[array,opts])
+}

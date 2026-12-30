@@ -1,0 +1,122 @@
+namespace ps
+
+// The interval begins on the first next(). Buffer elapsed ticks and pending
+// reads separately, so overlapping reads resolve once each in request order.
+priv fn ntimer_iterator(mut vm: Vm, args: Vec<Slot>) -> Slot {
+    let state = nd_obj(mut vm)
+    vm.heap.objs[val_as_id(state).to_u64()].proto = -1i32
+    nd_set(mut vm,state,"delay",bi_core_arg(args,0u64))
+    nd_set(mut vm,state,"value",bi_core_arg(args,1u64))
+    nd_set(mut vm,state,"options",bi_core_arg(args,2u64))
+    nd_set(mut vm,state,"ticks",val_num(0.0))
+    let it = nd_obj(mut vm)
+    for pair in [("next",1410u64),("return",1411u64),("throw",1412u64)] {
+        let method = ntimer_bind(mut vm,state,pair.1)
+        nd_hide(mut vm,it,pair.0,method)
+    }
+    let identity = nd_func(mut vm,"[Symbol.asyncIterator]",1413u64,0u8)
+    obj_define_prop(mut vm.heap,val_as_id(it),SYM_ASYNC_ITERATOR,true,identity,PROP_HIDDEN)
+    it
+}
+
+priv fn ntimer_yield(mut vm: Vm, p: Slot, value: Slot, done: bool) {
+    let result = iter_make_result(mut vm,value,done)
+    prom_fulfill(mut vm,val_as_id(p),result)
+}
+
+priv fn ntimer_shift(mut vm: Vm, state: Slot) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    let head = nd_get(mut vm,state,"head")
+    if !val_is_obj(head) { return SLOT_UNDEF }
+    let next = nd_get(mut vm,head,"next")
+    nd_set(mut vm,state,"head",next)
+    if !val_is_obj(next) { nd_set(mut vm,state,"tail",SLOT_UNDEF) }
+    nd_get(mut vm,head,"promise")
+}
+
+priv fn ntimer_end(mut vm: Vm, state: Slot, abort: bool) needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    nd_set(mut vm,state,"closed",SLOT_TRUE)
+    ntimer_cancel(mut vm,state)
+    ntimer_detach(mut vm,state)
+    if abort {
+        let signal = nd_get(mut vm,state,"signal")
+        let err = ntimer_abort_error(mut vm,signal)
+        let p = ntimer_shift(mut vm,state)
+        if val_is_obj(p) { prom_reject(mut vm,val_as_id(p),err) }
+        else { nd_set(mut vm,state,"error",err) }
+    }
+    loop {
+        let p = ntimer_shift(mut vm,state)
+        if !val_is_obj(p) { break }
+        ntimer_yield(mut vm,p,SLOT_UNDEF,true)
+    }
+    nd_set(mut vm,state,"signal",SLOT_UNDEF)
+    nd_set(mut vm,state,"options",SLOT_UNDEF)
+    nd_set(mut vm,state,"value",SLOT_UNDEF)
+}
+
+priv fn ntimer_iter_call(mut vm: Vm, op: u64, state: Slot, args: Vec<Slot>) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    if op == 1413 { return state }
+    let closed = nd_get(mut vm,state,"closed")
+    if op == 1414 || op == 1415 {
+        if !val_is_undef(closed) { return SLOT_UNDEF }
+        if op == 1415 {
+            ntimer_end(mut vm,state,true)
+        } else {
+            let p = ntimer_shift(mut vm,state)
+            if val_is_obj(p) {
+                let value = nd_get(mut vm,state,"value")
+                ntimer_yield(mut vm,p,value,false)
+            } else {
+                let ticks = nd_get(mut vm,state,"ticks")
+                nd_set(mut vm,state,"ticks",val_num(val_as_num(ticks) + 1.0))
+            }
+        }
+        return SLOT_UNDEF
+    }
+    let p = ntimer_pending(mut vm)
+    if !val_is_obj(p) { return SLOT_UNDEF }
+    if op == 1411 || op == 1412 {
+        if val_is_undef(closed) { ntimer_end(mut vm,state,false) }
+        if vm.has_exception { return ntimer_failure(mut vm,p) }
+        nd_set(mut vm,state,"error",SLOT_UNDEF)
+        let arg = bi_core_arg(args,0u64)
+        if op == 1412 { prom_reject(mut vm,val_as_id(p),arg) }
+        else { ntimer_yield(mut vm,p,arg,true) }
+        return p
+    }
+    if !val_is_undef(closed) {
+        let err = nd_get(mut vm,state,"error")
+        if val_is_undef(err) { ntimer_yield(mut vm,p,SLOT_UNDEF,true) }
+        else {
+            nd_set(mut vm,state,"error",SLOT_UNDEF)
+            prom_reject(mut vm,val_as_id(p),err)
+        }
+        return p
+    }
+    let h = nd_get(mut vm,state,"handle")
+    if val_is_undef(h) {
+        let ms = nd_get(mut vm,state,"delay")
+        let opts = nd_get(mut vm,state,"options")
+        ntimer_options(mut vm,state,opts,ms,true)
+        if !vm.has_exception { ntimer_schedule(mut vm,state,ms,true,false) }
+        if vm.has_exception {
+            nd_set(mut vm,state,"closed",SLOT_TRUE)
+            return ntimer_failure(mut vm,p)
+        }
+    }
+    let ticks = nd_get(mut vm,state,"ticks")
+    if val_as_num(ticks) > 0.0 {
+        nd_set(mut vm,state,"ticks",val_num(val_as_num(ticks)-1.0))
+        let value = nd_get(mut vm,state,"value")
+        ntimer_yield(mut vm,p,value,false)
+    } else {
+        let item = nd_obj(mut vm)
+        nd_set(mut vm,item,"promise",p)
+        nd_set(mut vm,item,"next",SLOT_UNDEF)
+        let tail = nd_get(mut vm,state,"tail")
+        if val_is_obj(tail) { nd_set(mut vm,tail,"next",item) }
+        else { nd_set(mut vm,state,"head",item) }
+        nd_set(mut vm,state,"tail",item)
+    }
+    p
+}

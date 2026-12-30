@@ -1,0 +1,147 @@
+namespace ps
+
+// Each host event has six fields: owner, type, status, bytes, request tag and text.
+// Connect, write, shutdown, send, lookup and reverse resolve one request each.
+priv fn nloop_tagged(kind: u32) -> bool {
+    kind == 2 || kind == 4 || kind == 5 || kind == 8 || kind == 11 || kind == 12
+}
+
+priv fn nloop_give(mut vm: Vm, events: Slot, at: u64)
+    needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    let id = bi_arr_get(mut vm,events,at)
+    let typ = bi_arr_get(mut vm,events,at + 1u64)
+    let status = bi_arr_get(mut vm,events,at + 2u64)
+    let data = bi_arr_get(mut vm,events,at + 3u64)
+    let number = bi_arr_get(mut vm,events,at + 4u64)
+    let text = bi_arr_get(mut vm,events,at + 5u64)
+    let kind = val_as_num(typ).to_u32()
+    let tagged = nloop_tagged(kind)
+    let table = nloop_table(mut vm,if tagged { "waits" } else { "owners" })
+    let key = if tagged { number } else { id }
+    let .Some(record) = bi_col_omap_get_fast(vm,table,key) else { return }
+    vm.stack.push(record)
+    if tagged || kind == 6 { let _ = bi_col_omap_delete_fast(mut vm,table,key) }
+    let handler = nd_get(mut vm,record,"handler")
+    let outer = vm.async_ctx
+    vm.stack.push(outer)
+    vm.async_ctx = nd_get(mut vm,record,"ctx")
+    if tagged {
+        // nextTick captures the request's context before the VM restores the caller.
+        let tick = nd_internal(mut vm,"nextTick")
+        let _ = nd_call(mut vm,tick,SLOT_UNDEF,[handler,status,text])
+    } else {
+        let _ = nd_call(mut vm,handler,SLOT_UNDEF,[typ,status,data,number,text])
+    }
+    vm.async_ctx = outer
+}
+
+priv fn nloop_pump(mut vm: Vm)
+    needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    let state = vm.hooks[2u64]
+    let timer = nd_get(mut vm,state,"timer")
+    if !val_is_undef(timer) { let _ = timer_api(mut vm,19u64,[timer]) }
+    nd_hide(mut vm,state,"timer",SLOT_UNDEF)
+    nd_hide(mut vm,state,"soon",SLOT_FALSE)
+    if val_as_bool(nd_get(mut vm,state,"pumping")) { return }
+    nd_hide(mut vm,state,"pumping",SLOT_TRUE)
+    let api = nd_get(mut vm,state,"api")
+    let ready = nd_get(mut vm,state,"ready")
+    // An addon can override run to enter its native callback frame.
+    let wait = nd_invoke(mut vm,api,"run",[])
+    if !vm.has_fatal && !vm.has_exception {
+        run_ticks(mut vm)
+        prom_drain_jobs(mut vm)
+    }
+    if !vm.has_fatal && !vm.has_exception {
+        let batch = nd_host(mut vm,"loop.take",[])
+        if bi_arr_is_dense(vm,batch) {
+            let count = bi_arr_len(mut vm,batch)
+            let payload = bi_arr_payload(vm,ready)
+            let _ = bi_arr_push_from(mut vm,batch,count,payload)
+        }
+    }
+    let at = 0u64
+    while !vm.has_fatal && !vm.has_exception && at + 6u64 <= bi_arr_len(mut vm,ready) {
+        let mark = vm.stack.len()
+        nloop_give(mut vm,ready,at)
+        at += 6u64
+        if !vm.has_exception && !vm.has_fatal {
+            run_ticks(mut vm)
+            prom_drain_jobs(mut vm)
+        }
+        vm.stack.truncate(mark)
+    }
+    nd_hide(mut vm,state,"pumping",SLOT_FALSE)
+    if vm.has_fatal { return }
+    // Restore the timer even after a handler throws. Never deliver its event twice.
+    let failed = vm.has_exception
+    let error = vm.exception
+    vm.stack.push(error)
+    vm.has_exception = false
+    let count = bi_arr_len(mut vm,ready)
+    if at == count {
+        let _ = bi_arr_set_len(mut vm,ready,0u64)
+        let active = nd_host(mut vm,"loop.active",[])
+        if ops_truthy(vm,active) {
+            let delay = if val_is_num(wait) && val_as_num(wait) >= 0.0 { val_as_num(wait) } else { 1000.0 }
+            nloop_wake(mut vm,delay)
+        }
+    } else {
+        let remainder = bi_arr_slice(mut vm,ready,[val_num(at.to_f64())])
+        nd_hide(mut vm,state,"ready",remainder)
+        nloop_wake(mut vm,0.0)
+    }
+    if failed { vm.has_exception = true; vm.exception = error }
+}
+
+// A blocking operation may service its own handles and tags only. Queue unrelated
+// events first so a nested blocking call cannot move later events ahead of them.
+priv fn nloop_block(mut vm: Vm, ids: Slot, until: Slot, limit: Slot) -> Slot
+    needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    let state = vm.hooks[2u64]
+    let api = nd_get(mut vm,state,"api")
+    let ready = nd_get(mut vm,state,"ready")
+    let start = vm_mono_ns()
+    let ms = if val_is_num(limit) { val_as_num(limit) } else { 0.0 }
+    let mark = vm.stack.len()
+    let done = false
+    while !vm.has_exception && vm_check_limits(mut vm,1u64) {
+        vm.stack.truncate(mark)
+        let result = nd_call(mut vm,until,SLOT_UNDEF,[])
+        if ops_truthy(vm,result) { done = true; break }
+        let left = if ms > 0.0 { ms - (vm_mono_ns()-start).to_f64() / 1000000.0 } else { 50.0 }
+        if left <= 0.0 { break }
+        let wait = if left < 1.0 { 1.0 } else if left > 50.0 { 50.0 } else { left }
+        let _ = nd_host(mut vm,"loop.wait",[val_num(wait)])
+        let _ = nd_invoke(mut vm,api,"run",[])
+        let batch = nd_host(mut vm,"loop.take",[])
+        if vm.has_exception || vm.has_fatal { break }
+        let n = bi_arr_len(mut vm,batch)
+        let mine: Vec<u64> = []
+        let at = 0u64
+        while at + 6u64 <= n {
+            let id = bi_arr_get(mut vm,batch,at)
+            let typ = bi_arr_get(mut vm,batch,at + 1u64)
+            let hit = nd_invoke(mut vm,ids,"has",[id])
+            if !ops_truthy(vm,hit) && nloop_tagged(val_as_num(typ).to_u32()) {
+                let number = bi_arr_get(mut vm,batch,at + 4u64)
+                let text = nd_text(mut vm,number)
+                let tag = nd_str(mut vm,"t$text")
+                hit = nd_invoke(mut vm,ids,"has",[tag])
+            }
+            if ops_truthy(vm,hit) { mine.push(at) }
+            else {
+                let fields: Vec<Slot> = []
+                for i in 0u64..6u64 { fields.push(bi_arr_get(mut vm,batch,at+i)) }
+                let _ = bi_arr_push(mut vm,ready,fields)
+            }
+            at += 6u64
+        }
+        for offset in mine {
+            if vm.has_exception || vm.has_fatal { break }
+            nloop_give(mut vm,batch,offset)
+        }
+    }
+    if !vm.has_exception && !vm.has_fatal && bi_arr_len(mut vm,ready) != 0 { nloop_wake(mut vm,0.0) }
+    val_bool(done)
+}

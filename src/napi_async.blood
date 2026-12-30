@@ -1,0 +1,372 @@
+namespace blood_repl
+
+// Node-API async work, thread-safe functions, cleanup hooks and process-level functions.
+
+// napi_async_work records run on the libuv thread pool of the default loop.
+priv const W_NEXT: u64 = 0u64
+priv const W_ENV: u64 = 8u64
+priv const W_RUN: u64 = 16u64
+priv const W_DONE: u64 = 24u64
+priv const W_DATA: u64 = 32u64
+priv const W_OP: u64 = 40u64
+
+@export("napi_create_async_work") pub fn napi_create_async_work(e: u64, _resource: u64, _name: u64, run: u64, done: u64, data: u64, out: u64) -> i32 { provide { std.Unsafe } { provide { Win, Uv } {
+if e == 0 || run == 0 || out == 0 { return finish_call(e,BAD_ARG) }
+let w = alloc(48u64)
+if w == 0 { return finish_call(e,FAILED) }
+store64(w + W_ENV,e)
+store64(w + W_RUN,run)
+store64(w + W_DONE,done)
+store64(w + W_DATA,data)
+store64(out,w)
+finish_call(e,OK)
+} } }
+@export("napi_delete_async_work") pub fn napi_delete_async_work(e: u64, w: u64) -> i32 { provide { std.Unsafe } { provide { Win, Uv } {
+if w == 0 { return finish_call(e,BAD_ARG) }
+free_mem(w)
+finish_call(e,OK)
+} } }
+@export("napi_queue_async_work") pub fn napi_queue_async_work(e: u64, w: u64) -> i32 { provide { std.Unsafe } { provide { Win, Uv } {
+if w == 0 { return finish_call(e,BAD_ARG) }
+let g = process_state()
+store64(g + G_WORKS,load64(g + G_WORKS) + 1u64)
+if submit(main_loop(),w,WORK_NAPI) != 0 { store64(g + G_WORKS,load64(g + G_WORKS) - 1u64)
+return finish_call(e,FAILED) }
+finish_call(e,OK)
+} } }
+@export("napi_cancel_async_work") pub fn napi_cancel_async_work(e: u64, w: u64) -> i32 { provide { std.Unsafe } { provide { Win, Uv } {
+if w == 0 { return finish_call(e,BAD_ARG) }
+finish_call(e,if cancel_op(load64(w + W_OP)) == 0 { OK } else { FAILED })
+} } }
+priv fn finish_napi_work(w: u64, status: i32) needs { std.Unsafe, Win, Uv } {
+    let g = process_state()
+    store64(g + G_WORKS,load64(g + G_WORKS) - 1u64)
+    store64(w + W_OP,0u64)
+    if load64(w + W_DONE) == 0 { return }
+    let f = load64(g + G_FRAME)
+    store64(f + F_ENV,load64(w + W_ENV))
+    Uv.complete(load64(w + W_DONE),load64(w + W_ENV),if status == 0 { OK } else { 11i32 },load64(w + W_DATA))
+    report_escaped(f)
+}
+
+// Thread-safe functions: a locked queue that the loop thread drains. Records stay readable
+// after closing while another thread still holds them.
+priv const Q_NEXT: u64 = 0u64
+priv const Q_LOCK: u64 = 8u64
+priv const Q_SPACE: u64 = 16u64
+priv const Q_ENV: u64 = 24u64
+priv const Q_REF: u64 = 32u64
+priv const Q_CONTEXT: u64 = 40u64
+priv const Q_CALL: u64 = 48u64
+priv const Q_MAX: u64 = 56u64
+priv const Q_COUNT: u64 = 64u64
+priv const Q_THREADS: u64 = 72u64
+priv const Q_CLOSING: u64 = 80u64
+priv const Q_FINAL: u64 = 88u64
+priv const Q_FINAL_DATA: u64 = 96u64
+priv const Q_HEAD: u64 = 104u64
+priv const Q_TAIL: u64 = 112u64
+priv const Q_WEAK: u64 = 120u64
+
+/// Wakes the VM thread. The empty completion is ignored by the loop.
+priv fn wake() needs { std.Unsafe, Win } {
+    let l = load64(process_state() + G_LOOP)
+    if l != 0 { let _ = Win.post(load64(l + L_PORT),0u32,0u64,0u64) }
+}
+@export("napi_create_threadsafe_function") pub fn napi_create_threadsafe_function(e: u64, fp: u64, _resource: u64, _name: u64, max: u64, threads: u64, final_data: u64, final_fn: u64, context: u64, call: u64, out: u64) -> i32 { provide { std.Unsafe } { provide { Win, Uv } {
+if e == 0 || threads == 0 || out == 0 || (fp == 0 && call == 0) { return finish_call(e,BAD_ARG) }
+if fp != 0 && load32(fp) != 7 { return finish_call(e,5i32) }
+let g = process_state()
+if main_loop() == 0 { return finish_call(e,FAILED) }
+let q = alloc(128u64)
+if q == 0 { return finish_call(e,FAILED) }
+store64(q + Q_ENV,e)
+store64(q + Q_CONTEXT,context)
+store64(q + Q_CALL,call)
+store64(q + Q_MAX,max)
+store64(q + Q_THREADS,threads)
+store64(q + Q_FINAL,final_fn)
+store64(q + Q_FINAL_DATA,final_data)
+if fp != 0 { store64(q + Q_REF,new_reference(e,fp,1u32)) }
+store64(q,load64(g + G_QUEUES))
+store64(g + G_QUEUES,q)
+store64(out,q)
+finish_call(e,OK)
+} } }
+@export("napi_get_threadsafe_function_context") pub fn napi_get_threadsafe_function_context(q: u64, out: u64) -> i32 { provide { std.Unsafe } { provide { Win, Uv } {
+if q == 0 || out == 0 { return BAD_ARG }
+store64(out,load64(q + Q_CONTEXT))
+OK
+} } }
+@export("napi_call_threadsafe_function") pub fn napi_call_threadsafe_function(q: u64, data: u64, mode: i32) -> i32 { provide { std.Unsafe } { provide { Win, Uv } {
+if q == 0 { return BAD_ARG }
+Win.lock(q + Q_LOCK)
+while load64(q + Q_MAX) != 0 && load64(q + Q_COUNT) >= load64(q + Q_MAX) && load64(q + Q_CLOSING) == 0 { if mode == 0 { Win.unlock(q + Q_LOCK)
+return 15 }
+if Win.thread_id().to_u64() == load64(process_state() + G_THREAD) { Win.unlock(q + Q_LOCK)
+return 21 }
+let _ = Win.wait_var(q + Q_SPACE,q + Q_LOCK,0xffffffffu32,0u32) }
+if load64(q + Q_CLOSING) != 0 { if load64(q + Q_THREADS) > 0 { store64(q + Q_THREADS,load64(q + Q_THREADS) - 1u64) }
+Win.unlock(q + Q_LOCK)
+return 16 }
+let item = alloc(16u64)
+if item == 0 { Win.unlock(q + Q_LOCK)
+return FAILED }
+store64(item + 8u64,data)
+if load64(q + Q_TAIL) != 0 { store64(load64(q + Q_TAIL),item) } else { store64(q + Q_HEAD,item) }
+store64(q + Q_TAIL,item)
+store64(q + Q_COUNT,load64(q + Q_COUNT) + 1u64)
+let first = load64(q + Q_COUNT) == 1
+Win.unlock(q + Q_LOCK)
+if first { wake() }
+OK
+} } }
+@export("napi_acquire_threadsafe_function") pub fn napi_acquire_threadsafe_function(q: u64) -> i32 { provide { std.Unsafe } { provide { Win, Uv } {
+if q == 0 { return BAD_ARG }
+Win.lock(q + Q_LOCK)
+let closing = load64(q + Q_CLOSING) != 0
+if !closing { store64(q + Q_THREADS,load64(q + Q_THREADS) + 1u64) }
+Win.unlock(q + Q_LOCK)
+if closing { 16i32 } else { OK }
+} } }
+@export("napi_release_threadsafe_function") pub fn napi_release_threadsafe_function(q: u64, mode: i32) -> i32 { provide { std.Unsafe } { provide { Win, Uv } {
+if q == 0 { return BAD_ARG }
+Win.lock(q + Q_LOCK)
+if load64(q + Q_THREADS) == 0 { Win.unlock(q + Q_LOCK)
+return BAD_ARG }
+let left = load64(q + Q_THREADS) - 1u64
+store64(q + Q_THREADS,left)
+if mode == 1 && load64(q + Q_CLOSING) == 0 { store64(q + Q_CLOSING,1u64)
+Win.wake_all(q + Q_SPACE) }
+Win.unlock(q + Q_LOCK)
+if left == 0 || mode == 1 { wake() }
+OK
+} } }
+@export("napi_ref_threadsafe_function") pub fn napi_ref_threadsafe_function(e: u64, q: u64) -> i32 { provide { std.Unsafe } { provide { Win, Uv } {
+if q == 0 { return finish_call(e,BAD_ARG) }
+store64(q + Q_WEAK,0u64)
+finish_call(e,OK)
+} } }
+@export("napi_unref_threadsafe_function") pub fn napi_unref_threadsafe_function(e: u64, q: u64) -> i32 { provide { std.Unsafe } { provide { Win, Uv } {
+if q == 0 { return finish_call(e,BAD_ARG) }
+store64(q + Q_WEAK,1u64)
+finish_call(e,OK)
+} } }
+
+/// Delivers one queued call. Returns false when the queue is empty.
+priv fn deliver(q: u64, f: u64) -> bool needs { std.Unsafe, Win, Uv } {
+    Win.lock(q + Q_LOCK)
+    let item = load64(q + Q_HEAD)
+    if item == 0 || load64(q + Q_CLOSING) != 0 { Win.unlock(q + Q_LOCK)
+return false }
+    store64(q + Q_HEAD,load64(item))
+    if load64(item) == 0 { store64(q + Q_TAIL,0u64) }
+    store64(q + Q_COUNT,load64(q + Q_COUNT) - 1u64)
+    Win.wake_one(q + Q_SPACE)
+    Win.unlock(q + Q_LOCK)
+    let data = load64(item + 8u64)
+    free_mem(item)
+    let e = load64(q + Q_ENV)
+    store64(f + F_ENV,e)
+    let used = load64(process_state() + G_USED)
+    let js = load64(process_state() + G_JS)
+    let callback = 0u64
+    if load64(q + Q_REF) != 0 && ask(75u32,.{ n0: load64(load64(q + Q_REF)).to_f64() }) == OK { callback = answer() }
+    if load64(q + Q_CALL) != 0 { Uv.queued(load64(q + Q_CALL),e,callback,load64(q + Q_CONTEXT),data) }
+    else { let _ = ask(8u32,.{ v1: callback }) }
+    report_escaped(f)
+    drop_handles(used)
+    store64(process_state() + G_JS,js)
+    true
+}
+/// Drops waiting calls, runs the finalizer and unlinks the queue.
+priv fn close_queue(q: u64) needs { std.Unsafe, Win, Uv } {
+    Win.lock(q + Q_LOCK)
+    store64(q + Q_CLOSING,2u64)
+    let item = load64(q + Q_HEAD)
+    store64(q + Q_HEAD,0u64)
+    store64(q + Q_TAIL,0u64)
+    store64(q + Q_COUNT,0u64)
+    Win.wake_all(q + Q_SPACE)
+    Win.unlock(q + Q_LOCK)
+    while item != 0 {
+        let next = load64(item)
+        // A null environment tells the addon to free the data only.
+        if load64(q + Q_CALL) != 0 { Uv.queued(load64(q + Q_CALL),0u64,0u64,load64(q + Q_CONTEXT),load64(item + 8u64)) }
+        free_mem(item)
+        item = next
+    }
+    if load64(q + Q_FINAL) != 0 { Uv.finalizer(load64(q + Q_FINAL),load64(q + Q_ENV),load64(q + Q_FINAL_DATA),load64(q + Q_CONTEXT)) }
+    let r = load64(q + Q_REF)
+    if r != 0 { let _ = ask(76u32,.{ n0: load64(r).to_f64() })
+free_mem(r) }
+    let g = process_state()
+    if load64(g + G_QUEUES) == q { store64(g + G_QUEUES,load64(q)) } else {
+        let at = load64(g + G_QUEUES)
+        while at != 0 && load64(at) != q { at = load64(at) }
+        if at != 0 { store64(at,load64(q)) }
+    }
+    if load64(q + Q_THREADS) == 0 { free_mem(q) }
+}
+
+/// One turn of the native side: queued calls, then the libuv loop.
+/// The result is the number of milliseconds the VM may sleep, or -1 for no limit.
+priv fn pump_native(f: u64) needs { std.Unsafe, Win, Uv, Sock } {
+    let g = process_state()
+    let queues: Vec<u64> = []
+    let q = load64(g + G_QUEUES)
+    while q != 0 { queues.push(q)
+q = load64(q) }
+    let busy = false
+    for one in queues {
+        let count = 0u32
+        while count < 1000 && deliver(one,f) { count += 1u32 }
+        if count == 1000 { busy = true }
+        if load64(one + Q_CLOSING) == 1 || (load64(one + Q_THREADS) == 0 && load64(one + Q_COUNT) == 0) { close_queue(one)
+report_escaped(f) }
+    }
+    let l = load64(g + G_LOOP)
+    let wait = -1i32
+    if l != 0 {
+        let _ = run_loop(l,2i32)
+        report_escaped(f)
+        wait = wait_time(l)
+        // With nothing alive the timeout is 0, which means there is nothing to wait for.
+        if !loop_alive(l) { wait = -1 }
+    }
+    store64(f + F_RESULT,number_handle(if busy { 0.0 } else { wait.to_f64() }))
+}
+priv fn native_active() -> bool needs { std.Unsafe, Win } {
+    let g = process_state()
+    let l = load64(g + G_LOOP)
+    load64(g + G_QUEUES) != 0 || (l != 0 && load64(l + L_FIRST) != 0) || (l != 0 && loop_alive(l))
+}
+/// Sleeps until native work arrives or the time passes. Returns true when work arrived.
+priv fn wait_native(ms: u32) -> bool needs { std.Unsafe, Win } {
+    let l = load64(process_state() + G_LOOP)
+    l != 0 && native_active() && Win.wait(load64(l + L_PORT),ms) == 0
+}
+
+// Cleanup hook records: next, function, argument, environment.
+@export("napi_add_env_cleanup_hook") pub fn napi_add_env_cleanup_hook(e: u64, fp: u64, data: u64) -> i32 { provide { std.Unsafe } { provide { Win, Uv } {
+if e == 0 || fp == 0 { return finish_call(e,BAD_ARG) }
+let h = alloc(24u64)
+store64(h,load64(e + E_HOOKS))
+store64(h + 8u64,fp)
+store64(h + 16u64,data)
+store64(e + E_HOOKS,h)
+finish_call(e,OK)
+} } }
+@export("napi_remove_env_cleanup_hook") pub fn napi_remove_env_cleanup_hook(e: u64, fp: u64, data: u64) -> i32 { provide { std.Unsafe } { provide { Win, Uv } {
+if e == 0 || fp == 0 { return finish_call(e,BAD_ARG) }
+let at = e + E_HOOKS
+while load64(at) != 0 { let h = load64(at)
+if load64(h + 8u64) == fp && load64(h + 16u64) == data { store64(at,load64(h))
+free_mem(h)
+return finish_call(e,OK) }
+at = h }
+finish_call(e,OK)
+} } }
+@export("napi_add_async_cleanup_hook") pub fn napi_add_async_cleanup_hook(e: u64, fp: u64, data: u64, out: u64) -> i32 { provide { std.Unsafe } { provide { Win, Uv } {
+if e == 0 || fp == 0 { return finish_call(e,BAD_ARG) }
+let g = process_state()
+let h = alloc(32u64)
+store64(h,load64(g + G_ASYNC_HOOKS))
+store64(h + 8u64,fp)
+store64(h + 16u64,data)
+store64(h + 24u64,e)
+store64(g + G_ASYNC_HOOKS,h)
+if out != 0 { store64(out,h) }
+finish_call(e,OK)
+} } }
+@export("napi_remove_async_cleanup_hook") pub fn napi_remove_async_cleanup_hook(h: u64) -> i32 { provide { std.Unsafe } { provide { Win, Uv } {
+if h == 0 { return BAD_ARG }
+let at = process_state() + G_ASYNC_HOOKS
+while load64(at) != 0 && load64(at) != h { at = load64(at) }
+if load64(at) == h { store64(at,load64(h)) }
+free_mem(h)
+OK
+} } }
+
+/// Runs async cleanup hooks and closes every thread-safe function. Waits for running work first.
+priv fn teardown_async() needs { std.Unsafe, Win, Uv, Sock } {
+    let g = process_state()
+    let hooks: Vec<u64> = []
+    let h = load64(g + G_ASYNC_HOOKS)
+    while h != 0 { hooks.push(h)
+h = load64(h) }
+    for one in hooks { Uv.async_hook(load64(one + 8u64),one,load64(one + 16u64)) }
+    let l = load64(g + G_LOOP)
+    if l != 0 {
+        // Give hooks and running jobs up to two seconds, because their code uses addon memory.
+        let end = now_ns() + 2000000000u64
+        while (load64(g + G_WORKS) != 0 || load64(g + G_ASYNC_HOOKS) != 0) && now_ns() < end { poll_port(l,20i32)
+run_closed(l) }
+    }
+    while load64(g + G_QUEUES) != 0 { close_queue(load64(g + G_QUEUES)) }
+}
+/// Closes what addons left on the default loop and drops the loop.
+priv fn teardown_loop() needs { std.Unsafe, Win, Uv, Sock } {
+    let g = process_state()
+    let l = load64(g + G_LOOP)
+    if l == 0 { return }
+    for h in handle_list(l,0u32) { if !has(h,CLOSING) { close_handle(h,0u64) } }
+    let end = now_ns() + 1000000000u64
+    while loop_alive(l) && now_ns() < end { poll_port(l,20i32)
+run_closed(l) }
+    // Work that still runs would post to a closed port, so an unfinished loop stays allocated.
+    if !loop_alive(l) { let _ = Win.close_handle(load64(l + L_PORT))
+free_mem(load64(l + L_INNER))
+free_mem(l) }
+    store64(g + G_LOOP,0u64)
+}
+
+@export("napi_async_init") pub fn napi_async_init(e: u64, _resource: u64, name: u64, out: u64) -> i32 { provide { std.Unsafe } { provide { Win, Uv } {
+if name == 0 || out == 0 { return finish_call(e,BAD_ARG) }
+store64(out,alloc(8u64))
+finish_call(e,OK)
+} } }
+@export("napi_async_destroy") pub fn napi_async_destroy(e: u64, context: u64) -> i32 { provide { std.Unsafe } { provide { Win, Uv } {
+if context == 0 { return finish_call(e,BAD_ARG) }
+free_mem(context)
+finish_call(e,OK)
+} } }
+@export("napi_open_callback_scope") pub fn napi_open_callback_scope(e: u64, _resource: u64, _context: u64, out: u64) -> i32 { provide { std.Unsafe } { provide { Win, Uv } {
+if out == 0 { return finish_call(e,BAD_ARG) }
+store64(out,alloc(8u64))
+finish_call(e,OK)
+} } }
+@export("napi_close_callback_scope") pub fn napi_close_callback_scope(e: u64, scope: u64) -> i32 { provide { std.Unsafe } { provide { Win, Uv } {
+if scope == 0 { return finish_call(e,BAD_ARG) }
+free_mem(scope)
+finish_call(e,OK)
+} } }
+@export("napi_get_uv_event_loop") pub fn napi_get_uv_event_loop(e: u64, out: u64) -> i32 { provide { std.Unsafe } { provide { Win, Uv } {
+if e == 0 || out == 0 { return finish_call(e,BAD_ARG) }
+let l = main_loop()
+if l == 0 { return finish_call(e,FAILED) }
+store64(out,l)
+finish_call(e,OK)
+} } }
+@export("napi_module_register") pub fn napi_module_register(m: u64) { provide { std.Unsafe } { provide { Win, Uv } {
+store64(process_state() + G_REGISTERED,load64(m + 16u64))
+} } }
+@export("napi_get_node_version") pub fn napi_get_node_version(e: u64, out: u64) -> i32 { provide { std.Unsafe } { provide { Win, Uv } {
+if e == 0 || out == 0 { return finish_call(e,BAD_ARG) }
+let g = process_state()
+if load64(g + G_VERSION) == 0 { let v = alloc(24u64)
+store32(v,26u32)
+store32(v + 4u64,13u32)
+store32(v + 8u64,1u32)
+store64(v + 16u64,c_copy(std.bytes.of_str("node")))
+store64(g + G_VERSION,v) }
+store64(out,load64(g + G_VERSION))
+finish_call(e,OK)
+} } }
+@export("napi_fatal_error") pub fn napi_fatal_error(where: u64, where_size: u64, message: u64, size: u64) { provide { std.Unsafe } { provide { Win, Uv } {
+let text = "FATAL ERROR: ${text_at(where,text_size(where,where_size))} ${text_at(message,text_size(message,size))}\n"
+let p = c_copy(std.bytes.of_str(text))
+let done: u32 = 0u32
+let _ = Win.write_file(Win.std_handle(0xfffffff4u32),p,text.len().to_u32(),mut done,0u64)
+Win.exit(134u32)
+} } }

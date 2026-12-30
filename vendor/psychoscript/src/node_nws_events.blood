@@ -1,0 +1,210 @@
+namespace ps
+
+priv fn nws_event(mut vm: Vm, ws: Slot, kind: str, name: str, init: Slot) needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    let ctor = nd_global(mut vm,kind)
+    let key = nd_str(mut vm,name)
+    let e = nd_new(mut vm,ctor,[key,init])
+    let _ = nd_invoke(mut vm,ws,"dispatchEvent",[e])
+}
+
+priv fn nws_finish(mut vm: Vm, ws: Slot, code: Slot, reason: Slot, clean: Slot) needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    if nws_state(mut vm,ws) == 3.0 { return }
+    nd_hide(mut vm,ws,"_state",val_num(2.0))
+    let id = nd_get(mut vm,ws,"_id")
+    if ops_truthy(vm,id) {
+        let wire = if ops_truthy(vm,clean) && !ops_strict_eq(vm,code,val_num(1005.0)) { code } else { val_num(1000.0) }
+        let _ = nd_host(mut vm,"ws.close",[id,wire,reason])
+        if vm.has_exception { return }
+    }
+    nd_hide(mut vm,ws,"_state",val_num(3.0))
+    let init = nd_obj(mut vm)
+    nd_set(mut vm,init,"code",code)
+    nd_set(mut vm,init,"reason",reason)
+    nd_set(mut vm,init,"wasClean",clean)
+    nws_event(mut vm,ws,"CloseEvent","close",init)
+}
+
+priv fn nws_fail(mut vm: Vm, ws: Slot, err: Slot) needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    let init = nd_obj(mut vm)
+    nd_set(mut vm,init,"error",err)
+    let msg = nd_get(mut vm,err,"message")
+    nd_set(mut vm,init,"message",msg)
+    nws_event(mut vm,ws,"ErrorEvent","error",init)
+    let empty = nd_str(mut vm,"")
+    nws_finish(mut vm,ws,val_num(1006.0),empty,SLOT_FALSE)
+}
+
+/// Async host errors become error and close events. VM fatal errors remain fatal.
+priv fn nws_failed(mut vm: Vm, ws: Slot) -> bool needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    if vm.has_fatal { return true }
+    if !vm.has_exception { return false }
+    let err = vm.exception
+    let _ = nd_root(mut vm,err)
+    vm.has_exception = false
+    vm.exception = SLOT_UNDEF
+    nws_fail(mut vm,ws,err)
+    true
+}
+
+priv fn nws_connect(mut vm: Vm, env: Slot) needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    let ws = nd_get(mut vm,env,"socket")
+    if nws_state(mut vm,ws) != 0.0 { return }
+    let url = nd_get(mut vm,env,"url")
+    let list = nd_get(mut vm,env,"list")
+    let host = nd_get(mut vm,url,"hostname")
+    let protocol = nd_get(mut vm,url,"protocol")
+    let port = nd_get(mut vm,url,"port")
+    let number = if ops_truthy(vm,port) { ops_to_number(mut vm,port) ?? 0.0 }
+        else if nd_text(mut vm,protocol) == "wss:" { 443.0 } else { 80.0 }
+    let path = nws_text(mut vm,url,"pathname")
+    if path.len() == 0 { path = "/" }
+    path.push(nws_text(mut vm,url,"search"))
+    let endpoint = nd_str(mut vm,path)
+    let sep = nd_str(mut vm,", ")
+    let header = nd_invoke(mut vm,list,"join",[sep])
+    let id = nd_host(mut vm,"ws.open",[host,protocol,val_num(number),endpoint,header])
+    if nws_failed(mut vm,ws) { return }
+    nd_hide(mut vm,ws,"_id",id)
+    nws_defer(mut vm,env,2511u64,1.0)
+}
+
+priv fn nws_check(mut vm: Vm, env: Slot) needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    let ws = nd_get(mut vm,env,"socket")
+    if nws_state(mut vm,ws) != 0.0 { return }
+    let id = nd_get(mut vm,ws,"_id")
+    let protocol = nd_host(mut vm,"ws.ready",[id])
+    if nws_failed(mut vm,ws) { return }
+    if val_is_null(protocol) { nws_defer(mut vm,env,2511u64,2.0); return }
+    let list = nd_get(mut vm,env,"list")
+    let valid = if nws_truth(mut vm,list,"length") {
+        let yes = nd_invoke(mut vm,list,"includes",[protocol])
+        ops_truthy(vm,yes)
+    } else { val_is_str(protocol) && str_get_utf8(vm.strs,val_as_id(protocol)) == "" }
+    if nws_failed(mut vm,ws) { return }
+    if !valid {
+        let err = vm_make_error(mut vm,"Error","Invalid subprotocol")
+        nws_fail(mut vm,ws,err)
+        return
+    }
+    nd_hide(mut vm,ws,"_protocol",protocol)
+    nd_hide(mut vm,ws,"_state",val_num(1.0))
+    nws_event(mut vm,ws,"Event","open",SLOT_UNDEF)
+    nws_schedule(mut vm,ws)
+}
+
+priv fn nws_schedule(mut vm: Vm, ws: Slot) needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    if nws_state(mut vm,ws) != 1.0 || nws_truth(mut vm,ws,"_busy") { return }
+    nd_hide(mut vm,ws,"_busy",SLOT_TRUE)
+    nws_defer(mut vm,ws,2512u64,1.0)
+}
+
+priv fn nws_read(mut vm: Vm, ws: Slot) needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    nd_hide(mut vm,ws,"_busy",SLOT_FALSE)
+    if nws_state(mut vm,ws) != 1.0 { return }
+    let id = nd_get(mut vm,ws,"_id")
+    let v = nd_host(mut vm,"ws.read",[id])
+    if nws_failed(mut vm,ws) { return }
+    if val_is_num(v) && val_as_num(v) == -1.0 { nws_schedule(mut vm,ws); return }
+    if val_is_obj(v) {
+        let code = nd_get(mut vm,v,"closeCode")
+        if val_is_num(code) {
+            let reason = nd_get(mut vm,v,"reason")
+            nws_finish(mut vm,ws,code,reason,SLOT_TRUE)
+            return
+        }
+    }
+    let url_ctor = nd_global(mut vm,"URL")
+    let spec = nd_get(mut vm,ws,"url")
+    let url = nd_new(mut vm,url_ctor,[spec])
+    let origin = nd_get(mut vm,url,"origin")
+    let data = if val_is_str(v) { v }
+        else if nws_text(mut vm,ws,"binaryType") == "arraybuffer" {
+            let ctor = nd_global(mut vm,"Uint8Array")
+            let view = nd_new(mut vm,ctor,[v])
+            nd_get(mut vm,view,"buffer")
+        } else {
+            let blob = nd_global(mut vm,"Blob")
+            let parts = vm_args_array(mut vm,[v],0u64)
+            let _ = nd_root(mut vm,parts)
+            nd_new(mut vm,blob,[parts])
+        }
+    let init = nd_obj(mut vm)
+    nd_set(mut vm,init,"origin",origin)
+    nd_set(mut vm,init,"data",data)
+    nws_event(mut vm,ws,"MessageEvent","message",init)
+    nws_schedule(mut vm,ws)
+}
+
+priv fn nws_dom_error(mut vm: Vm, message: str, name: str) needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    let ctor = nd_global(mut vm,"DOMException")
+    let text = nd_str(mut vm,message)
+    let kind = nd_str(mut vm,name)
+    let err = nd_new(mut vm,ctor,[text,kind])
+    vm_throw(mut vm,err)
+}
+
+priv fn nws_size(mut vm: Vm, value: Slot) -> f64 needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    let buffer = nd_global(mut vm,"Buffer")
+    let bytes = nd_invoke(mut vm,buffer,"from",[value])
+    let size = nd_get(mut vm,bytes,"length")
+    if val_is_num(size) { val_as_num(size) } else { 0.0 }
+}
+
+priv fn nws_send(mut vm: Vm, ws: Slot, value: Slot) needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    let state = nws_state(mut vm,ws)
+    if state == 0.0 { nws_dom_error(mut vm,"Still connecting","InvalidStateError"); return }
+    if state != 1.0 { return }
+    let message = if val_is_str(value) { value } else {
+        let blob = nd_load(mut vm,"internal/blob")
+        nd_invoke(mut vm,blob,"bytes",[value])
+    }
+    let id = nd_get(mut vm,ws,"_id")
+    let _ = nd_host(mut vm,"ws.send",[id,message])
+    if vm.has_exception { return }
+    let count = nd_get(mut vm,ws,"_buffered")
+    let n = if val_is_str(message) { nws_size(mut vm,message) } else {
+        let size = nd_get(mut vm,message,"length")
+        if val_is_num(size) { val_as_num(size) } else { 0.0 }
+    }
+    if vm.has_exception { return }
+    let prior = if val_is_num(count) { val_as_num(count) } else { 0.0 }
+    nd_hide(mut vm,ws,"_buffered",val_num(prior + n))
+    if nws_truth(mut vm,ws,"_flushing") { return }
+    nd_hide(mut vm,ws,"_flushing",SLOT_TRUE)
+    nws_defer(mut vm,ws,2513u64,1.0)
+}
+
+priv fn nws_flush(mut vm: Vm, ws: Slot) needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    if nws_state(mut vm,ws) == 3.0 { return }
+    let id = nd_get(mut vm,ws,"_id")
+    let queued = nd_host(mut vm,"ws.queued",[id])
+    if val_is_num(queued) && val_as_num(queued) > 0.0 { nws_defer(mut vm,ws,2513u64,2.0); return }
+    nd_hide(mut vm,ws,"_flushing",SLOT_FALSE)
+    if nws_failed(mut vm,ws) { return }
+    nd_hide(mut vm,ws,"_buffered",val_num(0.0))
+    let pending = nd_get(mut vm,ws,"_closing")
+    if val_is_obj(pending) {
+        let code = nd_get(mut vm,pending,"0")
+        let reason = nd_get(mut vm,pending,"1")
+        nws_finish(mut vm,ws,code,reason,SLOT_TRUE)
+    }
+}
+
+priv fn nws_close(mut vm: Vm, ws: Slot, requested: Slot, text: Slot) needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    let code = if val_is_undef(requested) { val_num(1000.0) } else { requested }
+    let reason = if val_is_undef(text) { nd_str(mut vm,"") } else { text }
+    let n = if val_is_num(code) { val_as_num(code) } else { 0.0 }
+    if n != 1000.0 && !(n >= 3000.0 && n <= 4999.0 && n.to_u64().to_f64() == n) {
+        nws_dom_error(mut vm,"Invalid close code","InvalidAccessError")
+        return
+    }
+    if nws_size(mut vm,reason) > 123.0 { vm_throw_syntax(mut vm,"Close reason exceeds 123 bytes"); return }
+    if vm.has_exception || nws_state(mut vm,ws) >= 2.0 { return }
+    if nws_truth(mut vm,ws,"_flushing") {
+        let pending = vm_args_array(mut vm,[code,reason,SLOT_TRUE],0u64)
+        nd_hide(mut vm,ws,"_closing",pending)
+        nd_hide(mut vm,ws,"_state",val_num(2.0))
+        return
+    }
+    nws_finish(mut vm,ws,code,reason,SLOT_TRUE)
+}

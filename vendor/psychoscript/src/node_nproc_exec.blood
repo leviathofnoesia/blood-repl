@@ -1,0 +1,93 @@
+namespace ps
+
+priv fn np_exec(mut vm: Vm, file: Slot, argv: Slot, opts: Slot, cb: Slot) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    let child = np_spawn(mut vm,file,argv,opts)
+    if vm.has_exception || vm.has_fatal { return SLOT_UNDEF }
+    let state = nd_obj(mut vm)
+    nd_set(mut vm,state,"child",child)
+    nd_set(mut vm,state,"opts",opts)
+    nd_set(mut vm,state,"callback",cb)
+    nd_set(mut vm,state,"file",file)
+    let stdin = nd_get(mut vm,child,"stdin")
+    if val_is_obj(stdin) { let _ = nd_invoke(mut vm,stdin,"end",[]) }
+    np_listen(mut vm,child,"error",2450u64,state)
+    for (name,op) in [("stdout",2451u64),("stderr",2452u64)] {
+        let parts = np_array(mut vm,[])
+        nd_set(mut vm,state,name,parts)
+        let stream = nd_get(mut vm,child,name)
+        if val_is_obj(stream) { np_listen(mut vm,stream,"data",op,state) }
+    }
+    np_listen(mut vm,child,"close",2453u64,state)
+    child
+}
+
+priv fn np_exec_event(mut vm: Vm, op: u64, args: Vec<Slot>) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    let state = nd_env(vm)
+    let a = bi_core_arg(args,0u64)
+    if op == 2450 { nd_set(mut vm,state,"error",a); return SLOT_UNDEF }
+    let child = nd_get(mut vm,state,"child")
+    let opts = nd_get(mut vm,state,"opts")
+    if op == 2451 || op == 2452 {
+        let field = if op == 2451 { "outSize" } else { "errSize" }
+        let size = np_number(mut vm,state,field,0.0)
+        size += np_number(mut vm,a,"length",0.0)
+        nd_set(mut vm,state,field,val_num(size))
+        if size > np_number(mut vm,opts,"maxBuffer",1048576.0) {
+            let error = np_error(mut vm,"RangeError","maxBuffer exceeded","")
+            nd_set(mut vm,state,"error",error)
+            let _ = nd_invoke(mut vm,child,"kill",[])
+        } else {
+            let parts = nd_get(mut vm,state,if op == 2451 { "stdout" } else { "stderr" })
+            if bi_arr_is_array(vm,parts) { bi_core_array_push(mut vm,val_as_id(parts),a) }
+        }
+        return SLOT_UNDEF
+    }
+    let encoding = nd_get(mut vm,opts,"encoding")
+    if val_is_undef(encoding) { encoding = nd_str(mut vm,"utf8") }
+    let out_parts = nd_get(mut vm,state,"stdout")
+    let err_parts = nd_get(mut vm,state,"stderr")
+    let stdout = np_decode(mut vm,out_parts,encoding)
+    let stderr = np_decode(mut vm,err_parts,encoding)
+    let error = nd_get(mut vm,state,"error")
+    if !ops_truthy(vm,error) && (!val_is_num(a) || val_as_num(a) != 0.0) {
+        let file = nd_get(mut vm,state,"file")
+        error = np_command_error(mut vm,file,stderr)
+        let killed = nd_get(mut vm,child,"killed")
+        nd_set(mut vm,error,"code",a)
+        nd_set(mut vm,error,"signal",bi_core_arg(args,1u64))
+        nd_set(mut vm,error,"killed",killed)
+    }
+    let cb = nd_get(mut vm,state,"callback")
+    if ops_truthy(vm,cb) {
+        if !ops_truthy(vm,error) { error = SLOT_NULL }
+        let _ = nd_call(mut vm,cb,SLOT_UNDEF,[error,stdout,stderr])
+    }
+    SLOT_UNDEF
+}
+
+// The promise supplied to util.promisify retains the child so callers can
+// cancel it before either stream has finished.
+priv fn np_promise(mut vm: Vm, file: Slot, argv: Slot, opts: Slot) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    let pid = prom_new(mut vm)
+    if pid == PROM_BAD { return SLOT_UNDEF }
+    let promise = nd_root(mut vm,val_obj(pid))
+    let done = nd_closure(mut vm,"",2413u64,3u8,promise)
+    let child = np_exec(mut vm,file,argv,opts,done)
+    if vm.has_exception {
+        let error = np_catch(mut vm)
+        prom_reject(mut vm,pid,error)
+    }
+    nd_set(mut vm,promise,"child",child)
+    promise
+}
+
+priv fn np_settle(mut vm: Vm, args: Vec<Slot>) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    let pid = val_as_id(nd_env(vm))
+    let error = bi_core_arg(args,0u64)
+    let failed = ops_truthy(vm,error)
+    let result = if failed { error } else { nd_obj(mut vm) }
+    nd_set(mut vm,result,"stdout",bi_core_arg(args,1u64))
+    nd_set(mut vm,result,"stderr",bi_core_arg(args,2u64))
+    if failed { prom_reject(mut vm,pid,error) } else { prom_resolve(mut vm,pid,result) }
+    SLOT_UNDEF
+}

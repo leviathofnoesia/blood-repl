@@ -1,0 +1,215 @@
+namespace ps
+
+priv fn nperf_define_entries(mut vm: Vm, exports: Slot) needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    let _ = nh_class(mut vm,exports,"PerformanceEntry",4500,[("toJSON",4520,0)])
+    let proto = nh_lookup(mut vm,"PerformanceEntry")
+    let index = 4522u64
+    for key in ["name","entryType","startTime","duration","detail"] {
+        nperf_getter(mut vm,proto,key,index)
+        index += 1u64
+    }
+    nperf_inspector(mut vm,proto,4521)
+    for name in ["PerformanceMark","PerformanceMeasure","PerformanceResourceTiming"] {
+        let code = if name == "PerformanceMark" { 4501u64 } else { 4500u64 }
+        let _ = nh_class(mut vm,exports,name,code,[])
+        let derived = nh_lookup(mut vm,name)
+        vm.heap.objs[val_as_id(derived).to_u64()].proto = val_as_id(proto).to_i32()
+    }
+    let resource = nh_lookup(mut vm,"PerformanceResourceTiming")
+    nperf_getter(mut vm,resource,"initiatorType",4527)
+    nperf_getter(mut vm,resource,"responseStatus",4528)
+    for key in ["nextHopProtocol","deliveryType","workerStart","redirectStart","redirectEnd","fetchStart",
+        "domainLookupStart","domainLookupEnd","connectStart","connectEnd","secureConnectionStart",
+        "requestStart","responseStart","responseEnd","encodedBodySize","decodedBodySize","transferSize"] {
+        let capture = nd_obj(mut vm)
+        nperf_string(mut vm,capture,"key",key)
+        let get = nd_closure(mut vm,"get ${key}",4529,0,capture)
+        let id = str_intern(mut vm.strs,key)
+        vm_define_accessor(mut vm,resource,id,false,get,false)
+    }
+}
+
+priv fn nperf_entry(mut vm: Vm, kind: str, name: Slot, start: f64, duration: f64, detail: Slot) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    let class_name = match kind {
+        "mark" => "PerformanceMark",
+        "measure" => "PerformanceMeasure",
+        "resource" => "PerformanceResourceTiming",
+        _ => "PerformanceEntry",
+    }
+    let entry = nh_instance(mut vm,class_name)
+    let props = nd_obj(mut vm)
+    nd_hide(mut vm,entry,"_e",props)
+    let text = nd_text(mut vm,name)
+    nperf_string(mut vm,props,"name",text)
+    nperf_string(mut vm,props,"entryType",kind)
+    nd_set(mut vm,props,"startTime",val_num(start))
+    nd_set(mut vm,props,"duration",val_num(duration))
+    if !val_is_undef(detail) { nd_set(mut vm,props,"detail",detail) }
+    entry
+}
+
+priv fn nperf_access(mut vm: Vm, op: u64, entry: Slot, args: Vec<Slot>) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    let props = nd_get(mut vm,entry,"_e")
+    if op == 4529 {
+        let env = nd_env(vm)
+        let field = nd_get(mut vm,env,"key")
+        let key = nd_text(mut vm,field)
+        let info = nd_get(mut vm,props,"info")
+        let v = nd_get(mut vm,info,key)
+        if !val_is_nullish(v) { return v }
+        if key == "deliveryType" || key == "nextHopProtocol" { return nd_str(mut vm,"") }
+        return val_num(0.0)
+    }
+    if op >= 4522 {
+        let names = ["name","entryType","startTime","duration","detail","initiatorType","responseStatus"]
+        return nd_get(mut vm,props,names[op-4522u64])
+    }
+    let result = nd_obj(mut vm)
+    for key in ["name","entryType","startTime","duration","detail"] {
+        let val = nd_get(mut vm,props,key)
+        if !val_is_undef(val) { nd_set(mut vm,result,key,val) }
+    }
+    if op == 4520 { return result }
+    let ctor = nd_get(mut vm,entry,"constructor")
+    let label = nd_get(mut vm,ctor,"name")
+    let name = nd_text(mut vm,label)
+    let shown = nd_call(mut vm,bi_core_arg(args,2),SLOT_UNDEF,[result,bi_core_arg(args,1)])
+    let text = nd_text(mut vm,shown)
+    nd_str(mut vm,"${name} ${text}")
+}
+
+priv fn nperf_stamp(mut vm: Vm, v: Slot) -> f64 needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    if val_is_num(v) {
+        let n = val_as_num(v)
+        if n >= 0.0 { return n }
+        let _ = nh_error(mut vm,"TypeError","ERR_PERFORMANCE_INVALID_TIMESTAMP","${n} is not a valid timestamp")
+        return 0.0
+    }
+    let name = nd_text(mut vm,v)
+    let timing = nh_lookup(mut vm,"nodeTiming")
+    let field = nd_get(mut vm,timing,name)
+    if val_is_num(field) { return val_as_num(field) }
+    let entries = nh_lookup(mut vm,"entries")
+    let count = bi_core_array_len(vm,val_as_id(entries))
+    for i in 0u64..count {
+        let entry = bi_core_array_get(vm,val_as_id(entries),count-i-1u64)
+        let ty = nd_get(mut vm,entry,"entryType")
+        let label = nd_get(mut vm,entry,"name")
+        if nd_text(mut vm,ty) == "mark" && nd_text(mut vm,label) == name {
+            return nperf_num(mut vm,entry,"startTime")
+        }
+    }
+    let ctor = nd_global(mut vm,"DOMException")
+    let message = nd_str(mut vm,"The \"${name}\" performance mark has not been set")
+    let kind = nd_str(mut vm,"SyntaxError")
+    let err = nd_new(mut vm,ctor,[message,kind])
+    vm_throw(mut vm,err)
+    0.0
+}
+
+priv fn nperf_metadata(mut vm: Vm, options: Slot) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    if val_is_nullish(options) { return SLOT_NULL }
+    let detail = nd_get(mut vm,options,"detail")
+    if val_is_nullish(detail) { return SLOT_NULL }
+    let clone = nd_global(mut vm,"structuredClone")
+    nd_call(mut vm,clone,SLOT_UNDEF,[detail])
+}
+
+priv fn nperf_record(mut vm: Vm, op: u64, args: Vec<Slot>) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    if args.len() == 0 { return nh_error(mut vm,"TypeError","ERR_MISSING_ARGS","The \"name\" argument must be specified") }
+    let name = args[0u64]
+    let options = bi_core_arg(args,1)
+    if op != 4511 {
+        let v = if val_is_nullish(options) { SLOT_UNDEF } else { nd_get(mut vm,options,"startTime") }
+        let start = if val_is_nullish(v) { nperf_clock(mut vm) } else { ops_to_number(mut vm,v) ?? std.f64.NAN }
+        if !(start >= 0.0) {
+            let shown = nd_text(mut vm,v)
+            return nh_error(mut vm,"TypeError","ERR_PERFORMANCE_INVALID_TIMESTAMP","${shown} is not a valid timestamp")
+        }
+        let detail = nperf_metadata(mut vm,options)
+        return nperf_entry(mut vm,"mark",name,start,0.0,detail)
+    }
+    if !val_is_str(name) {
+        let need = nd_internal(mut vm,"need")
+        let key = nd_str(mut vm,"name")
+        return nd_invoke(mut vm,need,"string",[name,key])
+    }
+    let start = 0.0
+    let end = nperf_clock(mut vm)
+    let detail = SLOT_NULL
+    if val_is_obj(options) {
+        let from = nd_get(mut vm,options,"start")
+        let to = nd_get(mut vm,options,"end")
+        let span = nd_get(mut vm,options,"duration")
+        if !val_is_undef(from) { start = nperf_stamp(mut vm,from) }
+        if !val_is_undef(to) { end = nperf_stamp(mut vm,to) }
+        if !val_is_undef(span) {
+            let duration = ops_to_number(mut vm,span) ?? 0.0
+            if val_is_undef(to) && !val_is_undef(from) { end = start+duration }
+            if val_is_undef(from) && !val_is_undef(to) { start = end-duration }
+        }
+        detail = nperf_metadata(mut vm,options)
+    } else {
+        if !val_is_undef(options) { start = nperf_stamp(mut vm,options) }
+        let to = bi_core_arg(args,2)
+        if !val_is_undef(to) { end = nperf_stamp(mut vm,to) }
+    }
+    nperf_entry(mut vm,"measure",name,start,end-start,detail)
+}
+
+priv fn nperf_resource(mut vm: Vm, receiver: Slot, args: Vec<Slot>) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    let count = nh_lookup(mut vm,"resourceCount")
+    let limit = nh_lookup(mut vm,"resourceLimit")
+    if val_as_num(count) >= val_as_num(limit) {
+        let event = nd_global(mut vm,"Event")
+        let name = nd_str(mut vm,"resourcetimingbufferfull")
+        let full = nd_new(mut vm,event,[name])
+        let _ = nd_invoke(mut vm,receiver,"dispatchEvent",[full])
+        return SLOT_UNDEF
+    }
+    let info = bi_core_arg(args,0)
+    let start = nd_get(mut vm,info,"startTime")
+    let end = nd_get(mut vm,info,"endTime")
+    let from = if val_is_nullish(start) { 0.0 } else { ops_to_number(mut vm,start) ?? 0.0 }
+    let to = if val_is_nullish(end) { 0.0 } else { ops_to_number(mut vm,end) ?? 0.0 }
+    let entry = nperf_entry(mut vm,"resource",bi_core_arg(args,1),from,to-from,SLOT_UNDEF)
+    let props = nd_get(mut vm,entry,"_e")
+    let status = bi_core_arg(args,6)
+    let delivery = bi_core_arg(args,7)
+    let extra = nd_obj(mut vm)
+    if val_is_undef(delivery) { delivery = nd_str(mut vm,"") }
+    nd_set(mut vm,extra,"deliveryType",delivery)
+    let object = nd_global(mut vm,"Object")
+    let copy = nd_obj(mut vm)
+    let _ = nd_invoke(mut vm,object,"assign",[copy,info,extra,bi_core_arg(args,5)])
+    nd_set(mut vm,props,"info",copy)
+    nd_set(mut vm,props,"initiatorType",bi_core_arg(args,2))
+    nd_set(mut vm,props,"responseStatus",if val_is_undef(status) { val_num(0.0) } else { status })
+    if !vm.has_exception { nh_reg(mut vm,"resourceCount",val_num(val_as_num(count)+1.0)) }
+    entry
+}
+
+priv fn nperf_entries(mut vm: Vm, op: u64, receiver: Slot, args: Vec<Slot>) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    if op >= 4520 { return nperf_access(mut vm,op,receiver,args) }
+    if op == 4518 {
+        let n = ops_to_number(mut vm,bi_core_arg(args,0)) ?? 0.0
+        nh_reg(mut vm,"resourceLimit",val_num(n))
+        return SLOT_UNDEF
+    }
+    if op >= 4512 && op <= 4517 {
+        let entries = nh_lookup(mut vm,"entries")
+        return nperf_filter(mut vm,entries,op,args)
+    }
+    let e = if op == 4519 { nperf_resource(mut vm,receiver,args) } else { nperf_record(mut vm,op,args) }
+    if vm.has_exception || vm.has_fatal || val_is_undef(e) { return SLOT_UNDEF }
+    if op != 4501 {
+        let entries = nh_lookup(mut vm,"entries")
+        bi_core_array_push(mut vm,val_as_id(entries),e)
+        nperf_publish(mut vm,e)
+        if op != 4519 && !vm.has_exception {
+            let channel = nh_lookup(mut vm,"traceUserTiming")
+            if val_is_obj(channel) { nh_publish(mut vm,channel,e) }
+        }
+    }
+    e
+}

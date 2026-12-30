@@ -1,0 +1,145 @@
+namespace ps
+
+priv fn nps_denied(mut vm: Vm, name: str) -> Slot {
+    let err = vm_make_error(mut vm,"Error","process.$name requires --allow-process")
+    nps_string(mut vm,err,"code","ERR_ACCESS_DENIED")
+    nps_string(mut vm,err,"permission","ChildProcess")
+    vm_throw(mut vm,err)
+    SLOT_UNDEF
+}
+
+priv fn nps_access(mut vm: Vm, ctx: Slot) -> bool needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    let allowed = nd_get(mut vm,ctx,"allowed")
+    ops_truthy(vm,allowed)
+}
+
+priv fn nps_worker(mut vm: Vm) -> bool needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    let id = nd_internal(mut vm,"worker")
+    val_is_num(id) && val_as_num(id) > 0.0
+}
+
+priv fn nps_signal(mut vm: Vm, key: Slot) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    let constants = nd_load(mut vm,"internal/constants")
+    let signals = nd_get(mut vm,constants,"signals")
+    let name = nd_text(mut vm,key)
+    nd_get(mut vm,signals,name)
+}
+
+priv fn nps_kill(mut vm: Vm, ctx: Slot, raw: bool, pid: Slot, sig: Slot) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    if !nps_access(mut vm,ctx) { return nps_denied(mut vm,"kill") }
+    if raw { return nd_host(mut vm,"os.kill",[pid,sig]) }
+    let .Some(id) = ops_to_number(mut vm,pid) else { return SLOT_UNDEF }
+    if !std.f64.is_finite(id) || id.trunc() != id || id > 2147483647.0 || id < -2147483648.0 {
+        return nps_bad_type(mut vm,"pid","of type number",pid)
+    }
+    let signal = sig
+    if !val_is_num(sig) {
+        let key = if ops_truthy(vm,sig) { sig } else { nd_str(mut vm,"SIGTERM") }
+        signal = nps_signal(mut vm,key)
+        if !val_is_num(signal) {
+            let name = nd_text(mut vm,sig)
+            return nps_fail(mut vm,"TypeError","ERR_UNKNOWN_SIGNAL","Unknown signal: $name")
+        }
+    }
+    let status = nd_host(mut vm,"os.kill",[val_num(id),signal])
+    let _ = nps_ok(mut vm,status,"kill",SLOT_UNDEF,SLOT_UNDEF)
+    SLOT_TRUE
+}
+
+priv fn nps_load_env(mut vm: Vm, p: Slot, file: Slot) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    let path = if val_is_undef(file) { nd_str(mut vm,".env") } else { file }
+    let encoding = nd_str(mut vm,"utf8")
+    let fs = nd_load(mut vm,"fs")
+    let text = nd_invoke(mut vm,fs,"readFileSync",[path,encoding])
+    let util = nd_load(mut vm,"util")
+    let vars = nd_invoke(mut vm,util,"parseEnv",[text])
+    if vm.has_exception || vm.has_fatal { return SLOT_UNDEF }
+    let env = nd_get(mut vm,p,"env")
+    let .Some(keys) = bi_core_own_keys_vec(mut vm,vars,false,false) else { return SLOT_UNDEF }
+    for k in keys {
+        let value = ops_get_prop(mut vm,env,k.key,false) ?? SLOT_UNDEF
+        if val_is_undef(value) && !vm.has_exception {
+            let v = ops_get_prop(mut vm,vars,k.key,false) ?? SLOT_UNDEF
+            let _ = ops_set_prop(mut vm,env,k.key,false,v)
+        }
+        if vm.has_exception || vm.has_fatal { break }
+    }
+    SLOT_UNDEF
+}
+
+priv fn nps_control(mut vm: Vm, ctx: Slot, op: u64, args: Vec<Slot>) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    let p = nd_get(mut vm,ctx,"p")
+    let a = bi_core_arg(args,0)
+    let b = bi_core_arg(args,1)
+    if op == 3212 || op == 3213 {
+        let cwd = nd_internal(mut vm,"cwd")
+        let current = nd_call(mut vm,cwd,SLOT_UNDEF,[])
+        if op == 3212 { return current }
+        if !nps_validate(mut vm,"string",a,"directory") { return SLOT_UNDEF }
+        if nps_worker(mut vm) { return nps_fail(mut vm,"TypeError","ERR_WORKER_UNSUPPORTED_OPERATION","process.chdir() is not supported in workers") }
+        if !nps_access(mut vm,ctx) { return nps_denied(mut vm,"chdir") }
+        let status = nd_host(mut vm,"os.chdir",[a])
+        let path = nps_ok(mut vm,status,"chdir",current,a)
+        let change = nd_internal(mut vm,"setCwd")
+        let _ = nd_call(mut vm,change,SLOT_UNDEF,[path])
+        return SLOT_UNDEF
+    }
+    if op == 3214 {
+        let old = nd_get(mut vm,ctx,"umask")
+        if !val_is_undef(a) {
+            let mask = if val_is_str(a) { bi_core_parse_int_call(mut vm,[a,val_u32(8)]) } else { a }
+            let .Some(num) = ops_to_number(mut vm,mask) else { return SLOT_UNDEF }
+            nd_set(mut vm,ctx,"umask",val_u32(val_to_uint32(num) & 511u32))
+        }
+        return old
+    }
+    if op == 3215 { return nps_load_env(mut vm,p,a) }
+    if op == 3216 || op == 3217 { return nps_kill(mut vm,ctx,op == 3217,a,b) }
+    if op == 3218 {
+        let event_loop = nd_load(mut vm,"internal/loop")
+        return nd_invoke(mut vm,event_loop,"resources",[])
+    }
+    if op == 3219 {
+        if !nps_validate(mut vm,"string",a,"id") { return SLOT_UNDEF }
+        let modules = nd_load(mut vm,"module")
+        let builtin = nd_invoke(mut vm,modules,"isBuiltin",[a])
+        if !ops_truthy(vm,builtin) { return SLOT_UNDEF }
+        let name = nd_text(mut vm,a)
+        if name.starts_with("node:") { return nd_load(mut vm,name[5u64..name.len()].clone()) }
+        return nd_load(mut vm,name)
+    }
+    if op == 3220 {
+        let name = nd_text(mut vm,a)
+        return nps_fail(mut vm,"Error","ERR_INVALID_MODULE","No such binding: $name")
+    }
+    if op == 3221 {
+        let modules = nd_load(mut vm,"module")
+        let load = nd_get(mut vm,modules,"_loadNative")
+        if !ops_is_callable(vm,load) { return nps_fail(mut vm,"Error","ERR_DLOPEN_DISABLED","Native addons require --allow-addons") }
+        let exports = nd_call(mut vm,load,SLOT_UNDEF,[b])
+        if !vm.has_exception && !vm.has_fatal {
+            let key = str_intern(mut vm.strs,"exports")
+            let _ = ops_set_prop(mut vm,a,key,false,exports)
+        }
+    } else if op == 3222 {
+        return nps_fail(mut vm,"Error","ERR_FEATURE_UNAVAILABLE_ON_PLATFORM","The feature process.execve is unavailable on the current platform, which is being used to run Node.js")
+    } else if op == 3223 || op == 3224 {
+        if val_is_nullish(a) { return SLOT_UNDEF }
+        let method = if op == 3223 { "ref" } else { "unref" }
+        let label = nd_str(mut vm,"nodejs.$method")
+        let symbol = sym_call(mut vm,1i64,label)
+        let callback = ops_get_elem(mut vm,a,symbol) ?? SLOT_UNDEF
+        if val_is_nullish(callback) { callback = nd_get(mut vm,a,method) }
+        if !val_is_nullish(callback) { let _ = nd_call(mut vm,callback,a,[]) }
+    } else if op == 3225 {
+        let console = nd_global(mut vm,"console")
+        let _ = nd_invoke(mut vm,console,"error",args)
+    } else if op == 3226 {
+        if nps_validate(mut vm,"bool",a,"val") { nd_set(mut vm,ctx,"sourceMaps",a) }
+    } else if op == 3227 {
+        let stream = nd_get(mut vm,p,"stdin")
+        let _ = nd_invoke(mut vm,stream,"resume",[])
+        return stream
+    }
+    SLOT_UNDEF
+}

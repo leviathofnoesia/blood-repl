@@ -1,0 +1,266 @@
+namespace blood_repl
+
+// libuv threads and synchronization objects over the matching Windows objects.
+
+@export("uv_mutex_init") pub fn uv_mutex_init(m: u64) -> i32 { provide { std.Unsafe } { provide { Win, Uv, Sock } {
+Win.section_new(m)
+0i32
+} } }
+@export("uv_mutex_init_recursive") pub fn uv_mutex_init_recursive(m: u64) -> i32 { provide { std.Unsafe } { provide { Win, Uv, Sock } {
+Win.section_new(m)
+0i32
+} } }
+@export("uv_mutex_destroy") pub fn uv_mutex_destroy(m: u64) { provide { std.Unsafe } { provide { Win, Uv, Sock } {
+Win.section_drop(m)
+} } }
+@export("uv_mutex_lock") pub fn uv_mutex_lock(m: u64) { provide { std.Unsafe } { provide { Win, Uv, Sock } {
+Win.section_enter(m)
+} } }
+@export("uv_mutex_trylock") pub fn uv_mutex_trylock(m: u64) -> i32 { provide { std.Unsafe } { provide { Win, Uv, Sock } {
+if Win.section_try(m) != 0 { 0i32 } else { -4082i32 }
+} } }
+@export("uv_mutex_unlock") pub fn uv_mutex_unlock(m: u64) { provide { std.Unsafe } { provide { Win, Uv, Sock } {
+Win.section_leave(m)
+} } }
+
+@export("uv_rwlock_init") pub fn uv_rwlock_init(m: u64) -> i32 { provide { std.Unsafe } { provide { Win, Uv, Sock } {
+store64(m,0u64)
+0i32
+} } }
+@export("uv_rwlock_destroy") pub fn uv_rwlock_destroy(_m: u64) { provide { std.Unsafe } { provide { Win, Uv, Sock } {
+return
+} } }
+@export("uv_rwlock_rdlock") pub fn uv_rwlock_rdlock(m: u64) { provide { std.Unsafe } { provide { Win, Uv, Sock } {
+Win.lock_shared(m)
+} } }
+@export("uv_rwlock_tryrdlock") pub fn uv_rwlock_tryrdlock(m: u64) -> i32 { provide { std.Unsafe } { provide { Win, Uv, Sock } {
+if Win.try_shared(m) != 0 { 0i32 } else { -4082i32 }
+} } }
+@export("uv_rwlock_rdunlock") pub fn uv_rwlock_rdunlock(m: u64) { provide { std.Unsafe } { provide { Win, Uv, Sock } {
+Win.unlock_shared(m)
+} } }
+@export("uv_rwlock_wrlock") pub fn uv_rwlock_wrlock(m: u64) { provide { std.Unsafe } { provide { Win, Uv, Sock } {
+Win.lock(m)
+} } }
+@export("uv_rwlock_trywrlock") pub fn uv_rwlock_trywrlock(m: u64) -> i32 { provide { std.Unsafe } { provide { Win, Uv, Sock } {
+if Win.try_lock(m) != 0 { 0i32 } else { -4082i32 }
+} } }
+@export("uv_rwlock_wrunlock") pub fn uv_rwlock_wrunlock(m: u64) { provide { std.Unsafe } { provide { Win, Uv, Sock } {
+Win.unlock(m)
+} } }
+
+@export("uv_sem_init") pub fn uv_sem_init(m: u64, value: u32) -> i32 { provide { std.Unsafe } { provide { Win, Uv, Sock } {
+let s = Win.new_semaphore(0u64,value.to_i32(),2147483647i32,0u64)
+if s == 0 { return last_status() }
+store64(m,s)
+0i32
+} } }
+@export("uv_sem_destroy") pub fn uv_sem_destroy(m: u64) { provide { std.Unsafe } { provide { Win, Uv, Sock } {
+let _ = Win.close_handle(load64(m))
+} } }
+@export("uv_sem_post") pub fn uv_sem_post(m: u64) { provide { std.Unsafe } { provide { Win, Uv, Sock } {
+let _ = Win.release_semaphore(load64(m),1i32,0u64)
+} } }
+@export("uv_sem_wait") pub fn uv_sem_wait(m: u64) { provide { std.Unsafe } { provide { Win, Uv, Sock } {
+let _ = Win.wait(load64(m),0xffffffffu32)
+} } }
+@export("uv_sem_trywait") pub fn uv_sem_trywait(m: u64) -> i32 { provide { std.Unsafe } { provide { Win, Uv, Sock } {
+if Win.wait(load64(m),0u32) == 0 { 0i32 } else { -4088i32 }
+} } }
+
+@export("uv_cond_init") pub fn uv_cond_init(c: u64) -> i32 { provide { std.Unsafe } { provide { Win, Uv, Sock } {
+store64(c,0u64)
+0i32
+} } }
+@export("uv_cond_destroy") pub fn uv_cond_destroy(_c: u64) { provide { std.Unsafe } { provide { Win, Uv, Sock } {
+return
+} } }
+@export("uv_cond_signal") pub fn uv_cond_signal(c: u64) { provide { std.Unsafe } { provide { Win, Uv, Sock } {
+Win.wake_one(c)
+} } }
+@export("uv_cond_broadcast") pub fn uv_cond_broadcast(c: u64) { provide { std.Unsafe } { provide { Win, Uv, Sock } {
+Win.wake_all(c)
+} } }
+@export("uv_cond_wait") pub fn uv_cond_wait(c: u64, m: u64) { provide { std.Unsafe } { provide { Win, Uv, Sock } {
+let _ = Win.wait_section(c,m,0xffffffffu32)
+} } }
+@export("uv_cond_timedwait") pub fn uv_cond_timedwait(c: u64, m: u64, ns: u64) -> i32 { provide { std.Unsafe } { provide { Win, Uv, Sock } {
+if Win.wait_section(c,m,(if ns / 1000000u64 > 0xfffffffeu64 { 0xfffffffeu64 } else { ns / 1000000u64 }).to_u32()) != 0 { return 0 }
+if Win.last_error() == 1460 { -4039i32 } else { last_status() }
+} } }
+
+// uv_barrier_t: threshold 0, waiting 4, critical section 8, condition 48, leaving 56.
+@export("uv_barrier_init") pub fn uv_barrier_init(b: u64, count: u32) -> i32 { provide { std.Unsafe } { provide { Win, Uv, Sock } {
+if count == 0 { return -4071 }
+store32(b,count)
+store32(b + 4u64,0u32)
+store32(b + 56u64,0u32)
+store64(b + 48u64,0u64)
+Win.section_new(b + 8u64)
+0i32
+} } }
+@export("uv_barrier_wait") pub fn uv_barrier_wait(b: u64) -> i32 { provide { std.Unsafe } { provide { Win, Uv, Sock } {
+let m = b + 8u64
+Win.section_enter(m)
+while load32(b + 56u64) != 0 { let _ = Win.wait_section(b + 48u64,m,0xffffffffu32) }
+let n = load32(b + 4u64) + 1u32
+store32(b + 4u64,n)
+if n == load32(b) { store32(b + 4u64,0u32)
+store32(b + 56u64,n)
+Win.wake_all(b + 48u64) } else { while load32(b + 56u64) == 0 { let _ = Win.wait_section(b + 48u64,m,0xffffffffu32) } }
+let left = load32(b + 56u64) - 1u32
+store32(b + 56u64,left)
+if left == 0 { Win.wake_all(b + 48u64) }
+Win.section_leave(m)
+if left == 0 { 1i32 } else { 0i32 }
+} } }
+@export("uv_barrier_destroy") pub fn uv_barrier_destroy(b: u64) { provide { std.Unsafe } { provide { Win, Uv, Sock } {
+let m = b + 8u64
+Win.section_enter(m)
+while load32(b + 56u64) != 0 { let _ = Win.wait_section(b + 48u64,m,0xffffffffu32) }
+Win.section_leave(m)
+Win.section_drop(m)
+} } }
+
+@export("uv_once") pub fn uv_once(guard: u64, callback: u64) { provide { std.Unsafe } { provide { Win, Uv, Sock } {
+let pending: i32 = 0i32
+if Win.once_begin(guard + 8u64,0u32,mut pending,0u64) != 0 && pending != 0 { Uv.none(callback)
+let _ = Win.once_end(guard + 8u64,0u32,0u64) }
+} } }
+
+@export("uv_key_create") pub fn uv_key_create(key: u64) -> i32 { provide { std.Unsafe } { provide { Win, Uv, Sock } {
+let n = Win.tls_new()
+if n == 0xffffffff { return -4057 }
+store32(key,n)
+0i32
+} } }
+@export("uv_key_delete") pub fn uv_key_delete(key: u64) { provide { std.Unsafe } { provide { Win, Uv, Sock } {
+let _ = Win.tls_drop(load32(key))
+store32(key,0xffffffffu32)
+} } }
+@export("uv_key_get") pub fn uv_key_get(key: u64) -> u64 { provide { std.Unsafe } { provide { Win, Uv, Sock } {
+let code = Win.last_error()
+let value = Win.tls_get(load32(key))
+Win.set_error(code)
+value
+} } }
+@export("uv_key_set") pub fn uv_key_set(key: u64, value: u64) { provide { std.Unsafe } { provide { Win, Uv, Sock } {
+let _ = Win.tls_set(load32(key),value)
+} } }
+
+/// The thread-local slot that holds each thread's own handle.
+priv fn self_slot() -> u32 needs { std.Unsafe, Win } {
+    let g = process_state()
+    Win.lock(g + G_LOCK)
+    if load64(g + G_SELF) == 0 { store64(g + G_SELF,Win.tls_new().to_u64() + 1u64) }
+    Win.unlock(g + G_LOCK)
+    (load64(g + G_SELF) - 1u64).to_u32()
+}
+@export("uv_thread_self") pub fn uv_thread_self() -> u64 { provide { std.Unsafe } { provide { Win, Uv, Sock } {
+let slot = self_slot()
+if Win.tls_get(slot) == 0 { let own: u64 = 0u64
+let me = Win.process()
+let _ = Win.duplicate(me,Win.thread(),me,mut own,0u32,0i32,2u32)
+let _ = Win.tls_set(slot,own) }
+Win.tls_get(slot)
+} } }
+@export("uv_thread_equal") pub fn uv_thread_equal(a: u64, b: u64) -> i32 { provide { std.Unsafe } { provide { Win, Uv, Sock } {
+if load64(a) == load64(b) { 1i32 } else { 0i32 }
+} } }
+@export("br_thread") pub fn br_thread(start: u64) -> u32 { provide { std.Unsafe } { provide { Win, Uv, Sock } {
+let _ = Win.tls_set(self_slot(),load64(start + 16u64))
+let entry = load64(start)
+let arg = load64(start + 8u64)
+free_mem(start)
+Uv.one(entry,arg)
+0u32
+} } }
+priv fn new_thread(out: u64, size: u64, entry: u64, arg: u64) -> i32 needs { std.Unsafe, Win } {
+    let start = alloc(24u64)
+    store64(start,entry)
+    store64(start + 8u64,arg)
+    let id: u32 = 0u32
+    // Create it suspended so it can find its own handle before the callback runs.
+    let t = Win.new_thread(0u64,size,own_proc(c"br_thread"),start,0x10004u32,mut id)
+    if t == 0 { free_mem(start)
+return last_status() }
+    store64(start + 16u64,t)
+    store64(out,t)
+    let _ = Win.resume(t)
+    0
+}
+@export("uv_thread_create") pub fn uv_thread_create(out: u64, entry: u64, arg: u64) -> i32 { provide { std.Unsafe } { provide { Win, Uv, Sock } {
+new_thread(out,0u64,entry,arg)
+} } }
+@export("uv_thread_create_ex") pub fn uv_thread_create_ex(out: u64, options: u64, entry: u64, arg: u64) -> i32 { provide { std.Unsafe } { provide { Win, Uv, Sock } {
+let size = if (load32(options) & 1u32) != 0 { load64(options + 8u64) } else { 0u64 }
+if size > 0 { size = (size + 65535u64) / 65536u64 * 65536u64 }
+if size > 0xffffffffu64 { return -4071 }
+new_thread(out,size,entry,arg)
+} } }
+@export("uv_thread_join") pub fn uv_thread_join(t: u64) -> i32 { provide { std.Unsafe } { provide { Win, Uv, Sock } {
+if Win.wait(load64(t),0xffffffffu32) != 0 { return last_status() }
+let _ = Win.close_handle(load64(t))
+store64(t,0u64)
+0i32
+} } }
+@export("uv_thread_detach") pub fn uv_thread_detach(t: u64) -> i32 { provide { std.Unsafe } { provide { Win, Uv, Sock } {
+if Win.close_handle(load64(t)) == 0 { return last_status() }
+0i32
+} } }
+@export("uv_thread_setname") pub fn uv_thread_setname(name: u64) -> i32 { provide { std.Unsafe } { provide { Win, Uv, Sock } {
+if name == 0 { return -4071 }
+let w = to_wide(name,c_len(name))
+let result = Win.name_thread(Win.thread(),w.0)
+free_mem(w.0)
+if result < 0 { -4071i32 } else { 0i32 }
+} } }
+@export("uv_thread_getname") pub fn uv_thread_getname(t: u64, out: u64, cap: u64) -> i32 { provide { std.Unsafe } { provide { Win, Uv, Sock } {
+if out == 0 || cap == 0 { return -4071 }
+let slot = alloc(8u64)
+let result = Win.thread_name(load64(t),slot)
+if result < 0 { free_mem(slot)
+return -4071 }
+text_into(wide_text(load64(slot)),out,cap)
+let _ = Win.local_free(load64(slot))
+free_mem(slot)
+0i32
+} } }
+@export("uv_thread_getcpu") pub fn uv_thread_getcpu() -> i32 { provide { std.Unsafe } { provide { Win, Uv, Sock } {
+Win.current_cpu().to_i32()
+} } }
+@export("uv_cpumask_size") pub fn uv_cpumask_size() -> i32 { provide { std.Unsafe } { provide { Win, Uv, Sock } {
+64i32
+} } }
+priv fn mask_bytes(mask: u64, out: u64) needs { std.Unsafe } { for i in 0u64..64u64 { store8(out + i,if ((mask >> i) & 1u64) != 0 { 1u8 } else { 0u8 }) } }
+@export("uv_thread_setaffinity") pub fn uv_thread_setaffinity(t: u64, mask: u64, old: u64, size: u64) -> i32 { provide { std.Unsafe } { provide { Win, Uv, Sock } {
+if size < 64 { return -4071 }
+let want = 0u64
+for i in 0u64..64u64 { if load8(mask + i) != 0 { want = want | (1u64 << i) } }
+let before = Win.set_affinity(load64(t),want)
+if want == 0 || before == 0 { return if want == 0 { -4071i32 } else { last_status() } }
+if old != 0 { mask_bytes(before,old) }
+0i32
+} } }
+@export("uv_thread_getaffinity") pub fn uv_thread_getaffinity(t: u64, mask: u64, size: u64) -> i32 { provide { std.Unsafe } { provide { Win, Uv, Sock } {
+if size < 64 { return -4071 }
+let all: u64 = 0u64
+let system: u64 = 0u64
+let _ = Win.process_affinity(Win.process(),mut all,mut system)
+let before = Win.set_affinity(load64(t),all)
+if before == 0 { return last_status() }
+let _ = Win.set_affinity(load64(t),before)
+mask_bytes(before,mask)
+0i32
+} } }
+@export("uv_thread_getpriority") pub fn uv_thread_getpriority(t: u64, out: u64) -> i32 { provide { std.Unsafe } { provide { Win, Uv, Sock } {
+if out == 0 { return -4071 }
+let n = Win.thread_priority(t)
+if n == 2147483647 { return last_status() }
+storei(out,n)
+0i32
+} } }
+@export("uv_thread_setpriority") pub fn uv_thread_setpriority(t: u64, value: i32) -> i32 { provide { std.Unsafe } { provide { Win, Uv, Sock } {
+let level = if value > 2 { 2i32 } else if value < -2 { -2i32 } else { value }
+if Win.set_thread_priority(t,level) == 0 { last_status() } else { 0i32 }
+} } }

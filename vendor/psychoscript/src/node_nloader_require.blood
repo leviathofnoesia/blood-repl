@@ -1,0 +1,182 @@
+namespace ps
+
+priv fn nl_new_module(mut vm: Vm, input: Slot, parent: Slot, receiver: Slot) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    let f = nl_field(mut vm,"Module")
+    let m = if val_is_obj(receiver) { receiver } else { nl_instance(mut vm,f) }
+    let id = if val_is_undef(input) { nd_str(mut vm,"") } else { input }
+    let dir = nl_path(mut vm,"dirname",[id])
+    nd_set(mut vm,m,"id",id)
+    nd_set(mut vm,m,"path",dir)
+    let exports = nd_obj(mut vm)
+    nd_set(mut vm,m,"exports",exports)
+    nd_set(mut vm,m,"filename",SLOT_NULL)
+    nd_set(mut vm,m,"loaded",SLOT_FALSE)
+    for k in ["children","paths"] {
+        let arr = nl_list(mut vm,[])
+        nd_set(mut vm,m,k,arr)
+    }
+    nd_hide(mut vm,m,"parent",parent)
+    let siblings = nl_opt(mut vm,parent,"children")
+    if !val_is_nullish(siblings) { let _ = nd_invoke(mut vm,siblings,"push",[m]) }
+    m
+}
+priv fn nl_file_module(mut vm: Vm, file: Slot, parent: Slot) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    let m = nl_new_module(mut vm,file,parent,SLOT_UNDEF)
+    nd_set(mut vm,m,"filename",file)
+    let path = nd_get(mut vm,m,"path")
+    let paths = nl_lookup(mut vm,path)
+    nd_set(mut vm,m,"paths",paths)
+    m
+}
+priv fn nl_uncache(mut vm: Vm, cache: Slot, path: str) {
+    if val_is_obj(cache) {
+        let key = str_intern(mut vm.strs,path)
+        let _ = obj_delete_prop(mut vm.heap,val_as_id(cache),key,false)
+    }
+}
+priv fn nl_open(mut vm: Vm, file: Slot, parent: Slot) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    if vm.has_exception || vm.has_fatal { return SLOT_UNDEF }
+    let cache = nl_field(mut vm,"cache")
+    let path = nd_text(mut vm,file)
+    let prior = nd_get(mut vm,cache,path)
+    if ops_truthy(vm,prior) { return prior }
+    let m = nl_file_module(mut vm,file,parent)
+    if vm.has_exception { return SLOT_UNDEF }
+    nd_set(mut vm,cache,path,m)
+    let _ = nd_invoke(mut vm,m,"load",[file])
+    if vm.has_exception || vm.has_fatal { nl_uncache(mut vm,cache,path)
+        return SLOT_UNDEF }
+    m
+}
+priv fn nl_addon(mut vm: Vm, file: Slot) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    let can = nd_internal(mut vm,"canNative")
+    if !ops_truthy(vm,can) { return nl_error(mut vm,"ERR_DLOPEN_DISABLED","Native addons require --allow-addons") }
+    let f = nd_load(mut vm,"internal/addon")
+    nd_call(mut vm,f,SLOT_UNDEF,[file])
+}
+priv fn nl_handler(mut vm: Vm, op: u64, m: Slot, file: Slot) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    if op == 6417 {
+        let scope = nl_scope(mut vm,file)
+        let data = nl_opt(mut vm,scope,"data")
+        let mode = nl_text(mut vm,data,"type")
+        let esm = if mode == "module" { SLOT_TRUE } else if mode == "commonjs" { SLOT_FALSE } else { SLOT_UNDEF }
+        let text = nl_read(mut vm,file)
+        let _ = nd_invoke(mut vm,m,"_compile",[text,file,esm])
+    } else {
+        let value = if op == 6418 { nl_json(mut vm,file,false) } else { nl_addon(mut vm,file) }
+        if !vm.has_exception { nd_set(mut vm,m,"exports",value) }
+    }
+    SLOT_UNDEF
+}
+priv fn nl_module_load(mut vm: Vm, m: Slot, file: Slot) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    if val_is_nullish(nd_get(mut vm,m,"filename")) { nd_set(mut vm,m,"filename",file) }
+    let suffix = nl_path(mut vm,"extname",[file])
+    let ext = nd_text(mut vm,suffix)
+    if ext == ".mjs" || ext == ".mts" || ext == ".cjs" || ext == ".cts" {
+        let text = nl_read(mut vm,file)
+        let _ = nl_run(mut vm,m,text,file,val_bool(ext == ".mjs" || ext == ".mts"))
+    } else {
+        let table = nl_field(mut vm,"handlers")
+        let handler = nd_get(mut vm,table,ext)
+        if val_is_nullish(handler) { handler = nd_get(mut vm,table,".js") }
+        let _ = nd_call(mut vm,handler,SLOT_UNDEF,[m,file])
+    }
+    let pending = nd_get(mut vm,m,"_pending")
+    if !vm.has_exception && !ops_truthy(vm,pending) { nd_set(mut vm,m,"loaded",SLOT_TRUE) }
+    SLOT_UNDEF
+}
+priv fn nl_standard(mut vm: Vm, name: Slot, parent: Slot, top: bool) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    let n = nd_text(mut vm,name)
+    if nl_builtin(n) { return nl_load_builtin(mut vm,n) }
+    if top {
+        let f = nl_field(mut vm,"Module")
+        return nd_invoke(mut vm,f,"_load",[name,SLOT_UNDEF])
+    }
+    let at = nl_parent(mut vm,parent,"[eval]")
+    let file = nl_resolve(mut vm,name,at,SLOT_FALSE,SLOT_UNDEF,0u64)
+    let m = nl_open(mut vm,file,parent)
+    nd_get(mut vm,m,"exports")
+}
+priv fn nl_parent(mut vm: Vm, parent: Slot, fallback: str) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    let file = nl_opt(mut vm,parent,"filename")
+    if val_is_nullish(file) { nl_cwd(mut vm,fallback) } else { file }
+}
+priv fn nl_require_from(mut vm: Vm, at: Slot, parent: Slot) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    let env = nd_obj(mut vm)
+    nd_set(mut vm,env,"at",at)
+    nd_set(mut vm,env,"parent",parent)
+    let req = nd_closure(mut vm,"require",6420u64,1u8,env)
+    let resolve = nd_closure(mut vm,"resolve",6421u64,2u8,env)
+    let paths = nd_closure(mut vm,"paths",6422u64,1u8,env)
+    nd_set(mut vm,resolve,"paths",paths)
+    nd_set(mut vm,req,"resolve",resolve)
+    let cache = nl_field(mut vm,"cache")
+    let handlers = nl_field(mut vm,"handlers")
+    nd_set(mut vm,req,"cache",cache)
+    nd_set(mut vm,req,"extensions",handlers)
+    nd_set(mut vm,req,"main",SLOT_UNDEF)
+    let esm = nd_closure(mut vm,"__esm",6423u64,1u8,env)
+    nd_hide(mut vm,req,"__esm",esm)
+    req
+}
+priv fn nl_paths(mut vm: Vm, opt: Slot) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    let paths = nl_opt(mut vm,opt,"paths")
+    if val_is_nullish(paths) { return SLOT_UNDEF }
+    let items: Vec<Slot> = bi_core_array_like(mut vm,paths) ?? []
+    let values: Vec<Slot> = []
+    for p in items {
+        let dir = nl_path(mut vm,"resolve",[p])
+        let arr = nl_lookup(mut vm,dir)
+        let list: Vec<Slot> = bi_core_array_like(mut vm,arr) ?? []
+        for item in list { values.push(item) }
+    }
+    nl_list(mut vm,move values)
+}
+priv fn nl_no_query(mut vm: Vm, n: str) -> Slot {
+    let cut = nl_find(n,0u64,"?")
+    nd_str(mut vm,n[0u64..cut].clone())
+}
+priv fn nl_request(mut vm: Vm, env: Slot, op: u64, name: Slot, opt: Slot) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    if op == 6420 {
+        if !nl_check(mut vm,"string",name,"id") { return SLOT_UNDEF }
+        if !ops_truthy(vm,name) { return nl_bad(mut vm,"id",name,"must be a non-empty string") }
+    }
+    if op == 6421 && !nl_check(mut vm,"string",name,"request") { return SLOT_UNDEF }
+    let n = nd_text(mut vm,name)
+    if nl_builtin(n) {
+        if op == 6421 { return name }
+        if op == 6422 { return SLOT_NULL }
+        let value = nl_load_builtin(mut vm,n)
+        if op == 6423 { return nl_namespace(mut vm,value,false) }
+        return value
+    }
+    let parent = nd_get(mut vm,env,"parent")
+    if op == 6420 {
+        let f = nl_field(mut vm,"Module")
+        let loader = nd_get(mut vm,f,"_load")
+        let standard = nl_field(mut vm,"standard")
+        if loader.raw != standard.raw { return nd_call(mut vm,loader,f,[name,parent]) }
+    }
+    let at = nd_get(mut vm,env,"at")
+    let from = if ops_is_callable(vm,at) { nd_call(mut vm,at,SLOT_UNDEF,[]) } else { at }
+    if op == 6422 {
+        let dir = nl_path(mut vm,"dirname",[from])
+        return nl_lookup(mut vm,dir)
+    }
+    let paths = if op == 6421 { nl_paths(mut vm,opt) } else { SLOT_UNDEF }
+    let target = if op == 6423 { nl_no_query(mut vm,n) } else { name }
+    let file = nl_resolve(mut vm,target,from,val_bool(op == 6423),paths,0u64)
+    if op == 6421 { return file }
+    let m = nl_open(mut vm,file,parent)
+    if op == 6423 {
+        let pending = nd_get(mut vm,m,"_pending")
+        let loaded = nd_get(mut vm,m,"loaded")
+        if ops_truthy(vm,pending) && !ops_truthy(vm,loaded) {
+            let label = nd_text(mut vm,file)
+            return nl_error(mut vm,"ERR_REQUIRE_ASYNC_MODULE","A module with top-level await can only be loaded with import(): ${label}")
+        }
+        return nl_exports(mut vm,m)
+    }
+    nd_get(mut vm,m,"exports")
+}
+

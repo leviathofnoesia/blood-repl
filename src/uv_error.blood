@@ -1,0 +1,180 @@
+namespace blood_repl
+
+// libuv error numbers, names and messages, and the mapping from Windows codes.
+
+priv fn uv_errors() -> str {
+    "E2BIG|-4093|argument list too long\nEACCES|-4092|permission denied\nEADDRINUSE|-4091|address already in use\nEADDRNOTAVAIL|-4090|address not available\nEAFNOSUPPORT|-4089|address family not supported\nEAGAIN|-4088|resource temporarily unavailable\nEAI_ADDRFAMILY|-3000|address family not supported\nEAI_AGAIN|-3001|temporary failure\nEAI_BADFLAGS|-3002|bad ai_flags value\nEAI_BADHINTS|-3013|invalid value for hints\nEAI_CANCELED|-3003|request canceled\nEAI_FAIL|-3004|permanent failure\nEAI_FAMILY|-3005|ai_family not supported\nEAI_MEMORY|-3006|out of memory\nEAI_NODATA|-3007|no address\nEAI_NONAME|-3008|unknown node or service\nEAI_OVERFLOW|-3009|argument buffer overflow\nEAI_PROTOCOL|-3014|resolved protocol is unknown\nEAI_SERVICE|-3010|service not available for socket type\nEAI_SOCKTYPE|-3011|socket type not supported\nEALREADY|-4084|connection already in progress\nEBADF|-4083|bad file descriptor\nEBUSY|-4082|resource busy or locked\nECANCELED|-4081|operation canceled\nECHARSET|-4080|invalid Unicode character\nECONNABORTED|-4079|software caused connection abort\nECONNREFUSED|-4078|connection refused\nECONNRESET|-4077|connection reset by peer\nEDESTADDRREQ|-4076|destination address required\nEEXIST|-4075|file already exists\nEFAULT|-4074|bad address in system call argument\nEFBIG|-4036|file too large\nEHOSTUNREACH|-4073|host is unreachable\nEINTR|-4072|interrupted system call\nEINVAL|-4071|invalid argument\nEIO|-4070|i/o error\nEISCONN|-4069|socket is already connected\nEISDIR|-4068|illegal operation on a directory\nELOOP|-4067|too many symbolic links encountered\nEMFILE|-4066|too many open files\nEMSGSIZE|-4065|message too long\nENAMETOOLONG|-4064|name too long\nENETDOWN|-4063|network is down\nENETUNREACH|-4062|network is unreachable\nENFILE|-4061|file table overflow\nENOBUFS|-4060|no buffer space available\nENODEV|-4059|no such device\nENOENT|-4058|no such file or directory\nENOMEM|-4057|not enough memory\nENONET|-4056|machine is not on the network\nENOPROTOOPT|-4035|protocol not available\nENOSPC|-4055|no space left on device\nENOSYS|-4054|function not implemented\nENOTCONN|-4053|socket is not connected\nENOTDIR|-4052|not a directory\nENOTEMPTY|-4051|directory not empty\nENOTSOCK|-4050|socket operation on non-socket\nENOTSUP|-4049|operation not supported on socket\nEOVERFLOW|-4026|value too large for defined data type\nEPERM|-4048|operation not permitted\nEPIPE|-4047|broken pipe\nEPROTO|-4046|protocol error\nEPROTONOSUPPORT|-4045|protocol not supported\nEPROTOTYPE|-4044|protocol wrong type for socket\nERANGE|-4034|result too large\nEROFS|-4043|read-only file system\nESHUTDOWN|-4042|cannot send after transport endpoint shutdown\nESPIPE|-4041|invalid seek\nESRCH|-4040|no such process\nETIMEDOUT|-4039|connection timed out\nETXTBSY|-4038|text file is busy\nEXDEV|-4037|cross-device link not permitted\nUNKNOWN|-4094|unknown error\nEOF|-4095|end of file\nENXIO|-4033|no such device or address\nEMLINK|-4032|too many links\nEHOSTDOWN|-4031|host is down\nEREMOTEIO|-4030|remote I/O error\nENOTTY|-4029|inappropriate ioctl for device\nEFTYPE|-4028|inappropriate file type or format\nEILSEQ|-4027|illegal byte sequence\nESOCKTNOSUPPORT|-4025|socket type not supported\nENODATA|-4024|no data available\nEUNATCH|-4023|protocol driver not attached\nENOEXEC|-4022|exec format error"
+}
+priv fn error_line(code: i32) -> str {
+    let key = "|$code|"
+    for line in uv_errors().split("\n") { if line.contains(key) { return line.clone() } }
+    ""
+}
+/// The symbolic name of a libuv error, or its Unix-style fallback text.
+priv fn error_name(code: i32) -> str {
+    let line = error_line(code)
+    for part in line.split("|") { if line.len() > 0 { return part.clone() } }
+    "Unknown system error $code"
+}
+priv fn error_text(code: i32) -> str {
+    let line = error_line(code)
+    if line.len() == 0 { return "Unknown system error $code" }
+    let out = ""
+    for part in line.split("|") { out = part.clone() }
+    out
+}
+/// Constant strings handed to C live as long as the process. One copy is kept per text.
+priv fn forever(text: str) -> u64 needs { std.Unsafe, Win } {
+    let g = process_state()
+    let size = text.len()
+    let at = load64(g + G_STRINGS)
+    while at != 0 {
+        if c_len(at + 8u64) == size && text_at(at + 8u64,size) == text { return at + 8u64 }
+        at = load64(at)
+    }
+    at = alloc(size + 9u64)
+    if at == 0 { return 0 }
+    if size > 0 { let _ = Win.copy_in(at + 8u64,std.bytes.of_str(text),size) }
+    store64(at,load64(g + G_STRINGS))
+    store64(g + G_STRINGS,at)
+    at + 8u64
+}
+/// Copies text into a caller buffer of fixed size and always terminates it.
+priv fn text_into(text: str, out: u64, cap: u64) needs { std.Unsafe, Win } {
+    if cap == 0 { return }
+    let n = if text.len() < cap { text.len() } else { cap - 1u64 }
+    if n > 0 { let _ = Win.copy_in(out,std.bytes.of_str(text),n) }
+    store8(out + n,0u8)
+}
+/// The libuv convention for sized strings: ENOBUFS with the needed size, or the length without NUL.
+priv fn sized_text(text: str, out: u64, size: u64) -> i32 needs { std.Unsafe, Win } {
+    if out == 0 || size == 0 || load64(size) == 0 { return -4071 }
+    if text.len() >= load64(size) { store64(size,text.len() + 1u64)
+return -4060 }
+    text_into(text,out,load64(size))
+    store64(size,text.len())
+    0
+}
+
+/// Maps a Win32 or Winsock error to a libuv error.
+priv fn sys_error(code: u32) -> i32 {
+    if code == 0 { return 0 }
+    match code {
+        1 => -4068,
+        2 | 3 | 15 | 123 | 126 | 161 | 203 | 267 | 4392 | 11001 | 11004 => -4058,
+        4 | 10024 => -4066,
+        5 | 1314 => -4048,
+        6 | 1004 => -4083,
+        8 | 14 => -4057,
+        13 | 87 | 122 | 1464 | 10022 | 10046 => -4071,
+        17 => -4037,
+        19 => -4043,
+        23 | 31 | 110 | 156 | 205 | 1101 | 1102 | 1103 | 1104 | 1106 | 1111 | 1117 | 1129 | 1165 | 1166 | 1393 => -4070,
+        32 | 33 | 231 => -4082,
+        39 | 82 | 112 | 277 | 1100 => -4055,
+        50 => -4049,
+        64 | 10054 => -4077,
+        80 | 183 => -4075,
+        109 => -4095,
+        111 | 206 => -4064,
+        121 | 10060 => -4039,
+        145 => -4051,
+        193 => -4028,
+        208 => -4093,
+        230 | 233 | 10058 => -4047,
+        232 | 10035 => -4088,
+        740 | 1920 | 10013 => -4092,
+        995 | 10004 => -4081,
+        998 | 10014 => -4074,
+        1113 => -4080,
+        1225 | 10061 => -4078,
+        1227 | 10048 => -4091,
+        1231 | 10051 => -4062,
+        1232 | 10065 => -4073,
+        1236 | 10053 => -4079,
+        1921 => -4067,
+        2250 | 10057 => -4053,
+        10037 => -4084,
+        10038 => -4050,
+        10040 => -4065,
+        10043 => -4045,
+        10044 => -4025,
+        10047 => -4089,
+        10049 => -4090,
+        10055 => -4060,
+        10056 => -4069,
+        _ => -4094,
+    }
+}
+priv fn last_status() -> i32 needs { Win } { sys_error(Win.last_error()) }
+priv fn sock_status() -> i32 needs { Sock } { sys_error(Sock.wsa_error().to_u32()) }
+
+@export("uv_translate_sys_error") pub fn uv_translate_sys_error(code: i32) -> i32 { provide { std.Unsafe } { provide { Win, Uv, Sock } {
+if code <= 0 { code } else { sys_error(code.to_u32()) }
+} } }
+@export("uv_strerror") pub fn uv_strerror(code: i32) -> u64 { provide { std.Unsafe } { provide { Win, Uv, Sock } {
+forever(error_text(code))
+} } }
+@export("uv_err_name") pub fn uv_err_name(code: i32) -> u64 { provide { std.Unsafe } { provide { Win, Uv, Sock } {
+forever(error_name(code))
+} } }
+@export("uv_strerror_r") pub fn uv_strerror_r(code: i32, out: u64, size: u64) -> u64 { provide { std.Unsafe } { provide { Win, Uv, Sock } {
+text_into(error_text(code),out,size)
+out
+} } }
+@export("uv_err_name_r") pub fn uv_err_name_r(code: i32, out: u64, size: u64) -> u64 { provide { std.Unsafe } { provide { Win, Uv, Sock } {
+text_into(error_name(code),out,size)
+out
+} } }
+@export("uv_version") pub fn uv_version() -> u32 { provide { std.Unsafe } { provide { Win, Uv, Sock } {
+78849u32
+} } }
+@export("uv_version_string") pub fn uv_version_string() -> u64 { provide { std.Unsafe } { provide { Win, Uv, Sock } {
+forever("1.52.1")
+} } }
+
+priv fn type_name(kind: i32) -> str {
+    let names = ["","async","check","fs_event","fs_poll","handle","idle","pipe","poll","prepare","process","stream","tcp","timer","tty","udp","signal","file"]
+    if kind > 0 && kind.to_u64() < names.len() { names[kind.to_u64()].clone() } else { "" }
+}
+priv fn req_name(kind: i32) -> str {
+    let names = ["","req","connect","write","shutdown","udp_send","fs","work","getaddrinfo","getnameinfo","random"]
+    if kind > 0 && kind.to_u64() < names.len() { names[kind.to_u64()].clone() } else { "" }
+}
+@export("uv_handle_type_name") pub fn uv_handle_type_name(kind: i32) -> u64 { provide { std.Unsafe } { provide { Win, Uv, Sock } {
+let n = type_name(kind)
+if n.len() == 0 { 0u64 } else { forever(n) }
+} } }
+@export("uv_req_type_name") pub fn uv_req_type_name(kind: i32) -> u64 { provide { std.Unsafe } { provide { Win, Uv, Sock } {
+let n = req_name(kind)
+if n.len() == 0 { 0u64 } else { forever(n) }
+} } }
+@export("uv_handle_size") pub fn uv_handle_size(kind: i32) -> u64 { provide { std.Unsafe } { provide { Win, Uv, Sock } {
+let sizes: Vec<u64> = [0u64,224u64,120u64,272u64,104u64,96u64,120u64,576u64,416u64,120u64,264u64,272u64,320u64,160u64,344u64,424u64,264u64]
+if kind > 0 && kind.to_u64() < sizes.len() { sizes[kind.to_u64()] } else { 0xffffffffffffffffu64 }
+} } }
+@export("uv_req_size") pub fn uv_req_size(kind: i32) -> u64 { provide { std.Unsafe } { provide { Win, Uv, Sock } {
+let sizes: Vec<u64> = [0u64,112u64,128u64,176u64,128u64,128u64,456u64,176u64,216u64,1368u64,192u64]
+if kind > 0 && kind.to_u64() < sizes.len() { sizes[kind.to_u64()] } else { 0xffffffffffffffffu64 }
+} } }
+@export("uv_handle_get_type") pub fn uv_handle_get_type(h: u64) -> i32 { provide { std.Unsafe } { provide { Win, Uv, Sock } {
+loadi(h + U_TYPE)
+} } }
+@export("uv_handle_get_data") pub fn uv_handle_get_data(h: u64) -> u64 { provide { std.Unsafe } { provide { Win, Uv, Sock } {
+load64(h)
+} } }
+@export("uv_handle_get_loop") pub fn uv_handle_get_loop(h: u64) -> u64 { provide { std.Unsafe } { provide { Win, Uv, Sock } {
+load64(h + U_LOOP)
+} } }
+@export("uv_handle_set_data") pub fn uv_handle_set_data(h: u64, data: u64) { provide { std.Unsafe } { provide { Win, Uv, Sock } {
+store64(h,data)
+} } }
+@export("uv_req_get_data") pub fn uv_req_get_data(req: u64) -> u64 { provide { std.Unsafe } { provide { Win, Uv, Sock } {
+load64(req)
+} } }
+@export("uv_req_set_data") pub fn uv_req_set_data(req: u64, data: u64) { provide { std.Unsafe } { provide { Win, Uv, Sock } {
+store64(req,data)
+} } }
+@export("uv_req_get_type") pub fn uv_req_get_type(req: u64) -> i32 { provide { std.Unsafe } { provide { Win, Uv, Sock } {
+loadi(req + 8u64)
+} } }

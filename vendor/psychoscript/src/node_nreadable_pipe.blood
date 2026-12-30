@@ -1,0 +1,212 @@
+namespace ps
+
+priv fn nr_link(mut vm: Vm, src: Slot, dest: Slot, first: u64, keys: Vec<str>) -> Slot {
+    let ctx = nd_obj(mut vm)
+    nd_set(mut vm,ctx,"src",src)
+    nd_set(mut vm,ctx,"dest",dest)
+    for i in 0u64..keys.len() {
+        let f = nd_closure(mut vm,keys[i],first+i,2u8,ctx)
+        nd_set(mut vm,ctx,keys[i],f)
+    }
+    ctx
+}
+
+priv fn nr_bind(mut vm: Vm, ctx: Slot, target: Slot, method: str, event: str, key: str) needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    let handler = nd_get(mut vm,ctx,key)
+    let _ = nr_event(mut vm,target,method,event,[handler])
+}
+
+priv fn nr_legacy_pipe(mut vm: Vm, src: Slot, dest: Slot, opts: Slot) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    let ctx = nr_link(mut vm,src,dest,4960u64,["data","drain","end","close","error","clean"])
+    nr_bind(mut vm,ctx,src,"on","data","data")
+    nr_bind(mut vm,ctx,dest,"on","drain","drain")
+    if !nr_flag(mut vm,dest,"_isStdio") && nevt_option(mut vm,opts,"end").raw != SLOT_FALSE.raw {
+        nr_bind(mut vm,ctx,src,"on","end","end")
+        nr_bind(mut vm,ctx,src,"on","close","close")
+    }
+    for target in [src,dest] { nr_bind(mut vm,ctx,target,"prependListener","error","error") }
+    nr_bind(mut vm,ctx,src,"on","end","clean")
+    for target in [src,dest] { nr_bind(mut vm,ctx,target,"on","close","clean") }
+    let _ = nr_event(mut vm,dest,"emit","pipe",[src])
+    dest
+}
+
+priv fn nr_legacy_action(mut vm: Vm, op: u64, ctx: Slot, src: Slot, dest: Slot, target: Slot, a: Slot) needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    if op == 4960 {
+        if nr_flag(mut vm,dest,"writable") && nd_invoke(mut vm,dest,"write",[a]).raw == SLOT_FALSE.raw && nr_flag(mut vm,src,"pause") {
+            let _ = nd_invoke(mut vm,src,"pause",[])
+        }
+    } else if op == 4961 {
+        if nr_flag(mut vm,src,"readable") && nr_flag(mut vm,src,"resume") { let _ = nd_invoke(mut vm,src,"resume",[]) }
+    } else if op == 4962 || op == 4963 {
+        if !nr_flag(mut vm,ctx,"done") {
+            nd_set(mut vm,ctx,"done",SLOT_TRUE)
+            if op == 4962 { let _ = nd_invoke(mut vm,dest,"end",[]) }
+            else if nevt_has(mut vm,dest,"destroy") { let _ = nd_invoke(mut vm,dest,"destroy",[]) }
+        }
+    } else {
+        for key in ["data","end","close","error"] { nr_bind(mut vm,ctx,src,"removeListener",key,key) }
+        for key in ["drain","error"] { nr_bind(mut vm,ctx,dest,"removeListener",key,key) }
+        nr_bind(mut vm,ctx,src,"removeListener","end","clean")
+        for obj in [src,dest] { nr_bind(mut vm,ctx,obj,"removeListener","close","clean") }
+        if op == 4964 && !nr_count(mut vm,target,"error") { let _ = nr_event(mut vm,target,"emit","error",[a]) }
+    }
+}
+
+priv fn nr_pipe(mut vm: Vm, src: Slot, s: Slot, dest: Slot, opts: Slot) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    let pipes = nd_get(mut vm,s,"pipes")
+    if nr_num(mut vm,pipes,"length") == 1.0 && !nr_flag(mut vm,s,"multiAwaitDrain") {
+        nd_set(mut vm,s,"multiAwaitDrain",SLOT_TRUE)
+        let pending = nd_get(mut vm,s,"awaitDrain")
+        let ctor = nd_global(mut vm,"Set")
+        let wait = nd_new(mut vm,ctor,[])
+        if ops_truthy(vm,pending) { let _ = nd_invoke(mut vm,wait,"add",[pending]) }
+        nd_set(mut vm,s,"awaitDrain",wait)
+    }
+    let _ = nd_invoke(mut vm,pipes,"push",[dest])
+    let ctx = nr_link(mut vm,src,dest,4970u64,["unpipe","end","drain","data","error","close","finish","detach"])
+    let end = nevt_option(mut vm,opts,"end").raw != SLOT_FALSE.raw && !nr_flag(mut vm,dest,"_isStdio")
+    if nr_flag(mut vm,s,"endEmitted") { nr_tick(mut vm,ctx,if end { 4971u64 } else { 4977u64 }) }
+    else { nr_bind(mut vm,ctx,src,"once","end",if end { "end" } else { "detach" }) }
+    nr_bind(mut vm,ctx,dest,"on","unpipe","unpipe")
+    nr_bind(mut vm,ctx,src,"on","data","data")
+    nr_bind(mut vm,ctx,dest,"prependListener","error","error")
+    for key in ["close","finish"] { nr_bind(mut vm,ctx,dest,"once",key,key) }
+    let _ = nr_event(mut vm,dest,"emit","pipe",[src])
+    if nd_get(mut vm,dest,"writableNeedDrain").raw == SLOT_TRUE.raw { nr_backpressure(mut vm,ctx,src,dest,s) }
+    else if !nr_flag(mut vm,s,"flowing") { let _ = nd_invoke(mut vm,src,"resume",[]) }
+    dest
+}
+
+priv fn nr_unpipe(mut vm: Vm, src: Slot, s: Slot, dest: Slot) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    let pipes = nd_get(mut vm,s,"pipes")
+    if !nr_flag(mut vm,pipes,"length") { return src }
+    let targets: Vec<Slot> = []
+    if !ops_truthy(vm,dest) {
+        targets = nevt_items(vm,pipes)
+        let empty = nevt_array(mut vm,[])
+        nd_set(mut vm,s,"pipes",empty)
+        let _ = nd_invoke(mut vm,src,"pause",[])
+    } else {
+        let index = nd_invoke(mut vm,pipes,"indexOf",[dest])
+        if !val_is_num(index) || val_as_num(index) < 0.0 { return src }
+        let _ = nd_invoke(mut vm,pipes,"splice",[index,val_num(1.0)])
+        if !nr_flag(mut vm,pipes,"length") { let _ = nd_invoke(mut vm,src,"pause",[]) }
+        targets.push(dest)
+    }
+    for target in targets {
+        let info = nd_obj(mut vm)
+        nd_set(mut vm,info,"hasUnpiped",SLOT_FALSE)
+        let _ = nr_event(mut vm,target,"emit","unpipe",[src,info])
+    }
+    src
+}
+
+priv fn nr_backpressure(mut vm: Vm, ctx: Slot, src: Slot, dest: Slot, s: Slot) needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    if !nr_flag(mut vm,ctx,"cleaned") {
+        let pipes = nd_get(mut vm,s,"pipes")
+        let n = nr_num(mut vm,pipes,"length")
+        if n == 1.0 && nd_get(mut vm,pipes,"0").raw == dest.raw {
+            nd_set(mut vm,s,"awaitDrain",dest)
+            nd_set(mut vm,s,"multiAwaitDrain",SLOT_FALSE)
+        } else if n > 1.0 && nd_invoke(mut vm,pipes,"includes",[dest]).raw == SLOT_TRUE.raw {
+            let wait = nd_get(mut vm,s,"awaitDrain")
+            let _ = nd_invoke(mut vm,wait,"add",[dest])
+        }
+        let _ = nd_invoke(mut vm,src,"pause",[])
+    }
+    if !nr_flag(mut vm,ctx,"draining") {
+        nd_set(mut vm,ctx,"draining",SLOT_TRUE)
+        nr_bind(mut vm,ctx,dest,"on","drain","drain")
+    }
+}
+
+priv fn nr_drain(mut vm: Vm, src: Slot, dest: Slot, s: Slot) needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    let wait = nd_get(mut vm,s,"awaitDrain")
+    if wait.raw == dest.raw { nd_set(mut vm,s,"awaitDrain",SLOT_NULL) }
+    else if nr_flag(mut vm,s,"multiAwaitDrain") { let _ = nd_invoke(mut vm,wait,"delete",[dest]) }
+    let pending = nd_get(mut vm,s,"awaitDrain")
+    if (!ops_truthy(vm,pending) || nd_get(mut vm,pending,"size").raw == val_num(0.0).raw) && nr_count(mut vm,src,"data") {
+        let _ = nd_invoke(mut vm,src,"resume",[])
+    }
+}
+
+priv fn nr_pipe_action(mut vm: Vm, op: u64, ctx: Slot, receiver: Slot, a: Slot, b: Slot) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    let src = nd_get(mut vm,ctx,"src")
+    let dest = nd_get(mut vm,ctx,"dest")
+    if op < 4970 {
+        nr_legacy_action(mut vm,op,ctx,src,dest,receiver,a)
+        return SLOT_UNDEF
+    }
+    if op >= 4980 { return nr_wrap_action(mut vm,op,ctx,src,dest,a) }
+    let s = nd_get(mut vm,src,"_readableState")
+    if op == 4970 {
+        if a.raw != src.raw || nevt_option(mut vm,b,"hasUnpiped").raw != SLOT_FALSE.raw { return SLOT_UNDEF }
+        nd_set(mut vm,b,"hasUnpiped",SLOT_TRUE)
+        let draining = nr_flag(mut vm,ctx,"draining")
+        for key in ["close","finish","drain","error","unpipe"] {
+            if key != "drain" || draining { nr_bind(mut vm,ctx,dest,"removeListener",key,key) }
+        }
+        for key in ["end","detach"] { nr_bind(mut vm,ctx,src,"removeListener","end",key) }
+        nr_bind(mut vm,ctx,src,"removeListener","data","data")
+        nd_set(mut vm,ctx,"cleaned",SLOT_TRUE)
+        let w = nd_get(mut vm,dest,"_writableState")
+        if draining && nr_flag(mut vm,s,"awaitDrain") && (!ops_truthy(vm,w) || nr_flag(mut vm,w,"needDrain")) { nr_drain(mut vm,src,dest,s) }
+    } else if op == 4971 { let _ = nd_invoke(mut vm,dest,"end",[]) }
+    else if op == 4972 { nr_drain(mut vm,src,dest,s) }
+    else if op == 4973 {
+        if nd_invoke(mut vm,dest,"write",[a]).raw == SLOT_FALSE.raw { nr_backpressure(mut vm,ctx,src,dest,s) }
+    } else {
+        if op == 4975 { nr_bind(mut vm,ctx,dest,"removeListener","finish","finish") }
+        if op == 4976 { nr_bind(mut vm,ctx,dest,"removeListener","close","close") }
+        let _ = nd_invoke(mut vm,src,"unpipe",[dest])
+        if op == 4974 {
+            nr_bind(mut vm,ctx,dest,"removeListener","error","error")
+            if !nr_count(mut vm,dest,"error") {
+                let w = nd_get(mut vm,dest,"_writableState")
+                if !ops_truthy(vm,w) { w = nd_get(mut vm,dest,"_readableState") }
+                if ops_truthy(vm,w) && !nr_flag(mut vm,w,"errorEmitted") { nr_error(mut vm,dest,a) }
+                else { let _ = nr_event(mut vm,dest,"emit","error",[a]) }
+            }
+        }
+    }
+    SLOT_UNDEF
+}
+
+priv fn nr_wrap(mut vm: Vm, stream: Slot, old: Slot) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    let ctx = nr_link(mut vm,old,stream,4980u64,["data","end","error","close","destroy","read"])
+    for key in ["data","end","error","close","destroy"] { nr_bind(mut vm,ctx,old,"on",key,key) }
+    let read = nd_get(mut vm,ctx,"read")
+    nd_set(mut vm,stream,"_read",read)
+    let object = nd_global(mut vm,"Object")
+    let keys = nd_invoke(mut vm,object,"keys",[old])
+    for key in nevt_items(vm,keys) {
+        if val_is_undef(nevt_get(mut vm,stream,key)) {
+            let f = nevt_get(mut vm,old,key)
+            if ops_is_callable(vm,f) {
+                let bound = nd_invoke(mut vm,f,"bind",[old])
+                nevt_set(mut vm,stream,key,bound)
+            }
+        }
+    }
+    stream
+}
+
+priv fn nr_wrap_action(mut vm: Vm, op: u64, ctx: Slot, old: Slot, stream: Slot, a: Slot) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    if op == 4980 {
+        let ok = nd_invoke(mut vm,stream,"push",[a])
+        if !ops_truthy(vm,ok) && nr_flag(mut vm,old,"pause") {
+            nd_set(mut vm,ctx,"paused",SLOT_TRUE)
+            let _ = nd_invoke(mut vm,old,"pause",[])
+        }
+    } else if op == 4981 { return nd_invoke(mut vm,stream,"push",[SLOT_NULL]) }
+    else if op == 4982 { nr_error(mut vm,stream,a) }
+    else if op == 4985 {
+        if nr_flag(mut vm,ctx,"paused") && nr_flag(mut vm,old,"resume") {
+            nd_set(mut vm,ctx,"paused",SLOT_FALSE)
+            let _ = nd_invoke(mut vm,old,"resume",[])
+        }
+    } else { return nd_invoke(mut vm,stream,"destroy",[]) }
+    SLOT_UNDEF
+}
+

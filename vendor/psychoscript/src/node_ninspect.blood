@@ -1,0 +1,125 @@
+namespace ps
+
+priv const NI_OPTIONS: [str; 12] = [
+    "showHidden","depth","colors","customInspect","showProxy","maxArrayLength",
+    "maxStringLength","breakLength","compact","sorted","getters","numericSeparator"
+]
+priv const NI_ALIAS: [str; 12] = [
+    "grey","bgGrey","blackBright","bgBlackBright","faint","crossedout",
+    "strikeThrough","crossedOut","conceal","swapColors","swapcolors","doubleUnderline"
+]
+priv const NI_COLOR: [str; 12] = [
+    "gray","bgGray","gray","bgGray","dim","strikethrough",
+    "strikethrough","strikethrough","hidden","inverse","inverse","doubleunderline"
+]
+
+priv fn ni_defaults(mut vm: Vm) -> Slot {
+    let out = nd_obj(mut vm)
+    let values = [SLOT_FALSE,val_num(2.0),SLOT_FALSE,SLOT_TRUE,SLOT_FALSE,val_num(100.0),
+        val_num(10000.0),val_num(128.0),val_num(3.0),SLOT_FALSE,SLOT_FALSE,SLOT_FALSE]
+    for i in 0u64..NI_OPTIONS.len() { nd_set(mut vm,out,NI_OPTIONS[i],values[i]) }
+    out
+}
+
+priv fn ni_colors(mut vm: Vm) -> Slot {
+    let out = nd_obj(mut vm)
+    let names = ["reset","bold","dim","italic","underline","blink","inverse","hidden","strikethrough",
+        "doubleunderline","black","red","green","yellow","blue","magenta","cyan","white",
+        "bgBlack","bgRed","bgGreen","bgYellow","bgBlue","bgMagenta","bgCyan","bgWhite",
+        "framed","overlined","gray","redBright","greenBright","yellowBright","blueBright",
+        "magentaBright","cyanBright","whiteBright","bgGray","bgRedBright","bgGreenBright",
+        "bgYellowBright","bgBlueBright","bgMagentaBright","bgCyanBright","bgWhiteBright"]
+    let start = [0u64,1u64,2u64,3u64,4u64,5u64,7u64,8u64,9u64,21u64,30u64,31u64,32u64,33u64,
+        34u64,35u64,36u64,37u64,40u64,41u64,42u64,43u64,44u64,45u64,46u64,47u64,51u64,53u64,
+        90u64,91u64,92u64,93u64,94u64,95u64,96u64,97u64,100u64,101u64,102u64,103u64,104u64,105u64,106u64,107u64]
+    let stop = [0u64,22u64,22u64,23u64,24u64,25u64,27u64,28u64,29u64,24u64]
+    for i in 0u64..names.len() {
+        let end = if i < 10 { stop[i] } else if i == 26 { 54u64 } else if i == 27 { 55u64 }
+            else if (i >= 18 && i < 26) || i >= 36 { 49u64 } else { 39u64 }
+        let pair = bi_core_new_array(mut vm)
+        bi_core_array_push(mut vm,pair,val_num(start[i].to_f64()))
+        bi_core_array_push(mut vm,pair,val_num(end.to_f64()))
+        nd_set(mut vm,out,names[i],val_obj(pair))
+    }
+    for i in 0u64..NI_ALIAS.len() {
+        bi_core_getter(mut vm,val_as_id(out),NI_ALIAS[i],BI_GLOBAL_FN,5720i64+i.to_i64(),BI_GLOBAL_FN,5740i64+i.to_i64())
+    }
+    out
+}
+
+priv fn ninspect_module(mut vm: Vm, _name: str) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    let state = nd_obj(mut vm)
+    let internals = vm.hooks[4u64]
+    nd_hide(mut vm,internals,"inspectState",state)
+    let native = ni_native_protos(mut vm)
+    nd_set(mut vm,state,"native",native)
+    let out = nd_obj(mut vm)
+    let inspect = nd_func(mut vm,"inspect",5700u64,2u8)
+    nd_set(mut vm,state,"inspect",inspect)
+    let defaults = ni_defaults(mut vm)
+    nd_set(mut vm,state,"defaults",defaults)
+    let object = nd_global(mut vm,"Object")
+    let descriptor = nd_obj(mut vm)
+    nd_method(mut vm,descriptor,"get",5704u64,0u8)
+    nd_method(mut vm,descriptor,"set",5705u64,1u8)
+    nd_set(mut vm,descriptor,"enumerable",SLOT_TRUE)
+    let key = nd_str(mut vm,"defaultOptions")
+    let _def = nd_invoke(mut vm,object,"defineProperty",[inspect,key,descriptor])
+    let symbol = nd_global(mut vm,"Symbol")
+    let symname = nd_str(mut vm,"nodejs.util.inspect.custom")
+    let custom = nd_invoke(mut vm,symbol,"for",[symname])
+    let colors = ni_colors(mut vm)
+    let styles = nd_obj(mut vm)
+    let kinds = ["special","number","bigint","boolean","undefined","null","string","symbol","date","regexp","module"]
+    let names = ["cyan","yellow","yellow","yellow","grey","bold","green","green","magenta","red","underline"]
+    for i in 0u64..names.len() {
+        let color = nd_str(mut vm,names[i])
+        nd_set(mut vm,styles,kinds[i],color)
+    }
+    for obj in [inspect,state] {
+        nd_set(mut vm,obj,"custom",custom)
+        nd_set(mut vm,obj,"colors",colors)
+        nd_set(mut vm,obj,"styles",styles)
+    }
+    let repl = ni_defaults(mut vm)
+    nd_set(mut vm,inspect,"replDefaults",repl)
+    nd_method(mut vm,state,"plain",5706u64,1u8)
+    nd_method(mut vm,state,"paint",5707u64,2u8)
+    nd_set(mut vm,out,"inspect",inspect)
+    nd_method(mut vm,out,"format",5701u64,0u8)
+    nd_method(mut vm,out,"formatWithOptions",5702u64,1u8)
+    nd_method(mut vm,out,"strip",5703u64,1u8)
+    out
+}
+
+priv fn ninspect_call(mut vm: Vm, op: u64, receiver: Slot, args: Vec<Slot>, _ctor: bool) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    let first = bi_core_arg(args,0u64)
+    if op >= 5740 && op < 5752 {
+        let key = str_intern(mut vm.strs,NI_COLOR[op-5740u64])
+        let _put = ops_set_prop(mut vm,receiver,key,false,first)
+        return SLOT_UNDEF
+    }
+    if op >= 5720 && op < 5732 { return nd_get(mut vm,receiver,NI_COLOR[op-5720u64]) }
+    if op == 5706 { return first }
+    let state = nd_internal(mut vm,"inspectState")
+    if op == 5704 || op == 5705 {
+        let current = nd_get(mut vm,state,"defaults")
+        if op == 5704 { return current }
+        let need = nd_internal(mut vm,"need")
+        let label = nd_str(mut vm,"options")
+        let _valid = nd_invoke(mut vm,need,"object",[first,label])
+        let object = nd_global(mut vm,"Object")
+        let _set = nd_invoke(mut vm,object,"assign",[current,first])
+        return SLOT_UNDEF
+    }
+    if op == 5707 {
+        let text = nd_text(mut vm,first)
+        let kind = nd_text(mut vm,bi_core_arg(args,1u64))
+        let painted = ni_paint(mut vm,state,text,kind)
+        return nd_str(mut vm,painted)
+    }
+    if op == 5703 { return ni_strip(mut vm,state,first) }
+    if op == 5701 || op == 5702 { return ni_format(mut vm,state,args,op == 5702) }
+    let rendered = ni_inspect(mut vm,state,args)
+    nd_str(mut vm,rendered)
+}

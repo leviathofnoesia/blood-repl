@@ -1,0 +1,12 @@
+/dist/
+/target/
+/.blood/
+*.exe
+*.pdb
+*.obj
+*.lib
+*.exp
+*.ilk
+*.log
+.env
+.env.*

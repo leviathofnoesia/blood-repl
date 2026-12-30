@@ -1,0 +1,181 @@
+namespace ps
+
+priv fn nps_string(mut vm: Vm, obj: Slot, key: str, text: str) {
+    let value = nd_str(mut vm,text)
+    nd_set(mut vm,obj,key,value)
+}
+
+priv fn nps_member(mut vm: Vm, target: Slot, key: str, op: u64, arity: u8, context: Slot) {
+    let f = nd_closure(mut vm,key,op,arity,context)
+    nd_set(mut vm,target,key,f)
+}
+
+priv fn nps_accessor(mut vm: Vm, target: Slot, name: str, get: u64, set: u64, context: Slot) {
+    let getter = nd_closure(mut vm,name,get,0u8,context)
+    let setter = if set == 0 { SLOT_UNDEF } else { nd_closure(mut vm,name,set,1u8,context) }
+    let pair = heap_alloc_accessor(mut vm.heap,getter,setter)
+    let key = str_intern(mut vm.strs,name)
+    obj_define_prop(mut vm.heap,val_as_id(target),key,false,Slot { raw: pair.to_u64() },PROP_ACCESSOR | PROP_ENUM)
+}
+
+priv fn nps_config(mut vm: Vm, p: Slot) needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    let obj = nd_global(mut vm,"Object")
+    let versions = nd_obj(mut vm)
+    for field in [("node","26.13.1"),("modules","147"),("napi","10"),("uv","1.52.1"),("blood","0.0.27"),("psychoscript","1")] {
+        nps_string(mut vm,versions,field.0,field.1)
+    }
+    let _ = nd_invoke(mut vm,obj,"freeze",[versions])
+    nd_set(mut vm,p,"versions",versions)
+    let release = nd_obj(mut vm)
+    nps_string(mut vm,release,"name","node")
+    nps_string(mut vm,release,"lts","Lithium")
+    nd_set(mut vm,p,"release",release)
+    let config = nd_obj(mut vm)
+    let defaults = nd_obj(mut vm)
+    let variables = nd_obj(mut vm)
+    nps_string(mut vm,variables,"napi_build_version","10")
+    nd_set(mut vm,variables,"node_shared",SLOT_FALSE)
+    nd_set(mut vm,config,"target_defaults",defaults)
+    nd_set(mut vm,config,"variables",variables)
+    let _ = nd_invoke(mut vm,obj,"freeze",[config])
+    nd_set(mut vm,p,"config",config)
+    let features = nd_obj(mut vm)
+    for key in ["inspector","debug","tls_ocsp","openssl_is_boringssl","dtls","quic","typescript"] {
+        nd_set(mut vm,features,key,SLOT_FALSE)
+    }
+    for key in ["uv","ipv6","tls_alpn","tls_sni","tls","cached_builtins","require_module"] {
+        nd_set(mut vm,features,key,SLOT_TRUE)
+    }
+    let _ = nd_invoke(mut vm,obj,"freeze",[features])
+    nd_set(mut vm,p,"features",features)
+    let ctor = nd_global(mut vm,"Set")
+    let flags = nd_new(mut vm,ctor,[])
+    nd_set(mut vm,p,"allowedNodeEnvironmentFlags",flags)
+}
+
+priv fn nps_metadata(mut vm: Vm, p: Slot, ctx: Slot) needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    let info = nd_host(mut vm,"os.process",[])
+    let pid = bi_arr_get(mut vm,info,0)
+    let parent = bi_arr_get(mut vm,info,1)
+    let exec = bi_arr_get(mut vm,info,2)
+    nd_set(mut vm,p,"pid",pid)
+    nd_set(mut vm,ctx,"ppid",parent)
+    nd_set(mut vm,p,"execPath",exec)
+    let argv = as_array(mut vm,[exec])
+    nd_set(mut vm,p,"argv",argv)
+    let evaluated = nd_get(mut vm,vm.hooks[4u64],"evalSource")
+    if val_is_str(evaluated) { nd_set(mut vm,p,"_eval",evaluated) }
+    let preloads = nl_list(mut vm,[])
+    nd_set(mut vm,p,"_preload_modules",preloads)
+    nd_method(mut vm,p,"_getActiveHandles",3269,0)
+    nd_method(mut vm,p,"_getActiveRequests",3270,0)
+    for key in ["execArgv","moduleLoadList"] {
+        let empty = as_array(mut vm,[])
+        nd_set(mut vm,p,key,empty)
+    }
+    nps_string(mut vm,p,"argv0","blood-repl")
+    nps_string(mut vm,p,"version","v26.13.1")
+    nps_string(mut vm,p,"arch","x64")
+    nps_string(mut vm,p,"platform","win32")
+    nd_set(mut vm,p,"domain",SLOT_NULL)
+    nd_set(mut vm,p,"_exiting",SLOT_FALSE)
+    nd_set(mut vm,p,"exitCode",SLOT_UNDEF)
+    nd_set(mut vm,p,"debugPort",val_u32(9229))
+    let tag = nd_str(mut vm,"process")
+    bi_core_def_sym(mut vm,val_as_id(p),SYM_TO_STRING_TAG,tag,0u8)
+    nps_config(mut vm,p)
+    let report = nd_obj(mut vm)
+    for key in ["compact","excludeNetwork","reportOnFatalError","reportOnSignal","reportOnUncaughtException"] {
+        nd_set(mut vm,report,key,SLOT_FALSE)
+    }
+    nps_string(mut vm,report,"directory","")
+    nps_string(mut vm,report,"filename","")
+    nps_string(mut vm,report,"signal","SIGUSR2")
+    nps_member(mut vm,report,"getReport",3210,0,ctx)
+    nps_member(mut vm,report,"writeReport",3211,0,ctx)
+    nd_set(mut vm,p,"report",report)
+}
+
+// Private session state lives in the native closures, independent of replaceable process properties.
+priv fn nprocess_module(mut vm: Vm, _name: str) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    let events = nd_load(mut vm,"events")
+    let p = nd_new(mut vm,events,[])
+    if !val_is_obj(p) || vm.has_exception || vm.has_fatal { return SLOT_UNDEF }
+    let proto = nd_obj(mut vm)
+    let ctor = nd_ctor(mut vm,"process",3268,0)
+    let base = vm.heap.objs[val_as_id(p)].proto
+    vm.heap.objs[val_as_id(ctor)].proto = val_as_id(events).to_i32()
+    vm.heap.objs[val_as_id(proto)].proto = base
+    vm.heap.objs[val_as_id(p)].proto = val_as_id(proto).to_i32()
+    nd_hide(mut vm,ctor,"prototype",proto)
+    nd_hide(mut vm,proto,"constructor",ctor)
+    vm.modules_loaded.insert("!process.prototype",proto)
+    vm.module_roots.push(proto)
+    let ctx = nd_obj(mut vm)
+    nd_set(mut vm,ctx,"p",p)
+    nd_set(mut vm,ctx,"umask",val_u32(0))
+    nd_set(mut vm,ctx,"capture",SLOT_NULL)
+    nd_set(mut vm,ctx,"sourceMaps",SLOT_FALSE)
+    let allowed = nd_internal(mut vm,"canProcess")
+    nd_set(mut vm,ctx,"allowed",allowed)
+    nps_metadata(mut vm,p,ctx)
+    let tick = nd_internal(mut vm,"nextTick")
+    nd_set(mut vm,p,"nextTick",tick)
+    let time = nd_closure(mut vm,"hrtime",3200,1,ctx)
+    nps_member(mut vm,time,"bigint",3201,0,ctx)
+    nd_set(mut vm,p,"hrtime",time)
+    let memory = nd_closure(mut vm,"memoryUsage",3206,0,ctx)
+    nps_member(mut vm,memory,"rss",3207,0,ctx)
+    nd_set(mut vm,p,"memoryUsage",memory)
+    for m in [("uptime",3202u64,0u8),("cpuUsage",3203u64,1u8),("threadCpuUsage",3204u64,1u8),
+        ("resourceUsage",3205u64,0u8),("constrainedMemory",3208u64,0u8),("availableMemory",3209u64,0u8),
+        ("cwd",3212u64,0u8),("chdir",3213u64,1u8),("umask",3214u64,1u8),("loadEnvFile",3215u64,0u8),
+        ("kill",3216u64,2u8),("_kill",3217u64,2u8),("getActiveResourcesInfo",3218u64,0u8),
+        ("getBuiltinModule",3219u64,1u8),("binding",3220u64,1u8),("_linkedBinding",3220u64,1u8),
+        ("dlopen",3221u64,2u8),("execve",3222u64,0u8),("ref",3223u64,1u8),("unref",3224u64,1u8),
+        ("_rawDebug",3225u64,0u8),("setSourceMapsEnabled",3226u64,1u8),("openStdin",3227u64,0u8),
+        ("emitWarning",3250u64,3u8),("exit",3252u64,1u8),("reallyExit",3253u64,1u8),
+        ("abort",3254u64,0u8),("_fatalException",3255u64,1u8),
+        ("setUncaughtExceptionCaptureCallback",3256u64,1u8),("addUncaughtExceptionCaptureCallback",3257u64,1u8),
+        ("hasUncaughtExceptionCaptureCallback",3258u64,0u8)] {
+        nps_member(mut vm,p,m.0,m.1,m.2,ctx)
+    }
+    for key in ["_tickCallback","_debugProcess","_debugEnd","_startProfilerIdleNotifier","_stopProfilerIdleNotifier"] {
+        nps_member(mut vm,p,key,3228,0,ctx)
+    }
+    nps_accessor(mut vm,p,"env",3230,3231,ctx)
+    nps_accessor(mut vm,p,"ppid",3232,0,ctx)
+    nps_accessor(mut vm,p,"title",3233,3234,ctx)
+    nps_accessor(mut vm,p,"sourceMapsEnabled",3235,0,ctx)
+    nps_accessor(mut vm,p,"stdin",3236,0,ctx)
+    nps_accessor(mut vm,p,"stdout",3237,0,ctx)
+    nps_accessor(mut vm,p,"stderr",3238,0,ctx)
+    let watch = ops_truthy(vm,allowed)
+    nps_events(mut vm,p,ctx,watch)
+    p
+}
+
+priv fn nprocess_call(mut vm: Vm, op: u64, _receiver: Slot, args: Vec<Slot>, ctor: bool) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    if op == 3269 || op == 3270 {
+        let _ = nd_load(mut vm,"internal/loop")
+        return nloop_snapshot(mut vm,if op == 3269 { "owners" } else { "waits" })
+    }
+    if op == 3268 {
+        if !ctor {
+            vm_throw_type(mut vm,"Class constructor process cannot be invoked without 'new'")
+            return SLOT_UNDEF
+        }
+        let proto = vm.modules_loaded.lookup_str("!process.prototype") ?? SLOT_UNDEF
+        let events = nd_load(mut vm,"events")
+        let instance = nd_new(mut vm,events,args)
+        if val_is_obj(instance) && val_is_obj(proto) {
+            vm.heap.objs[val_as_id(instance)].proto = val_as_id(proto).to_i32()
+        }
+        return instance
+    }
+    let ctx = nd_env(vm)
+    if op < 3212 { return nps_metrics(mut vm,ctx,op,args) }
+    if op < 3230 { return nps_control(mut vm,ctx,op,args) }
+    if op < 3250 { return nps_properties(mut vm,ctx,op,args) }
+    nps_event_call(mut vm,ctx,op,args)
+}

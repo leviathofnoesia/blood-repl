@@ -1,0 +1,151 @@
+namespace ps
+
+priv fn ncrypto_create_web(mut vm: Vm, exports: Slot, subtle_only: bool) -> Slot
+    needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    let subtle_ctor = nd_get(mut vm,exports,"SubtleCrypto")
+    let subtle = vm_new_instance(mut vm,subtle_ctor)
+    if subtle_only || vm.has_exception || vm.has_fatal { return subtle }
+    vm.stack.push(subtle)
+    let ctor = nd_get(mut vm,exports,"Crypto")
+    let crypto = vm_new_instance(mut vm,ctor)
+    nd_set(mut vm,crypto,"subtle",subtle)
+    crypto
+}
+
+priv fn ncrypto_web(mut vm: Vm) -> Slot
+    needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    let exports = nd_obj(mut vm)
+    let crypto_proto = ncrypto_class(mut vm,exports,"Crypto",1310u64,0u8)
+    let subtle_proto = ncrypto_class(mut vm,exports,"SubtleCrypto",1311u64,0u8)
+    let uuid = nd_func(mut vm,"randomUUID",1312u64,1u8)
+    let fill = nd_func(mut vm,"getRandomValues",1313u64,1u8)
+    let digest = nd_func(mut vm,"digest",1314u64,2u8)
+    nd_hide(mut vm,crypto_proto,"randomUUID",uuid)
+    nd_hide(mut vm,crypto_proto,"getRandomValues",fill)
+    nd_hide(mut vm,subtle_proto,"digest",digest)
+    let crypto = ncrypto_create_web(mut vm,exports,false)
+    nd_set(mut vm,exports,"crypto",crypto)
+    exports
+}
+
+priv fn ncrypto_format_uuid_v7(raw16: [u8]) -> str needs { std.sys.Clock } {
+    let b: Vec<u8> = Vec.filled(16u64,0u8)
+    let stamp = vm_now_ms().to_u64()
+    for i in 0u64..16u64 { if i < raw16.len() { b[i] = raw16[i] } }
+    for i in 0u64..6u64 { b[5u64-i] = ((stamp >> (i * 8u64)) & 255u64).to_u8() }
+    b[6u64] = (b[6u64] & 15u8) | 112u8
+    b[8u64] = (b[8u64] & 63u8) | 128u8
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(36u64)
+    for i in 0u64..16u64 {
+        if i == 4u64 || i == 6u64 || i == 8u64 || i == 10u64 { out.push_byte(45u8) }
+        let h: (u8, u8) = std_hex_lower_byte(b[i])
+        out.push_byte(h.0)
+        out.push_byte(h.1)
+    }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+priv fn ncrypto_uuid(mut vm: Vm, options: Slot, force_v7: bool) -> Slot
+    needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    let raw = nd_host(mut vm,"random",[val_num(16.0)])
+    if vm.has_exception || vm.has_fatal { return SLOT_UNDEF }
+    let .Some(bytes) = bi_typed_any_bytes(mut vm,raw) else { return SLOT_UNDEF }
+    let version = if force_v7 {
+        true
+    } else if val_is_obj(options) {
+        let requested = nd_get(mut vm,options,"version")
+        let text = nd_text(mut vm,requested)
+        text == "7" || text == "v7"
+    } else {
+        false
+    }
+    let text = if version { ncrypto_format_uuid_v7(bytes.view_of()) } else { sc_format_uuid_v4(bytes.view_of()) }
+    val_str(str_alloc(mut vm.strs,text))
+}
+
+priv fn ncrypto_dom_error(mut vm: Vm, message: str, name: str) -> Slot
+    needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    let ctor = nd_global(mut vm,"DOMException")
+    let text = nd_str(mut vm,message)
+    let label = nd_str(mut vm,name)
+    let error = nd_new(mut vm,ctor,[text,label])
+    if !vm.has_exception && !vm.has_fatal { vm_throw(mut vm,error) }
+    SLOT_UNDEF
+}
+
+priv fn ncrypto_fill(mut vm: Vm, target: Slot) -> Slot
+    needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    if val_is_obj(target) && bi_typed_view_of(vm,val_as_id(target)) is .Some(view) {
+        let kind = view.elem_kind
+        if kind != ELEM_DATA_VIEW && kind != ELEM_F16 && kind != ELEM_F32 && kind != ELEM_F64 {
+            if view.byte_len > 65536 { return ncrypto_dom_error(mut vm,"Quota exceeded","QuotaExceededError") }
+            let raw = nd_host(mut vm,"random",[val_num(view.byte_len.to_f64())])
+            if vm.has_exception || vm.has_fatal { return SLOT_UNDEF }
+            let .Some(bytes) = bi_typed_any_bytes(mut vm,raw) else { return SLOT_UNDEF }
+            if !bi_typed_view_fits(vm,view) || bytes.len() != view.byte_len {
+                vm_throw_type(mut vm,"Invalid buffer length")
+                return SLOT_UNDEF
+            }
+            for i in 0u64..view.byte_len {
+                vm.heap.storages[view.store_id.to_u64()].data[view.byte_offset+i] = bytes[i]
+            }
+            return target
+        }
+    }
+    ncrypto_dom_error(mut vm,"Expected an integer view","TypeMismatchError")
+}
+
+// The host bridge accepts ArrayBuffer and Uint8Array. Other views must expose
+// only their byte window, including unaligned slices of a larger buffer.
+priv fn ncrypto_source(mut vm: Vm, source: Slot) -> Slot {
+    if bi_typed_array_buffer_of(vm,source) is .Some(id) {
+        let storage = vm.heap.objs[id.to_u64()].payload.to_u64()
+        if vm.heap.storages[storage].detached { vm_throw_type(mut vm,"Detached buffer"); return SLOT_UNDEF }
+        if vm.heap.storages[storage].data.len() > 16777216 { vm_throw_range(mut vm,"Hash input exceeds 16 MiB"); return SLOT_UNDEF }
+        return source
+    }
+    if val_is_obj(source) && bi_typed_view_of(vm,val_as_id(source)) is .Some(view) {
+        if !bi_typed_view_fits(vm,view) { vm_throw_type(mut vm,"Invalid buffer length"); return SLOT_UNDEF }
+        if view.byte_len > 16777216 { vm_throw_range(mut vm,"Hash input exceeds 16 MiB"); return SLOT_UNDEF }
+        if view.elem_kind == ELEM_U8 { return source }
+        let proto = vm.protos.uint8_proto
+        let id = bi_typed_alloc_view(mut vm,proto,view.store_id,ELEM_U8,view.byte_len,view.byte_offset,view.byte_len,view.buffer_obj)
+        return nd_root(mut vm,val_obj(id))
+    }
+    vm_throw_type(mut vm,"Expected a BufferSource")
+    SLOT_UNDEF
+}
+
+priv fn ncrypto_web_digest(mut vm: Vm, algorithm: Slot, data: Slot) -> Slot
+    needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    let name = if val_is_obj(algorithm) { nd_get(mut vm,algorithm,"name") } else { SLOT_UNDEF }
+    let text = nd_text(mut vm,if val_is_nullish(name) { algorithm } else { name })
+    if vm.has_exception || vm.has_fatal { return SLOT_UNDEF }
+    let alg = ncrypto_algorithm(text,true)
+    if val_is_undef(alg) { return ncrypto_dom_error(mut vm,"Unsupported algorithm","NotSupportedError") }
+    let source = ncrypto_source(mut vm,data)
+    if vm.has_exception || vm.has_fatal { return SLOT_UNDEF }
+    let bytes = ncrypto_bytes(mut vm,alg,source,SLOT_UNDEF)
+    nd_get(mut vm,bytes,"buffer")
+}
+
+priv fn ncrypto_web_call(mut vm: Vm, op: u64, a: Slot, b: Slot, ctor: bool) -> Slot
+    needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    if op == 1310 || op == 1311 {
+        if !ctor { vm_throw_type(mut vm,"Crypto classes require new"); return SLOT_UNDEF }
+        let exports = nd_load(mut vm,"internal/webcrypto")
+        return ncrypto_create_web(mut vm,exports,op == 1311)
+    }
+    if op == 1312 {
+        return ncrypto_uuid(mut vm,a,false)
+    }
+    if op == 1313 { return ncrypto_fill(mut vm,a) }
+    let result = ncrypto_web_digest(mut vm,a,b)
+    if vm.has_fatal { return SLOT_UNDEF }
+    if vm.has_exception {
+        let reason = vm.exception
+        vm.has_exception = false
+        return std_reject_promise(mut vm,reason)
+    }
+    std_resolve_promise(mut vm,result)
+}

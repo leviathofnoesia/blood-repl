@@ -1,0 +1,202 @@
+namespace ps
+
+priv fn nfdir_problem(mut vm: Vm, code: str, errno: i32, msg: str, path: str) -> Slot {
+    let (symbol,reason) = match errno {
+        22 => ("EINVAL","invalid argument"),
+        21 => ("EISDIR","illegal operation on a directory"),
+        20 => ("ENOTDIR","not a directory"),
+        _ => ("EEXIST","file already exists"),
+    }
+    let err = nfdir_error(mut vm,"Error",code,"$msg: cp returned $symbol ($reason) $path")
+    let info = nd_obj(mut vm)
+    let text = nd_str(mut vm,msg)
+    let label = nd_str(mut vm,symbol)
+    let target = nd_str(mut vm,path)
+    let name = nd_str(mut vm,"SystemError")
+    let syscall = nd_str(mut vm,"cp")
+    nd_set(mut vm,info,"message",text)
+    nd_set(mut vm,info,"code",label)
+    for item in [err,info] {
+        nd_set(mut vm,item,"syscall",syscall)
+        nd_set(mut vm,item,"path",target)
+        nd_set(mut vm,item,"errno",val_num(errno.to_f64()))
+    }
+    nd_set(mut vm,err,"info",info)
+    nd_set(mut vm,err,"name",name)
+    vm_throw(mut vm,err)
+    SLOT_UNDEF
+}
+
+priv fn nfdir_task(mut vm: Vm, stack: Slot, src: Slot, dest: Slot) {
+    let task = nd_obj(mut vm)
+    nd_set(mut vm,task,"src",src)
+    nd_set(mut vm,task,"dest",dest)
+    bi_core_array_push(mut vm,val_as_id(stack),task)
+}
+
+priv fn nfdir_copy_call(mut vm: Vm, op: u64, receiver: Slot, args: Vec<Slot>) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    if op == 4022 { return nfdir_process(mut vm,receiver,true,bi_core_arg(args,0u64)) }
+    let result = nfdir_plan(mut vm,args,op == 4021)
+    if op == 4020 || prom_is_promise(vm,result) { return result }
+    nfs_settle(mut vm,result,false)
+}
+
+priv fn nfdir_plan(mut vm: Vm, args: Vec<Slot>, async_copy: bool) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    let a = bi_core_arg(args,0u64)
+    let b = bi_core_arg(args,1u64)
+    let input = bi_core_arg(args,2u64)
+    let src = nfdir_path(mut vm,a,"src")
+    let dest = nfdir_path(mut vm,b,"dest")
+    if !val_is_nullish(input) { nfdir_validate(mut vm,"object",input,"options") }
+    if vm.has_exception { return SLOT_UNDEF }
+    let opts = nd_obj(mut vm)
+    for key in ["dereference","errorOnExist","preserveTimestamps","recursive","verbatimSymlinks"] {
+        nd_set(mut vm,opts,key,SLOT_FALSE)
+    }
+    nd_set(mut vm,opts,"filter",SLOT_UNDEF)
+    nd_set(mut vm,opts,"force",SLOT_TRUE)
+    nd_set(mut vm,opts,"mode",val_num(0.0))
+    if !val_is_nullish(input) { let _ = bi_core_object_assign(mut vm,[opts,input]) }
+    if nfdir_bool(mut vm,opts,"dereference") && nfdir_bool(mut vm,opts,"verbatimSymlinks") {
+        return nfdir_throw(mut vm,"TypeError","ERR_INCOMPATIBLE_OPTION_PAIR","Option \"dereference\" cannot be used in combination with option \"verbatimSymlinks\"")
+    }
+    let filter = nd_get(mut vm,opts,"filter")
+    if !val_is_undef(filter) { nfdir_validate(mut vm,"fn",filter,"options.filter") }
+    if vm.has_exception { return SLOT_UNDEF }
+    let state = nd_obj(mut vm)
+    let stack = nfdir_array(mut vm)
+    nd_set(mut vm,state,"stack",stack)
+    nd_set(mut vm,state,"opts",opts)
+    nfdir_task(mut vm,stack,src,dest)
+    nfdir_process(mut vm,state,async_copy,SLOT_UNDEF)
+}
+
+// Only the filtered promise form suspends. The explicit work list survives across microtasks.
+priv fn nfdir_process(mut vm: Vm, state: Slot, async_copy: bool, keep: Slot) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    let f = nfs_core(mut vm)
+    let win = nd_internal(mut vm,"win32")
+    let stack = nd_get(mut vm,state,"stack")
+    let opts = nd_get(mut vm,state,"opts")
+    let lookup = if nfdir_bool(mut vm,opts,"dereference") { "statSync" } else { "lstatSync" }
+    let filter = nd_get(mut vm,opts,"filter")
+    let optional = nd_obj(mut vm)
+    nd_set(mut vm,optional,"throwIfNoEntry",SLOT_FALSE)
+    if ops_truthy(vm,keep) {
+        let current = nd_get(mut vm,state,"current")
+        let _ = nfdir_copy_one(mut vm,f,win,opts,stack,current)
+    }
+    let mark = vm.stack.len()
+    while !vm.has_exception && !vm.has_fatal && bi_core_array_len(vm,val_as_id(stack)) != 0 {
+        if !vm_check_limits(mut vm,1u64) { return SLOT_UNDEF }
+        vm.stack.truncate(mark)
+        let current = nd_invoke(mut vm,stack,"pop",[])
+        let src = nd_get(mut vm,current,"src")
+        let dest = nd_get(mut vm,current,"dest")
+        let s = nd_invoke(mut vm,f,lookup,[src])
+        let d = nd_invoke(mut vm,f,lookup,[dest,optional])
+        if vm.has_exception { return SLOT_UNDEF }
+        nd_set(mut vm,current,"s",s)
+        nd_set(mut vm,current,"d",d)
+        if !val_is_undef(filter) {
+            let allowed = nd_call(mut vm,filter,opts,[src,dest])
+            if vm.has_exception { return SLOT_UNDEF }
+            if async_copy {
+                nd_set(mut vm,state,"current",current)
+                let p = nfs_settle(mut vm,allowed,false)
+                return nfs_then(mut vm,p,4022u64,state)
+            }
+            let then = nfdir_option(mut vm,allowed,"then")
+            if ops_is_callable(vm,then) {
+                return nfdir_throw(mut vm,"TypeError","ERR_INVALID_RETURN_VALUE","Expected boolean to be returned from the \"filter\" function but got an instance of Promise.")
+            }
+            if !ops_truthy(vm,allowed) { continue }
+        }
+        let _ = nfdir_copy_one(mut vm,f,win,opts,stack,current)
+    }
+    SLOT_UNDEF
+}
+
+priv fn nfdir_copy_one(mut vm: Vm, f: Slot, win: Slot, opts: Slot, stack: Slot, current: Slot) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    let src = nd_get(mut vm,current,"src")
+    let dest = nd_get(mut vm,current,"dest")
+    let s = nd_get(mut vm,current,"s")
+    let d = nd_get(mut vm,current,"d")
+    let path = nd_text(mut vm,src)
+    let target = nd_text(mut vm,dest)
+    let dir = nfdir_yes(mut vm,s,"isDirectory")
+    let exists = ops_truthy(vm,d)
+    if exists {
+        let ino = nd_get(mut vm,s,"ino")
+        let other = nd_get(mut vm,d,"ino")
+        let dev = nd_get(mut vm,s,"dev")
+        let device = nd_get(mut vm,d,"dev")
+        if ops_truthy(vm,ino) && ops_strict_eq(vm,ino,other) && ops_strict_eq(vm,dev,device) {
+            return nfdir_problem(mut vm,"ERR_FS_CP_EINVAL",22,"Invalid src or dest","src and dest cannot be the same")
+        }
+        let to_dir = nfdir_yes(mut vm,d,"isDirectory")
+        if dir && !to_dir {
+            return nfdir_problem(mut vm,"ERR_FS_CP_DIR_TO_NON_DIR",21,"Cannot overwrite non-directory with directory","cannot overwrite non-directory $target with directory $path")
+        }
+        if !dir && to_dir {
+            return nfdir_problem(mut vm,"ERR_FS_CP_NON_DIR_TO_DIR",20,"Cannot overwrite directory with non-directory","cannot overwrite directory $target with non-directory $path")
+        }
+    }
+    let absolute = nd_invoke(mut vm,win,"resolve",[dest])
+    if dir {
+        let from = nd_invoke(mut vm,win,"resolve",[src])
+        let lower_src = nd_invoke(mut vm,from,"toLowerCase",[])
+        let lower_dest = nd_invoke(mut vm,absolute,"toLowerCase",[])
+        let a = nd_text(mut vm,lower_src)
+        let b = nd_text(mut vm,lower_dest)
+        let prefix = if a.ends_with("\\") { a.clone() } else { "$a\\" }
+        if b == a || b.starts_with(prefix) {
+            return nfdir_problem(mut vm,"ERR_FS_CP_EINVAL",22,"Invalid src or dest","cannot copy $path to a subdirectory of self $target")
+        }
+    }
+    let parent = nd_invoke(mut vm,win,"dirname",[absolute])
+    let settings = nd_obj(mut vm)
+    nd_set(mut vm,settings,"recursive",SLOT_TRUE)
+    let _ = nd_invoke(mut vm,f,"mkdirSync",[parent,settings])
+    if vm.has_exception { return SLOT_UNDEF }
+    if dir {
+        if !nfdir_bool(mut vm,opts,"recursive") {
+            return nfdir_problem(mut vm,"ERR_FS_EISDIR",21,"Recursive option not enabled, cannot copy a directory","$path is a directory (not copied)")
+        }
+        if !exists { let _ = nd_invoke(mut vm,f,"mkdirSync",[dest]) }
+        let children = nd_invoke(mut vm,f,"readdirSync",[src])
+        if !bi_arr_is_array(vm,children) { return SLOT_UNDEF }
+        let n = bi_core_array_len(vm,val_as_id(children))
+        let mark = vm.stack.len()
+        for i in 0u64..n {
+            let name = bi_core_array_get(vm,val_as_id(children),n - 1u64 - i)
+            let a = nd_invoke(mut vm,win,"join",[src,name])
+            let b = nd_invoke(mut vm,win,"join",[dest,name])
+            if vm.has_exception || vm.has_fatal { return SLOT_UNDEF }
+            nfdir_task(mut vm,stack,a,b)
+            vm.stack.truncate(mark)
+        }
+    } else if nfdir_yes(mut vm,s,"isSymbolicLink") {
+        let to = nd_invoke(mut vm,f,"readlinkSync",[src])
+        if !nfdir_bool(mut vm,opts,"verbatimSymlinks") {
+            let base = nd_invoke(mut vm,win,"dirname",[src])
+            to = nd_invoke(mut vm,win,"resolve",[base,to])
+        }
+        if exists { let _ = nd_invoke(mut vm,f,"unlinkSync",[dest]) }
+        let _ = nd_invoke(mut vm,f,"symlinkSync",[to,dest])
+    } else {
+        if exists && !nfdir_bool(mut vm,opts,"force") {
+            if nfdir_bool(mut vm,opts,"errorOnExist") {
+                return nfdir_problem(mut vm,"ERR_FS_CP_EEXIST",17,"Target already exists","$target already exists")
+            }
+            return SLOT_UNDEF
+        }
+        let mode = nd_get(mut vm,opts,"mode")
+        let _ = nd_invoke(mut vm,f,"copyFileSync",[src,dest,mode])
+        if nfdir_bool(mut vm,opts,"preserveTimestamps") {
+            let atime = nd_get(mut vm,s,"atime")
+            let mtime = nd_get(mut vm,s,"mtime")
+            let _ = nd_invoke(mut vm,f,"utimesSync",[dest,atime,mtime])
+        }
+    }
+    SLOT_UNDEF
+}

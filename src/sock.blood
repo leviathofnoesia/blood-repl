@@ -1,0 +1,81 @@
+namespace blood_repl
+
+/// Winsock calls used by the libuv port.
+priv extern service Sock {
+    fn wsa_error() -> i32 = "WSAGetLastError"
+    fn startup(version: u16, data: u64) -> i32 = "WSAStartup"
+    fn socket(family: i32, kind: i32, protocol: i32, info: u64, group: u32, flags: u32) -> u64 = "WSASocketW"
+    fn close(s: u64) -> i32 = "closesocket"
+    fn bind(s: u64, name: u64, size: i32) -> i32 = "bind"
+    fn listen(s: u64, backlog: i32) -> i32 = "listen"
+    fn connect(s: u64, name: u64, size: i32) -> i32 = "connect"
+    fn accept(s: u64, name: u64, size: u64) -> u64 = "accept"
+    fn shutdown(s: u64, how: i32) -> i32 = "shutdown"
+    fn set_option(s: u64, level: i32, option: i32, value: u64, size: i32) -> i32 = "setsockopt"
+    fn get_option(s: u64, level: i32, option: i32, value: u64, size: u64) -> i32 = "getsockopt"
+    fn local_name(s: u64, name: u64, size: u64) -> i32 = "getsockname"
+    fn peer_name(s: u64, name: u64, size: u64) -> i32 = "getpeername"
+    fn mode(s: u64, command: u32, value: u64) -> i32 = "ioctlsocket"
+    fn control(s: u64, code: u32, input: u64, input_size: u32, output: u64, output_size: u32, got: u64, overlapped: u64, done: u64) -> i32 = "WSAIoctl"
+    fn receive(s: u64, buffers: u64, count: u32, got: u64, flags: u64, overlapped: u64, done: u64) -> i32 = "WSARecv"
+    fn send(s: u64, buffers: u64, count: u32, sent: u64, flags: u32, overlapped: u64, done: u64) -> i32 = "WSASend"
+    fn receive_from(s: u64, buffers: u64, count: u32, got: u64, flags: u64, name: u64, size: u64, overlapped: u64, done: u64) -> i32 = "WSARecvFrom"
+    fn send_to(s: u64, buffers: u64, count: u32, sent: u64, flags: u32, name: u64, size: i32, overlapped: u64, done: u64) -> i32 = "WSASendTo"
+    fn duplicate(s: u64, process: u32, info: u64) -> i32 = "WSADuplicateSocketW"
+    fn poll(list: u64, count: u32, ms: i32) -> i32 = "WSAPoll"
+    fn lookup(node: u64, service: u64, hints: u64, out: u64) -> i32 = "GetAddrInfoW"
+    fn free_lookup(list: u64) = "FreeAddrInfoW"
+    fn name_info(name: u64, size: i32, host: u64, host_cap: u32, service: u64, service_cap: u32, flags: i32) -> i32 = "GetNameInfoW"
+    fn to_text(family: i32, address: u64, out: u64, cap: u64) -> u64 = "InetNtopW"
+    fn from_text(family: i32, text: u64, out: u64) -> i32 = "InetPtonW"
+    fn host_name(out: u64, cap: i32) -> i32 = "GetHostNameW"
+}
+
+/// Starts Winsock once. Later calls only read a flag.
+priv fn start_sockets() needs { std.Unsafe, Win, Sock } {
+    let g = process_state()
+    if load64(g + G_SOCKETS) != 0 { return }
+    let data = alloc(512u64)
+    let _ = Sock.startup(514u16,data)
+    free_mem(data)
+    store64(g + G_SOCKETS,1u64)
+}
+priv fn set_int(s: u64, level: i32, option: i32, value: i32) -> i32 needs { std.Unsafe, Win, Sock } {
+    let p = alloc(8u64)
+    storei(p,value)
+    let result = Sock.set_option(s,level,option,p,4i32)
+    free_mem(p)
+    result
+}
+priv fn set_nonblocking(s: u64) needs { std.Unsafe, Win, Sock } {
+    let p = alloc(8u64)
+    store32(p,1u32)
+    let _ = Sock.mode(s,0x8004667eu32,p)
+    free_mem(p)
+}
+/// A non-inheritable overlapped socket, or 0.
+priv fn new_socket(family: i32, kind: i32) -> u64 needs { std.Unsafe, Win, Sock } {
+    start_sockets()
+    let s = Sock.socket(family,kind,0i32,0u64,0u32,129u32)
+    if s == 0xffffffffffffffffu64 { 0u64 } else { s }
+}
+priv fn family_of(name: u64) -> i32 needs { std.Unsafe } { load16(name).to_i32() }
+priv fn name_size(family: i32) -> i32 { if family == 23 { 28i32 } else { 16i32 } }
+/// Binds to the wildcard address of a family.
+priv fn bind_any(s: u64, family: i32) -> i32 needs { std.Unsafe, Win, Sock } {
+    let name = alloc(32u64)
+    store16(name,family.to_u16())
+    let result = Sock.bind(s,name,name_size(family))
+    free_mem(name)
+    if result == 0 { 0i32 } else { sock_status() }
+}
+/// A Winsock extension function named by its GUID.
+priv fn extension(s: u64, low: u64, high: u64) -> u64 needs { std.Unsafe, Win, Sock } {
+    let p = alloc(32u64)
+    store64(p,low)
+    store64(p + 8u64,high)
+    let _ = Sock.control(s,0xc8000006u32,p,16u32,p + 16u64,8u32,p + 24u64,0u64,0u64)
+    let found = load64(p + 16u64)
+    free_mem(p)
+    found
+}

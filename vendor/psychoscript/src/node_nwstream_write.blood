@@ -1,0 +1,210 @@
+namespace ps
+
+priv fn nweb_readiness(mut vm: Vm, s: Slot) needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    let room = nweb_room(mut vm,s)
+    let full = nweb_text(mut vm,s,"state") == "writable" && !nweb_bool(mut vm,s,"closing") && val_as_num(room) <= 0.0
+    let was = nweb_bool(mut vm,s,"full")
+    let writer = nd_get(mut vm,s,"writer")
+    if full && !was && val_is_obj(writer) { let _ = nweb_reset(mut vm,writer,"_ready") }
+    if !full && was { nweb_settle(mut vm,writer,"_ready",SLOT_UNDEF,false) }
+    nd_set(mut vm,s,"full",val_bool(full))
+}
+
+priv fn nweb_end_writer(mut vm: Vm, s: Slot) needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    let writer = nd_get(mut vm,s,"writer")
+    let e = nd_get(mut vm,s,"error")
+    nweb_settle(mut vm,writer,"_done",e,true)
+}
+
+priv fn nweb_finish_error(mut vm: Vm, s: Slot) needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    nweb_label(mut vm,s,"state","errored")
+    let e = nd_get(mut vm,s,"error")
+    let jobs = nd_get(mut vm,s,"jobs")
+    for i in 0u64..nweb_len(vm,jobs) {
+        let job = bi_core_array_get(vm,val_as_id(jobs),i)
+        nweb_settle(mut vm,job,"gate",e,true)
+    }
+    nweb_empty(mut vm,s,"jobs")
+    nweb_settle(mut vm,s,"closing",e,true)
+    let abort = nd_get(mut vm,s,"abort")
+    if val_is_undef(abort) { nweb_end_writer(mut vm,s); return }
+    if nweb_bool(mut vm,abort,"already") {
+        nweb_settle(mut vm,abort,"gate",e,true)
+        nweb_end_writer(mut vm,s)
+        return
+    }
+    let sink = nd_get(mut vm,s,"sink")
+    let reason = nd_get(mut vm,abort,"reason")
+    let p = nweb_attempt(mut vm,sink,"abort",[reason])
+    let _ = nweb_then(mut vm,p,s,6177u64,6178u64)
+}
+
+priv fn nweb_fail_write(mut vm: Vm, s: Slot, e: Slot) needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    if nweb_text(mut vm,s,"state") != "writable" { return }
+    nweb_label(mut vm,s,"state","erroring")
+    nd_set(mut vm,s,"error",e)
+    let writer = nd_get(mut vm,s,"writer")
+    if val_is_obj(writer) {
+        if !nweb_bool(mut vm,s,"full") { let _ = nweb_reset(mut vm,writer,"_ready") }
+        nweb_settle(mut vm,writer,"_ready",e,true)
+    }
+    let stop = nd_get(mut vm,s,"stop")
+    let _ = nd_invoke(mut vm,stop,"abort",[e])
+    if !nweb_bool(mut vm,s,"busy") && nweb_bool(mut vm,s,"started") { nweb_finish_error(mut vm,s) }
+}
+
+priv fn nweb_advance(mut vm: Vm, s: Slot) needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    if !nweb_bool(mut vm,s,"started") || nweb_bool(mut vm,s,"busy") { return }
+    let state = nweb_text(mut vm,s,"state")
+    if state == "erroring" { nweb_finish_error(mut vm,s); return }
+    if state != "writable" { return }
+    let jobs = nd_get(mut vm,s,"jobs")
+    if nweb_len(vm,jobs) == 0 { return }
+    let job = nd_get(mut vm,jobs,"0")
+    let sink = nd_get(mut vm,s,"sink")
+    nd_set(mut vm,s,"busy",SLOT_TRUE)
+    let p = if nweb_bool(mut vm,job,"close") { nweb_attempt(mut vm,sink,"close",[]) }
+    else {
+        let chunk = nd_get(mut vm,job,"chunk")
+        let c = nd_get(mut vm,s,"controller")
+        nweb_attempt(mut vm,sink,"write",[chunk,c])
+    }
+    let _ = nweb_then(mut vm,p,s,6175u64,6176u64)
+}
+
+priv fn nweb_written(mut vm: Vm, s: Slot, failed: bool, value: Slot) needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    nd_set(mut vm,s,"busy",SLOT_FALSE)
+    let jobs = nd_get(mut vm,s,"jobs")
+    let job = nweb_shift(mut vm,jobs)
+    let close = nweb_bool(mut vm,job,"close")
+    let abort = nd_get(mut vm,s,"abort")
+    if failed {
+        nweb_settle(mut vm,job,"gate",value,true)
+        if close {
+            nd_set(mut vm,s,"closing",SLOT_UNDEF)
+            nweb_settle(mut vm,abort,"gate",value,true)
+            nd_set(mut vm,s,"abort",SLOT_UNDEF)
+        }
+        if nweb_text(mut vm,s,"state") == "writable" { nweb_fail_write(mut vm,s,value) }
+        else { nweb_finish_error(mut vm,s) }
+        return
+    }
+    if close {
+        nweb_label(mut vm,s,"state","closed")
+        nweb_settle(mut vm,job,"gate",SLOT_UNDEF,false)
+        nweb_settle(mut vm,abort,"gate",SLOT_UNDEF,false)
+        let writer = nd_get(mut vm,s,"writer")
+        nweb_settle(mut vm,writer,"_ready",SLOT_UNDEF,false)
+        nweb_settle(mut vm,writer,"_done",SLOT_UNDEF,false)
+        return
+    }
+    let n = nweb_num(mut vm,job,"size")
+    nweb_add(mut vm,s,"size",-n)
+    nweb_settle(mut vm,job,"gate",SLOT_UNDEF,false)
+    if nweb_text(mut vm,s,"state") == "erroring" { nweb_finish_error(mut vm,s); return }
+    nweb_readiness(mut vm,s)
+    nweb_advance(mut vm,s)
+}
+
+priv fn nweb_abort(mut vm: Vm, s: Slot, reason: Slot) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    let state = nweb_text(mut vm,s,"state")
+    if state == "closed" || state == "errored" { return nweb_async(mut vm,SLOT_UNDEF) }
+    let pending = nd_get(mut vm,s,"abort")
+    if val_is_obj(pending) { return nd_get(mut vm,pending,"gate") }
+    let abort = nweb_obj(mut vm,"reason",reason)
+    let gate = nweb_reset(mut vm,abort,"gate")
+    nd_set(mut vm,abort,"already",val_bool(state == "erroring"))
+    nd_set(mut vm,s,"abort",abort)
+    nweb_fail_write(mut vm,s,reason)
+    gate
+}
+
+priv fn nweb_close_writer(mut vm: Vm, s: Slot) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    let state = nweb_text(mut vm,s,"state")
+    if state == "closed" || state == "errored" { return nweb_blocked(mut vm,"WritableStream is closed") }
+    if nweb_bool(mut vm,s,"closing") { return nweb_blocked(mut vm,"Failed to close WritableStream") }
+    let gate = nweb_reset(mut vm,s,"closing")
+    let job = nweb_obj(mut vm,"gate",gate)
+    nd_set(mut vm,job,"close",SLOT_TRUE)
+    let jobs = nd_get(mut vm,s,"jobs")
+    nweb_push(mut vm,jobs,job)
+    if nweb_bool(mut vm,s,"full") {
+        nd_set(mut vm,s,"full",SLOT_FALSE)
+        let writer = nd_get(mut vm,s,"writer")
+        nweb_settle(mut vm,writer,"_ready",SLOT_UNDEF,false)
+    }
+    nweb_advance(mut vm,s)
+    gate
+}
+
+priv fn nweb_write(mut vm: Vm, s: Slot, chunk: Slot) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    let n = nweb_measure(mut vm,s,chunk)
+    if vm.has_exception {
+        let e = nweb_catch(mut vm)
+        nweb_fail_write(mut vm,s,e)
+    }
+    let state = nweb_text(mut vm,s,"state")
+    if state == "errored" || state == "erroring" {
+        let e = nd_get(mut vm,s,"error")
+        return nweb_fail(mut vm,e)
+    }
+    if nweb_bool(mut vm,s,"closing") || state == "closed" { return nweb_blocked(mut vm,"WritableStream is closed") }
+    let job = nweb_obj(mut vm,"chunk",chunk)
+    let gate = nweb_reset(mut vm,job,"gate")
+    nd_set(mut vm,job,"size",val_num(n))
+    let jobs = nd_get(mut vm,s,"jobs")
+    nweb_push(mut vm,jobs,job)
+    nweb_add(mut vm,s,"size",n)
+    nweb_readiness(mut vm,s)
+    nweb_advance(mut vm,s)
+    gate
+}
+
+priv fn nweb_write_op(mut vm: Vm, op: u64, target: Slot, env: Slot, a: Slot) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    if op >= 6173 {
+        if op <= 6174 {
+            nd_set(mut vm,env,"started",SLOT_TRUE)
+            if op == 6173 { nweb_advance(mut vm,env) }
+            else if nweb_text(mut vm,env,"state") == "writable" { nweb_fail_write(mut vm,env,a) }
+            else { nweb_finish_error(mut vm,env) }
+        } else if op <= 6176 { nweb_written(mut vm,env,op == 6176,a) }
+        else {
+            let abort = nd_get(mut vm,env,"abort")
+            nweb_settle(mut vm,abort,"gate",if op == 6178 { a } else { SLOT_UNDEF },op == 6178)
+            nweb_end_writer(mut vm,env)
+        }
+        return SLOT_UNDEF
+    }
+    if op == 6163 { return nweb_make(mut vm,10u64,[target]) }
+    if op == 6166 || op == 6167 { return nd_get(mut vm,target,if op == 6166 { "_done" } else { "_ready" }) }
+    let st = if op >= 6168 { nd_get(mut vm,target,"_st") } else if op >= 6164 { nweb_state(mut vm,target) } else { target }
+    let unbound = "Writer is not bound to a WritableStream"
+    if val_is_undef(st) {
+        if op == 6171 { return SLOT_UNDEF }
+        if op == 6168 { return nweb_wrong(mut vm,unbound) }
+        return nweb_blocked(mut vm,unbound)
+    }
+    let s = nweb_state(mut vm,st)
+    if op == 6160 { return val_bool(nweb_bool(mut vm,s,"writer")) }
+    if op <= 6162 && nweb_bool(mut vm,s,"writer") { return nweb_blocked(mut vm,"WritableStream is locked") }
+    if op == 6161 || op == 6169 { return nweb_abort(mut vm,s,a) }
+    if op == 6162 || op == 6170 { return nweb_close_writer(mut vm,s) }
+    if op == 6164 {
+        let stop = nd_get(mut vm,s,"stop")
+        return nd_get(mut vm,stop,"signal")
+    }
+    if op == 6165 { nweb_fail_write(mut vm,s,a); return SLOT_UNDEF }
+    if op == 6168 { return nweb_room(mut vm,s) }
+    if op == 6171 {
+        let e = nweb_invalid(mut vm,unbound)
+        nd_set(mut vm,s,"writer",SLOT_UNDEF)
+        nd_hide(mut vm,target,"_st",SLOT_UNDEF)
+        for k in ["_ready","_done"] {
+            nweb_settle(mut vm,target,k,e,true)
+            let gate = nweb_reset(mut vm,target,k)
+            nweb_done(mut vm,gate,e,true)
+        }
+        return SLOT_UNDEF
+    }
+    nweb_write(mut vm,s,a)
+}

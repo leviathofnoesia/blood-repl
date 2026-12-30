@@ -1,0 +1,129 @@
+namespace ps
+
+// Keep one outstanding next() call. Promise reactions retain the iterator,
+// decoder and result until the stream finishes or fails.
+priv fn nzlib_consume(mut vm: Vm, op: u64, first: Slot) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    if op >= 1876 {
+        let state = nd_env(vm)
+        let promise = nd_get(mut vm,state,"promise")
+        if !val_is_obj(promise) { return SLOT_UNDEF }
+        let pid = val_as_id(promise)
+        if op == 1877 { prom_reject(mut vm,pid,first); return SLOT_UNDEF }
+        if op == 1878 {
+            let mode = nd_get(mut vm,state,"mode")
+            let value = if val_as_num(mode) == 1872.0 {
+                let buffer = nd_global(mut vm,"Buffer")
+                nd_invoke(mut vm,buffer,"from",[first])
+            } else {
+                let bytes = nd_global(mut vm,"Uint8Array")
+                nd_new(mut vm,bytes,[first])
+            }
+            if !vm.has_exception { prom_resolve(mut vm,pid,value) }
+        } else { nzlib_step(mut vm,state,pid,first) }
+        if vm.has_exception {
+            let err = nzlib_take_error(mut vm)
+            prom_reject(mut vm,pid,err)
+        }
+        return SLOT_UNDEF
+    }
+    let pid = prom_new(mut vm)
+    if pid == PROM_BAD { return SLOT_UNDEF }
+    let promise = nd_root(mut vm,val_obj(pid))
+    let state = nd_obj(mut vm)
+    nd_set(mut vm,state,"promise",promise)
+    nd_set(mut vm,state,"mode",val_num(op.to_f64()))
+    let chunks = val_obj(bi_core_new_array(mut vm))
+    nd_set(mut vm,state,"chunks",chunks)
+    if op >= 1874 {
+        let decoder = nd_global(mut vm,"TextDecoder")
+        let instance = nd_new(mut vm,decoder,[])
+        nd_set(mut vm,state,"decoder",instance)
+        let opts = nd_obj(mut vm)
+        nd_set(mut vm,opts,"stream",SLOT_TRUE)
+        nd_set(mut vm,state,"opts",opts)
+    }
+    if !vm.has_exception {
+        if iter_get_async(mut vm,first) is .Some(iterator) {
+            let it = iter_unwrap_custom(vm,iterator)
+            nd_set(mut vm,state,"iterator",it)
+            let next = nd_get(mut vm,it,"next")
+            nd_set(mut vm,state,"next",next)
+            let read = nd_closure(mut vm,"",1876u64,1u8,state)
+            let reject = nd_closure(mut vm,"",1877u64,1u8,state)
+            nd_set(mut vm,state,"read",read)
+            nd_set(mut vm,state,"reject",reject)
+            nzlib_next(mut vm,state)
+        } else if !vm.has_exception { vm_throw_type(mut vm,"Expected an iterable stream") }
+    }
+    if vm.has_exception {
+        let err = nzlib_take_error(mut vm)
+        prom_reject(mut vm,pid,err)
+    }
+    promise
+}
+
+priv fn nzlib_next(mut vm: Vm, state: Slot) needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    let read = nd_get(mut vm,state,"read")
+    let reject = nd_get(mut vm,state,"reject")
+    let iterator = nd_get(mut vm,state,"iterator")
+    let next = nd_get(mut vm,state,"next")
+    let step = nd_call(mut vm,next,iterator,[])
+    if vm.has_exception || vm.has_fatal { return }
+    let promise = prom_static_resolve(mut vm,[step])
+    if !vm.has_exception && val_is_obj(promise) {
+        let _ = prom_then(mut vm,val_as_id(promise),read,reject)
+    }
+}
+
+priv fn nzlib_step(mut vm: Vm, state: Slot, pid: u32, step: Slot) needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    if !val_is_obj(step) { vm_throw_type(mut vm,"Iterator result must be an object"); return }
+    let mode = nd_get(mut vm,state,"mode")
+    let op = val_as_num(mode).to_u64()
+    let chunks = nd_get(mut vm,state,"chunks")
+    let done = nd_get(mut vm,step,"done")
+    if vm.has_exception { return }
+    if !ops_truthy(vm,done) {
+        let value = nd_get(mut vm,step,"value")
+        if op >= 1874 && !val_is_str(value) {
+            let decoder = nd_get(mut vm,state,"decoder")
+            let opts = nd_get(mut vm,state,"opts")
+            value = nd_invoke(mut vm,decoder,"decode",[value,opts])
+        }
+        let _ = nd_invoke(mut vm,chunks,"push",[value])
+        if vm.has_exception {
+            let err = nzlib_take_error(mut vm)
+            let iterator = nd_get(mut vm,state,"iterator")
+            iter_close_quiet(mut vm,iterator)
+            prom_reject(mut vm,pid,err)
+            return
+        }
+        nzlib_next(mut vm,state)
+        return
+    }
+    if op >= 1874 {
+        let decoder = nd_get(mut vm,state,"decoder")
+        let tail = nd_invoke(mut vm,decoder,"decode",[])
+        let _ = nd_invoke(mut vm,chunks,"push",[tail])
+        let empty = nd_str(mut vm,"")
+        let out = nd_invoke(mut vm,chunks,"join",[empty])
+        if op == 1875 {
+            let json = nd_global(mut vm,"JSON")
+            out = nd_invoke(mut vm,json,"parse",[out])
+        }
+        if !vm.has_exception { prom_resolve(mut vm,pid,out) }
+        return
+    }
+    let ctor = nd_global(mut vm,"Blob")
+    let blob = nd_new(mut vm,ctor,[chunks])
+    if vm.has_exception { return }
+    if op == 1871 { prom_resolve(mut vm,pid,blob); return }
+    let value = nd_invoke(mut vm,blob,"arrayBuffer",[])
+    if vm.has_exception { return }
+    if op == 1870 { prom_resolve(mut vm,pid,value); return }
+    let convert = nd_closure(mut vm,"",1878u64,1u8,state)
+    let reject = nd_get(mut vm,state,"reject")
+    let pending = prom_static_resolve(mut vm,[value])
+    if !vm.has_exception && val_is_obj(pending) {
+        let _ = prom_then(mut vm,val_as_id(pending),convert,reject)
+    }
+}

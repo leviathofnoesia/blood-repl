@@ -1,0 +1,136 @@
+namespace ps
+
+priv fn nw_resolved(mut vm: Vm, value: Slot) -> Slot {
+    let id = prom_new(mut vm)
+    if id == PROM_BAD { return SLOT_UNDEF }
+    let p = nd_root(mut vm,val_obj(id))
+    if vm.has_exception {
+        let err = vm.exception
+        vm.has_exception = false
+        prom_reject(mut vm,id,err)
+    } else { prom_fulfill(mut vm,id,value) }
+    p
+}
+
+priv fn nw_start(mut vm: Vm, source: Slot, options: Slot) -> Slot
+    needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    let state = nw_state(vm)
+    let thread = nd_get(mut vm,state,"thread")
+    if val_as_num(thread) < 0.0 {
+        vm_throw_err(mut vm,"Error","Workers require --allow-workers")
+        return SLOT_UNDEF
+    }
+    if val_as_num(thread) > 0.0 {
+        vm_throw_err(mut vm,"Error","Nested workers are unavailable")
+        return SLOT_UNDEF
+    }
+    let opts = if val_is_undef(options) { nd_obj(mut vm) } else { options }
+    let eval_flag = nd_get(mut vm,opts,"eval")
+    let code = source
+    if !ops_truthy(vm,eval_flag) {
+        let read = nd_internal(mut vm,"canRead")
+        if vm.has_exception { return SLOT_UNDEF }
+        if !ops_truthy(vm,read) {
+            vm_throw_err(mut vm,"Error","File workers require --allow-read")
+            return SLOT_UNDEF
+        }
+        let fs = nd_load(mut vm,"fs")
+        let path = nd_text(mut vm,source)
+        let file = nd_str(mut vm,path)
+        let encoding = nd_str(mut vm,"utf8")
+        code = nd_invoke(mut vm,fs,"readFileSync",[file,encoding])
+    }
+    if vm.has_exception { return SLOT_UNDEF }
+    if !val_is_str(code) { vm_throw_type(mut vm,"Expected worker source"); return SLOT_UNDEF }
+    let data = nd_get(mut vm,opts,"workerData")
+    let packed = nw_pack(mut vm,data)
+    let key = nd_host(mut vm,"worker.start",[code,packed])
+    if vm.has_exception { return SLOT_UNDEF }
+    let worker = nw_port(mut vm,"Worker",key)
+    nd_set(mut vm,worker,"threadId",key)
+    let poll = nd_closure(mut vm,"",3618u64,0u8,worker)
+    let enqueue = nd_global(mut vm,"queueMicrotask")
+    let _ = nd_call(mut vm,enqueue,SLOT_UNDEF,[poll])
+    worker
+}
+
+priv fn nw_finish(mut vm: Vm, worker: Slot, status: Slot)
+    needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    if nw_closed(mut vm,worker) { return }
+    let key = nd_get(mut vm,worker,"_key")
+    let _ = nd_host(mut vm,"worker.stop",[key])
+    if vm.has_exception { return }
+    nd_set(mut vm,worker,"_closed",SLOT_TRUE)
+    nd_set(mut vm,worker,"threadId",val_num(-1.0))
+    let exit = nd_str(mut vm,"exit")
+    let _ = nd_invoke(mut vm,worker,"emit",[exit,status])
+}
+
+priv fn nw_poll(mut vm: Vm, worker: Slot)
+    needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    if nw_closed(mut vm,worker) { return }
+    let key = nd_get(mut vm,worker,"_key")
+    let message = nd_str(mut vm,"message")
+    for _ in 0u64..16u64 {
+        let raw = nd_host(mut vm,"worker.read",[key])
+        if vm.has_exception || vm.has_fatal { return }
+        if !ops_truthy(vm,raw) { break }
+        let text = nd_text(mut vm,raw)
+        if text == "online" {
+            let _ = nd_invoke(mut vm,worker,"emit",[raw])
+        } else if text == "exit" || text == "closed" {
+            nw_finish(mut vm,worker,val_num(0.0))
+            return
+        } else if text.starts_with("error:") {
+            let label = nd_str(mut vm,"error")
+            let ctor = nd_global(mut vm,"Error")
+            let msg = nd_str(mut vm,text[6u64..text.len()].clone())
+            let err = nd_new(mut vm,ctor,[msg])
+            let _ = nd_invoke(mut vm,worker,"emit",[label,err])
+            // Even an unhandled error must release the worker's mailbox.
+            let thrown = vm.has_exception
+            let reason = nd_root(mut vm,vm.exception)
+            vm.has_exception = false
+            nw_finish(mut vm,worker,val_num(1.0))
+            if thrown && !vm.has_exception { vm.exception = reason; vm.has_exception = true }
+            return
+        } else {
+            let data = nw_unpack(mut vm,raw)
+            let _ = nd_invoke(mut vm,worker,"emit",[message,data])
+        }
+        if vm.has_exception || vm.has_fatal || nw_closed(mut vm,worker) { return }
+    }
+    nw_schedule(mut vm,worker,3618u64,2.0)
+}
+
+priv fn nw_parent_poll(mut vm: Vm, parent: Slot)
+    needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    let lifetime = nd_get(mut vm,parent,"lifetime")
+    if !val_is_obj(lifetime) { return }
+    let id = val_as_id(lifetime)
+    let key = nd_get(mut vm,parent,"_key")
+    let message = nd_str(mut vm,"message")
+    let done = nw_closed(mut vm,parent)
+    for _ in 0u64..16u64 {
+        if done || vm.has_exception || vm.has_fatal { break }
+        let raw = nd_host(mut vm,"worker.read",[key])
+        if !ops_truthy(vm,raw) { break }
+        if nd_text(mut vm,raw) == "closed" { done = true; break }
+        let value = nw_unpack(mut vm,raw)
+        let _ = nd_invoke(mut vm,parent,"emit",[message,value])
+        done = nw_closed(mut vm,parent)
+    }
+    if !done && !vm.has_exception {
+        let count = nd_invoke(mut vm,parent,"listenerCount",[message])
+        done = !ops_truthy(vm,count)
+    }
+    if !done && !vm.has_exception { nw_schedule(mut vm,parent,3617u64,2.0) }
+    if vm.has_exception {
+        let reason = vm.exception
+        vm.has_exception = false
+        prom_reject(mut vm,id,reason)
+    } else if done {
+        nd_hide(mut vm,parent,"running",SLOT_FALSE)
+        prom_fulfill(mut vm,id,SLOT_UNDEF)
+    }
+}

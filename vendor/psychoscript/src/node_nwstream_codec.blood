@@ -1,0 +1,146 @@
+namespace ps
+
+priv fn nweb_codec(mut vm: Vm, obj: Slot, op: u64, a: Slot, b: Slot) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    let t = nd_obj(mut vm)
+    if op == 6113 || op == 6114 {
+        let encoder = op == 6113
+        let codec = if encoder { nweb_new(mut vm,"TextEncoder",[]) } else { nweb_new(mut vm,"TextDecoder",[a,b]) }
+        nd_set(mut vm,t,"codec",codec)
+        nweb_label(mut vm,t,"high","")
+        nweb_bind(mut vm,t,"transform",if encoder { 6283u64 } else { 6285u64 },t)
+        nweb_bind(mut vm,t,"flush",if encoder { 6284u64 } else { 6286u64 },t)
+    } else {
+        let format = nd_text(mut vm,a)
+        let compress = op == 6115
+        let method = if format == "deflate" { if compress { "createDeflate" } else { "createInflate" } }
+        else if format == "deflate-raw" { if compress { "createDeflateRaw" } else { "createInflateRaw" } }
+        else if format == "gzip" { if compress { "createGzip" } else { "createGunzip" } }
+        else if format == "zstd" { if compress { "createZstdCompress" } else { "createZstdDecompress" } }
+        else { "" }
+        if method.len() == 0 {
+            let f = nd_internal(mut vm,"badValue")
+            let key = nd_str(mut vm,"format")
+            let why = nd_str(mut vm,"must be one of: 'deflate', 'deflate-raw', 'gzip', 'zstd'")
+            let e = nd_call(mut vm,f,SLOT_UNDEF,[key,a,why])
+            return nweb_throw(mut vm,e)
+        }
+        let zlib = nd_load(mut vm,"zlib")
+        let z = nd_invoke(mut vm,zlib,method,[])
+        nd_set(mut vm,t,"zlib",z)
+        nweb_bind(mut vm,t,"start",6287u64,t)
+        nweb_bind(mut vm,t,"transform",6288u64,t)
+        nweb_bind(mut vm,t,"flush",6289u64,t)
+    }
+    if vm.has_exception { return SLOT_UNDEF }
+    let stream = nweb_make(mut vm,6u64,[t])
+    if vm.has_exception { return SLOT_UNDEF }
+    let state = nweb_state(mut vm,stream)
+    nweb_attach(mut vm,obj,state)
+    obj
+}
+
+// Keep the trailing high surrogate in the VM string table across chunks.
+// Conversion to Blood UTF-8 before concatenation would discard that code unit.
+priv fn nweb_encode(mut vm: Vm, env: Slot, flush: bool, a: Slot, b: Slot) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    let high = nd_get(mut vm,env,"high")
+    if flush {
+        if ops_truthy(vm,high) {
+            let replacement = nweb_array(mut vm,[val_num(239.0),val_num(191.0),val_num(189.0)])
+            let bytes = nweb_new(mut vm,"Uint8Array",[replacement])
+            let _ = nd_invoke(mut vm,a,"enqueue",[bytes])
+        }
+        return SLOT_UNDEF
+    }
+    let string = nd_global(mut vm,"String")
+    let text = nd_call(mut vm,string,SLOT_UNDEF,[a])
+    let joined = nd_invoke(mut vm,high,"concat",[text])
+    if vm.has_exception || !val_is_str(joined) { return SLOT_UNDEF }
+    nweb_label(mut vm,env,"high","")
+    let id = val_as_id(joined)
+    let n = str_len_utf16(vm.strs,id)
+    if n == 0 { return SLOT_UNDEF }
+    let last = str_unit(vm.strs,id,n-1u64)
+    let input = joined
+    if last >= 0xd800u16 && last < 0xdc00u16 {
+        let keep = str_slice_utf16(mut vm.strs,id,n-1u64,n)
+        nd_set(mut vm,env,"high",val_str(keep))
+        let prefix = str_slice_utf16(mut vm.strs,id,0u64,n-1u64)
+        input = nd_root(mut vm,val_str(prefix))
+    }
+    if ops_truthy(vm,input) {
+        let encoder = nd_get(mut vm,env,"codec")
+        let bytes = nd_invoke(mut vm,encoder,"encode",[input])
+        let _ = nd_invoke(mut vm,b,"enqueue",[bytes])
+    }
+    SLOT_UNDEF
+}
+
+priv fn nweb_zlisten(mut vm: Vm, z: Slot, event: str, op: u64, env: Slot, once: bool) needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    let key = nd_str(mut vm,event)
+    let cb = nd_closure(mut vm,"",op,1u8,env)
+    let _ = nd_invoke(mut vm,z,if once { "once" } else { "on" },[key,cb])
+}
+
+priv fn nweb_codec_op(mut vm: Vm, op: u64, target: Slot, env: Slot, a: Slot, b: Slot) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    if op <= 6282 {
+        let state = nweb_state(mut vm,target)
+        let t = nd_get(mut vm,state,"transformer")
+        let codec = nd_get(mut vm,t,"codec")
+        return nd_get(mut vm,codec,if op == 6280 { "encoding" } else if op == 6281 { "fatal" } else { "ignoreBOM" })
+    }
+    if op <= 6284 { return nweb_encode(mut vm,env,op == 6284,a,b) }
+    if op <= 6286 {
+        let codec = nd_get(mut vm,env,"codec")
+        let out = if op == 6286 { nd_invoke(mut vm,codec,"decode",[]) }
+        else {
+            let options = nweb_obj(mut vm,"stream",SLOT_TRUE)
+            nd_invoke(mut vm,codec,"decode",[a,options])
+        }
+        if ops_truthy(vm,out) {
+            let _ = nd_invoke(mut vm,if op == 6286 { a } else { b },"enqueue",[out])
+        }
+        return SLOT_UNDEF
+    }
+    if op == 6290 {
+        let bytes = nweb_new(mut vm,"Uint8Array",[a])
+        return nd_invoke(mut vm,env,"enqueue",[bytes])
+    }
+    if op == 6291 {
+        let key = nd_get(mut vm,a,"code")
+        let code = if val_is_nullish(key) { "ERR_INVALID_STATE" } else { nd_text(mut vm,key) }
+        let msg = nweb_text(mut vm,a,"message")
+        let e = nweb_coded(mut vm,code,msg)
+        return nd_invoke(mut vm,env,"error",[e])
+    }
+    if op >= 6292 {
+        let failed = op == 6293 || (op == 6292 && ops_truthy(vm,a))
+        nweb_done(mut vm,env,if failed { a } else { SLOT_UNDEF },failed)
+        return SLOT_UNDEF
+    }
+    let z = nd_get(mut vm,env,"zlib")
+    if op == 6287 {
+        nweb_zlisten(mut vm,z,"data",6290u64,a,false)
+        nweb_zlisten(mut vm,z,"error",6291u64,a,false)
+        return SLOT_UNDEF
+    }
+    let gate = nweb_gate(mut vm)
+    if op == 6288 {
+        let value = if val_is_str(a) {
+            let buffer = nd_global(mut vm,"Buffer")
+            nd_invoke(mut vm,buffer,"from",[a])
+        } else if val_is_obj(a) && vm_obj_kind(vm,val_as_id(a)) == KIND_STORAGE {
+            nweb_new(mut vm,"Uint8Array",[a])
+        } else { a }
+        let cb = nd_closure(mut vm,"",6292u64,1u8,gate)
+        let _ = nd_invoke(mut vm,z,"write",[value,cb])
+    } else {
+        nweb_zlisten(mut vm,z,"error",6293u64,gate,true)
+        nweb_zlisten(mut vm,z,"end",6294u64,gate,true)
+        let _ = nd_invoke(mut vm,z,"end",[])
+    }
+    if vm.has_exception {
+        let e = nweb_catch(mut vm)
+        nweb_done(mut vm,gate,e,true)
+    }
+    gate
+}

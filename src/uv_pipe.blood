@@ -1,0 +1,390 @@
+namespace blood_repl
+
+// libuv named pipes. The file handle is at 280.
+
+priv const PIPE_RW: u32 = 0xc0000000u32
+
+@export("uv_pipe_init") pub fn uv_pipe_init(l: u64, h: u64, ipc: i32) -> i32 { provide { std.Unsafe } { provide { Win, Uv, Sock } {
+setup_stream(l,h,7u32,576u64)
+store32(h + S_IPC,if ipc != 0 { 1u32 } else { 0u32 })
+0i32
+} } }
+/// Hooks a pipe handle to the loop. Handles opened for synchronous use skip the port.
+priv fn adopt_pipe(h: u64, file: u64) -> i32 needs { std.Unsafe, Win } {
+    let info = alloc(24u64)
+    let sync = Win.query_file(file,info,info + 16u64,4u32,16u32) == 0 && (load32(info + 16u64) & 48u32) != 0
+    free_mem(info)
+    if sync { mark(h,SYNC,true) } else if !attach(load64(h + U_LOOP),file) { mark(h,EMULATED,true) }
+    store64(h + 280u64,file)
+    0
+}
+@export("uv_pipe_open") pub fn uv_pipe_open(h: u64, fd: i32) -> i32 { provide { std.Unsafe } { provide { Win, Uv, Sock } {
+let file = file_of(fd)
+if file == 0 { return -4083 }
+let status = adopt_pipe(h,file)
+if status != 0 { return -4071 }
+store64(h + S_FD,(fd + 1i32).to_u64())
+let info = alloc(24u64)
+let ok = Win.query_file(file,info,info + 16u64,4u32,8u32) == 0
+let access = load32(info + 16u64)
+free_mem(info)
+if !ok || (access & 1u32) != 0 { mark(h,READABLE,true) }
+if !ok || (access & 2u32) != 0 { mark(h,WRITABLE,true) }
+mark(h,CONNECTED,true)
+0i32
+} } }
+
+priv fn bind_pipe(h: u64, name: u64, size: u64, flags: u32) -> i32 needs { std.Unsafe, Win } {
+    if (flags & 0xfffffffeu32) != 0 || name == 0 || size == 0 { return -4071 }
+    for i in 0u64..size { if load8(name + i) == 0 { return -4071 } }
+    if has(h,BOUND) || has(h,CLOSING) { return -4071 }
+    if size > 256 && (flags & 1u32) != 0 { return -4071 }
+    let wide = to_wide(name,size)
+    let file = Win.new_pipe(wide.0,0x400c0003u32,0u32,255u32,65536u32,65536u32,0u32,0u64)
+    if file == 0xffffffffffffffffu64 {
+        let code = Win.last_error()
+        free_mem(wide.0)
+        return if code == 5 { -4091i32 } else if code == 3 || code == 123 { -4092i32 } else { sys_error(code) }
+    }
+    store64(h + 280u64,file)
+    store64(h + S_PIPE_NAME,wide.0)
+    mark(h,BOUND,true)
+    0
+}
+@export("uv_pipe_bind") pub fn uv_pipe_bind(h: u64, name: u64) -> i32 { provide { std.Unsafe } { provide { Win, Uv, Sock } {
+bind_pipe(h,name,c_len(name),0u32)
+} } }
+@export("uv_pipe_bind2") pub fn uv_pipe_bind2(h: u64, name: u64, size: u64, flags: u32) -> i32 { provide { std.Unsafe } { provide { Win, Uv, Sock } {
+bind_pipe(h,name,size,flags)
+} } }
+@export("uv_pipe_pending_instances") pub fn uv_pipe_pending_instances(_h: u64, _count: i32) { provide { std.Unsafe } { provide { Win, Uv, Sock } {
+return
+} } }
+priv fn listen_pipe(h: u64, callback: u64) -> i32 needs { std.Unsafe, Win } {
+    if load32(h + S_IPC) != 0 || !has(h,BOUND) { return -4071 }
+    if has(h,READING) { return -4069 }
+    store64(h + S_ON_CONNECT,callback)
+    if has(h,LISTENING) { return 0 }
+    mark(h,LISTENING,true)
+    start_handle(h)
+    let first = load64(h + 280u64)
+    store64(h + 280u64,0u64)
+    wait_client(h,first)
+    0
+}
+/// Waits for a client on one server instance.
+priv fn wait_client(h: u64, file: u64) needs { std.Unsafe, Win } {
+    let l = load64(h + U_LOOP)
+    let o = new_op(OP_LISTEN,l,h,0u64)
+    if o == 0 { return }
+    store64(o + O_A,file)
+    store64(h + S_LISTEN_OP,o)
+    store64(h + 280u64,file)
+    if !attach(l,file) { soon(o,last_status())
+return }
+    let code = file_code(Win.connect_pipe(file,o))
+    // The client may already be there.
+    if code == 535 { soon(o,0i32) } else { launched(h,o,code) }
+}
+priv fn finish_listen(o: u64) needs { std.Unsafe, Win, Uv } {
+    let h = load64(o + O_HANDLE)
+    let file = load64(o + O_A)
+    let status = op_status(o)
+    end_op(o)
+    store64(h + S_LISTEN_OP,0u64)
+    if has(h,CLOSING) { return }
+    if status != 0 { let _ = Win.close_handle(file)
+store64(h + 280u64,0u64)
+Uv.status(load64(h + S_ON_CONNECT),h,status) }
+    else { push_waiting(h,file) }
+    let next = Win.new_pipe(load64(h + S_PIPE_NAME),0x40040003u32,0u32,255u32,65536u32,65536u32,0u32,0u64)
+    if next != 0xffffffffffffffffu64 { wait_client(h,next) } else { store64(h + 280u64,0u64) }
+    if status == 0 { Uv.status(load64(h + S_ON_CONNECT),h,0i32) }
+}
+priv fn accept_pipe(server: u64, client: u64) -> i32 needs { std.Unsafe, Win, Sock } {
+    if load32(server + S_IPC) != 0 {
+        let info = pop_socket(server)
+        if info == 0 { return -4088 }
+        if !is_tcp(client) { free_mem(info)
+return -4071 }
+        let s = Sock.socket(-1i32,-1i32,-1i32,info + 8u64,0u32,1u32)
+        let linked = load32(info) == 4
+        free_mem(info)
+        if s == 0xffffffffffffffffu64 { return sock_status() }
+        let name = alloc(32u64)
+        let size = alloc(8u64)
+        storei(size,28i32)
+        let family = if Sock.local_name(s,name,size) == 0 { family_of(name) } else { 2i32 }
+        free_mem(name)
+        free_mem(size)
+        let status = adopt_socket(client,s,family)
+        if status != 0 { return status }
+        mark(client,BOUND,true)
+        if linked { mark(client,READABLE | WRITABLE | CONNECTED,true) } else { mark(client,SHARED_LISTENER,true) }
+        return 0
+    }
+    let file = pop_waiting(server)
+    if file == 0 { return -4088 }
+    // The instance already belongs to this loop's port.
+    store64(client + 280u64,file)
+    mark(client,READABLE | WRITABLE | CONNECTED,true)
+    0
+}
+
+priv fn connect_pipe(req: u64, h: u64, name: u64, size: u64, flags: u32, callback: u64) -> i32 needs { std.Unsafe, Win } {
+    if (flags & 0xfffffffeu32) != 0 || name == 0 || size == 0 { return -4071 }
+    for i in 0u64..size { if load8(name + i) == 0 { return -4071 } }
+    if size > 256 && (flags & 1u32) != 0 { return -4071 }
+    let l = load64(h + U_LOOP)
+    let o = new_op(OP_CONNECT,l,h,req)
+    if o == 0 { return -4057 }
+    setup_req(req,2u32)
+    store64(req + 112u64,callback)
+    store64(req + 120u64,h)
+    let wide = to_wide(name,size).0
+    if load64(h + S_PIPE_NAME) == 0 { store64(h + S_PEER,wide_copy(wide)) }
+    count_req(l,true)
+    let file = open_client(wide)
+    let code = if file == 0 { Win.last_error() } else { 0u32 }
+    store64(o + O_A,file)
+    if code == 231 {
+        // Waiting for a busy server blocks, so that happens on the pool.
+        store64(o + O_B,wide)
+        submit_op(o,WORK_PIPE)
+    } else {
+        free_mem(wide)
+        soon(o,sys_error(code))
+    }
+    0
+}
+priv fn open_client(name: u64) -> u64 needs { Win } {
+    for access in [PIPE_RW,0x80000100u32,0x40000080u32] {
+        let file = Win.open_file(name,access,0u32,0u64,3u32,0x40000000u32,0u64)
+        if file != 0xffffffffffffffffu64 { return file }
+        if Win.last_error() != 5 { break }
+    }
+    0
+}
+/// Opens the client end. O_A receives the handle.
+priv fn run_connect(o: u64) needs { std.Unsafe, Win } {
+    let name = load64(o + O_B)
+    let file = open_client(name)
+    for _try in 0u32..30u32 {
+        if file != 0 || Win.last_error() != 231 { break }
+        if Win.wait_pipe(name,1000u32) == 0 && Win.last_error() != 121 { break }
+        file = open_client(name)
+    }
+    if file == 0 { storei(o + O_STATUS,last_status()) } else { store64(o + O_A,file) }
+    free_mem(name)
+    store64(o + O_B,0u64)
+}
+@export("uv_pipe_connect") pub fn uv_pipe_connect(req: u64, h: u64, name: u64, callback: u64) { provide { std.Unsafe } { provide { Win, Uv, Sock } {
+let status = connect_pipe(req,h,name,c_len(name),0u32,callback)
+if status != 0 { setup_req(req,2u32)
+store64(req + 112u64,callback)
+store64(req + 120u64,h)
+let _ = defer_call(load64(h + U_LOOP),h,req,callback,status) }
+} } }
+@export("uv_pipe_connect2") pub fn uv_pipe_connect2(req: u64, h: u64, name: u64, size: u64, flags: u32, callback: u64) -> i32 { provide { std.Unsafe } { provide { Win, Uv, Sock } {
+connect_pipe(req,h,name,size,flags,callback)
+} } }
+/// Closes the file and keeps the handle.
+priv fn drop_pipe(h: u64) needs { std.Unsafe, Win } {
+    let file = load64(h + 280u64)
+    let fd = load64(h + S_FD)
+    if file != 0 && !has(h,SYNC) { let _ = Win.cancel_io(file,0u64) }
+    if fd != 0 { if fd > 3 { let _ = Win.close_fd(fd.to_i32() - 1i32) } } else if file != 0 { let _ = Win.close_handle(file) }
+    store64(h + 280u64,0u64)
+    store64(h + S_FD,0u64)
+}
+priv fn finish_flush(o: u64) needs { std.Unsafe, Win, Uv, Sock } {
+    let h = load64(o + O_HANDLE)
+    end_op(o)
+    if has(h,CLOSING) { return }
+    if has(h,READABLE) {
+        // The other end may never close, so give its last data a moment and then report the end.
+        let t = alloc(160u64)
+        setup_handle(load64(h + U_LOOP),t,13u32)
+        store64(t + T_CALL,0u64)
+        mark(t,INTERNAL,true)
+        set_ref(t,false)
+        store64(t,h)
+        store64(h + S_EOF,t)
+        if load64(h + S_READ_OP) != 0 { start_eof_timer(h) }
+    } else { drop_pipe(h) }
+    end_shutdown(h,0i32)
+}
+priv fn start_eof_timer(h: u64) needs { std.Unsafe, Win } {
+    if load64(h + S_EOF) != 0 { let _ = start_timer(load64(h + S_EOF),own_proc(c"br_pipe_eof"),50u64,0u64) }
+}
+priv fn stop_eof_timer(h: u64) needs { std.Unsafe } { if load32(h + U_TYPE) == 7 && load64(h + S_EOF) != 0 { unlink_timer(load64(h + S_EOF)) } }
+priv fn drop_eof_timer(h: u64) needs { std.Unsafe, Win } {
+    if load32(h + U_TYPE) != 7 || load64(h + S_EOF) == 0 { return }
+    drop_timer(load64(h + S_EOF))
+    free_mem(load64(h + S_EOF))
+    store64(h + S_EOF,0u64)
+}
+@export("br_pipe_eof") pub fn br_pipe_eof(t: u64) { provide { std.Unsafe } { provide { Win, Uv, Sock } {
+let h = load64(t)
+let o = load64(h + S_READ_OP)
+// Data may have arrived in this very turn.
+if o != 0 && load64(o) != 0x103 && !has(h,SYNC) { return }
+drop_eof_timer(h)
+drop_pipe(h)
+read_failed(h,-4095i32)
+} } }
+priv fn close_pipe(h: u64) needs { std.Unsafe, Win, Sock } {
+    drop_pipe(h)
+    while load64(h + S_WAITING) != 0 { let _ = Win.close_handle(pop_waiting(h)) }
+    while load64(h + S_SOCKETS) != 0 { free_mem(pop_socket(h)) }
+    free_mem(load64(h + S_PIPE_NAME))
+    store64(h + S_PIPE_NAME,0u64)
+    free_mem(load64(h + S_PEER))
+    store64(h + S_PEER,0u64)
+}
+priv fn pipe_text(h: u64, at: u64, out: u64, size: u64) -> i32 needs { std.Unsafe, Win } {
+    if out == 0 || size == 0 || load64(size) == 0 { return -4071 }
+    if at == 0 { store8(out,0u8)
+store64(size,0u64)
+return if has(h,CONNECTED) || has(h,BOUND) { 0i32 } else { -4083i32 } }
+    let text = from_wide(at,wide_len(at))
+    let value = text_at(text.0,text.1)
+    free_mem(text.0)
+    sized_text(value,out,size)
+}
+@export("uv_pipe_getsockname") pub fn uv_pipe_getsockname(h: u64, out: u64, size: u64) -> i32 { provide { std.Unsafe } { provide { Win, Uv, Sock } {
+pipe_text(h,load64(h + S_PIPE_NAME),out,size)
+} } }
+@export("uv_pipe_getpeername") pub fn uv_pipe_getpeername(h: u64, out: u64, size: u64) -> i32 { provide { std.Unsafe } { provide { Win, Uv, Sock } {
+if !has(h,CONNECTED) { return if has(h,BOUND) { -4053i32 } else { -4083i32 } }
+pipe_text(h,load64(h + S_PEER),out,size)
+} } }
+@export("uv_pipe_chmod") pub fn uv_pipe_chmod(h: u64, mode: i32) -> i32 { provide { std.Unsafe } { provide { Win, Uv, Sock } {
+if load64(h + 280u64) == 0 { return -4083 }
+if mode < 1 || mode > 3 { return -4071 }
+let text = forever(if mode == 1 { "D:(A;;GA;;;OW)(A;;GR;;;WD)" } else if mode == 2 { "D:(A;;GA;;;OW)(A;;GW;;;WD)" } else { "D:(A;;GA;;;OW)(A;;GRGW;;;WD)" })
+let slot = alloc(8u64)
+let status = if Win.make_security(text,1u32,slot,0u64) == 0 || Win.set_security(load64(h + 280u64),4u32,load64(slot)) == 0 { last_status() } else { 0i32 }
+let _ = Win.local_free(load64(slot))
+free_mem(slot)
+status
+} } }
+@export("uv_pipe") pub fn uv_pipe(out: u64, read_flags: i32, write_flags: i32) -> i32 { provide { std.Unsafe } { provide { Win, Uv, Sock } {
+let r: u64 = 0u64
+let w: u64 = 0u64
+let status = pipe_pair(mut r,mut w,(read_flags & 64i32) != 0,(write_flags & 64i32) != 0,false)
+if status != 0 { return status }
+storei(out,Win.open_fd(r,0x8000i32))
+storei(out + 4u64,Win.open_fd(w,0x8000i32))
+0i32
+} } }
+/// Creates a connected pipe. The first end reads, and also writes when `duplex` is set.
+priv fn pipe_pair(mut first: u64, mut second: u64, first_async: bool, second_async: bool, duplex: bool) -> i32 needs { std.Unsafe, Win } {
+    let g = process_state()
+    store64(g + G_ID,load64(g + G_ID) + 1u64)
+    let id = load64(g + G_ID)
+    let text = c_copy(std.bytes.of_str("\\\\?\\pipe\\blood-repl\\${Win.process_id()}-$id-${now_ns()}"))
+    let name = to_wide(text,c_len(text))
+    free_mem(text)
+    let mode = 0x000c0000u32 | (if duplex { 3u32 } else { 1u32 }) | (if first_async { 0x40000000u32 } else { 0u32 })
+    first = Win.new_pipe(name.0,mode | 0x00080000u32,0u32,1u32,65536u32,65536u32,0u32,0u64)
+    if first == 0xffffffffffffffffu64 { free_mem(name.0)
+return last_status() }
+    second = Win.open_file(name.0,if duplex { PIPE_RW } else { 0x40000080u32 },0u32,0u64,3u32,if second_async { 0x40000000u32 } else { 0u32 },0u64)
+    free_mem(name.0)
+    if second == 0xffffffffffffffffu64 { let status = last_status()
+let _ = Win.close_handle(first)
+return status }
+    0
+}
+
+// Message framing on IPC pipes: flags, reserved, data length, reserved, then an optional
+// WSAPROTOCOL_INFOW with a trailing error word. This is libuv's own wire format.
+priv const SOCKET_INFO: u64 = 632u64
+priv fn frame_size(sent: u64) -> u64 { if sent == 0 { 16u64 } else { 16u64 + SOCKET_INFO } }
+priv fn write_frame(p: u64, h: u64, sent: u64, size: u64) -> i32 needs { std.Unsafe, Win, Sock } {
+    let flags = if size > 0 { 1u32 } else { 0u32 }
+    if sent != 0 {
+        flags = flags | (if has(sent,CONNECTED) { 6u32 } else { 2u32 })
+        let peer: u32 = 0u32
+        let file = load64(h + 280u64)
+        if load64(h + S_PEER) == 0 { let _ = Win.pipe_client(file,mut peer) } else { let _ = Win.pipe_server(file,mut peer) }
+        if peer == Win.process_id() && load32(h + S_IPC) > 1 { peer = load32(h + S_IPC) }
+        // A shared server must already be listening when the receiver imports it.
+        if !has(sent,CONNECTED) && !has(sent,LISTENING) && !has(sent,SHARED_LISTENER) {
+            if !has(sent,BOUND) { return -4049 }
+            if loadi(sent + 280u64) == 0 && Sock.listen(load64(sent + 272u64),2147483647i32) != 0 { return sock_status() }
+            mark(sent,SHARED_LISTENER,true)
+        }
+        if Sock.duplicate(load64(sent + 272u64),peer,p + 16u64) != 0 { return sock_status() }
+    }
+    store32(p,flags)
+    store32(p + 4u64,0u32)
+    store32(p + 8u64,size.to_u32())
+    store32(p + 12u64,0u32)
+    0
+}
+/// Reads exactly `size` framing bytes. The sender writes a frame at once, so they are on their way.
+priv fn read_exact(h: u64, p: u64, size: u64) -> bool needs { std.Unsafe, Win, Uv } {
+    let at = 0u64
+    while at < size {
+        let n = pipe_now(load64(h + 280u64),p + at,(size - at).to_u32(),false,true)
+        if n <= 0 { read_failed(h,if n == 0 { -4095i32 } else { n.to_i32() })
+return false }
+        at += n.to_u64()
+    }
+    true
+}
+priv fn read_ipc(h: u64) needs { std.Unsafe, Win, Uv } {
+    while has(h,READING) && !has(h,CLOSING) && pipe_ready(h) > 0 {
+        let left = load64(h + S_FRAME)
+        if left > 0 {
+            let n = read_pipe(h,left)
+            if has(h,CLOSING) { return }
+            store64(h + S_FRAME,left - n)
+            // Return to the loop between IPC payloads so queued close and connect callbacks can run.
+            return
+        }
+        let p = alloc(16u64)
+        let ok = read_exact(h,p,16u64)
+        let flags = load32(p)
+        let size = load32(p + 8u64).to_u64()
+        free_mem(p)
+        if !ok { return }
+        if flags > 7 { read_failed(h,-4079i32)
+return }
+        if (flags & 2u32) != 0 {
+            // Node: next, connection flag, protocol info.
+            let info = alloc(SOCKET_INFO + 16u64)
+            if !read_exact(h,info + 16u64,SOCKET_INFO) { free_mem(info)
+return }
+            store32(info + 8u64,flags & 4u32)
+            let last = h + S_SOCKETS
+            while load64(last) != 0 { last = load64(last) }
+            store64(last,info)
+        }
+        store64(h + S_FRAME,size)
+    }
+}
+/// Removes the first received socket. The result starts with the connection flag at 0 and the
+/// protocol info at 8.
+priv fn pop_socket(h: u64) -> u64 needs { std.Unsafe, Win } {
+    let n = load64(h + S_SOCKETS)
+    if n == 0 { return 0 }
+    store64(h + S_SOCKETS,load64(n))
+    let out = alloc(SOCKET_INFO + 8u64)
+    store32(out,load32(n + 8u64))
+    let _ = Win.copy(out + 8u64,n + 16u64,SOCKET_INFO)
+    free_mem(n)
+    out
+}
+@export("uv_pipe_pending_count") pub fn uv_pipe_pending_count(h: u64) -> i32 { provide { std.Unsafe } { provide { Win, Uv, Sock } {
+let n = 0i32
+let at = load64(h + S_SOCKETS)
+while at != 0 { n += 1i32
+at = load64(at) }
+n
+} } }
+@export("uv_pipe_pending_type") pub fn uv_pipe_pending_type(h: u64) -> i32 { provide { std.Unsafe } { provide { Win, Uv, Sock } {
+if load64(h + S_SOCKETS) == 0 { 0i32 } else { 12i32 }
+} } }

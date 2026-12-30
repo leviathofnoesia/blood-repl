@@ -1,0 +1,146 @@
+namespace ps
+
+priv fn nps_fail(mut vm: Vm, kind: str, code: str, message: str) -> Slot {
+    bi_typed_buf_throw_coded(mut vm,kind,message,code)
+    SLOT_UNDEF
+}
+
+priv fn nps_validate(mut vm: Vm, kind: str, item: Slot, name: str) -> bool needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    let check = nd_internal(mut vm,"need")
+    let field = nd_str(mut vm,name)
+    let _ = nd_invoke(mut vm,check,kind,[item,field])
+    !vm.has_exception && !vm.has_fatal
+}
+
+priv fn nps_bad_type(mut vm: Vm, name: str, expected: str, value: Slot) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    let f = nd_internal(mut vm,"badType")
+    let field = nd_str(mut vm,name)
+    let kind = nd_str(mut vm,expected)
+    let err = nd_call(mut vm,f,SLOT_UNDEF,[field,kind,value])
+    if !vm.has_exception && !vm.has_fatal { vm_throw(mut vm,err) }
+    SLOT_UNDEF
+}
+
+priv fn nps_ok(mut vm: Vm, result: Slot, syscall: str, path: Slot, dest: Slot) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    if !val_is_obj(result) { return result }
+    let check = nd_internal(mut vm,"failed")
+    let failed = nd_call(mut vm,check,SLOT_UNDEF,[result])
+    if !ops_truthy(vm,failed) { return result }
+    let f = nd_internal(mut vm,"systemError")
+    let call = nd_str(mut vm,syscall)
+    let err = nd_call(mut vm,f,SLOT_UNDEF,[result,call,path,dest])
+    if !vm.has_exception && !vm.has_fatal { vm_throw(mut vm,err) }
+    SLOT_UNDEF
+}
+
+priv fn nps_time(mut vm: Vm, op: u64, prev: Slot) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    let clock = nd_internal(mut vm,"now")
+    let current = nd_call(mut vm,clock,SLOT_UNDEF,[])
+    if !val_is_num(current) { return SLOT_UNDEF }
+    if op == 3202 {
+        let started = nd_internal(mut vm,"started")
+        return val_num((val_as_num(current)-val_as_num(started))/1000.0)
+    }
+    let ns = std.f64.round(val_as_num(current)*1000000.0)
+    if op == 3201 {
+        let big = nd_global(mut vm,"BigInt")
+        return nd_call(mut vm,big,SLOT_UNDEF,[val_num(ns)])
+    }
+    let seconds = (ns / 1000000000.0).floor()
+    let remainder = ns - seconds*1000000000.0
+    if !val_is_undef(prev) {
+        if !bi_arr_is_array(vm,prev) { return nps_bad_type(mut vm,"time","an instance of Array",prev) }
+        let len = bi_arr_len(mut vm,prev)
+        if len != 2 {
+            let f = nd_internal(mut vm,"badRange")
+            let field = nd_str(mut vm,"time")
+            let expected = nd_str(mut vm,"2")
+            let err = nd_call(mut vm,f,SLOT_UNDEF,[field,expected,val_num(len.to_f64())])
+            if !vm.has_exception && !vm.has_fatal { vm_throw(mut vm,err) }
+            return SLOT_UNDEF
+        }
+        let s = bi_arr_get(mut vm,prev,0)
+        let .Some(last) = ops_to_number(mut vm,s) else { return SLOT_UNDEF }
+        let n = bi_arr_get(mut vm,prev,1)
+        let .Some(tail) = ops_to_number(mut vm,n) else { return SLOT_UNDEF }
+        seconds -= last
+        remainder -= tail
+        if remainder < 0.0 { seconds -= 1.0; remainder += 1000000000.0 }
+    }
+    as_array(mut vm,[val_num(seconds),val_num(remainder)])
+}
+
+priv fn nps_cpu(mut vm: Vm, op: u64, prev: Slot) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    let usage = nd_host(mut vm,"os.usage",[val_u32(if op == 3204 { 1u32 } else { 0u32 })])
+    let values = nps_ok(mut vm,usage,"uv_getrusage",SLOT_UNDEF,SLOT_UNDEF)
+    if !bi_arr_is_dense(vm,values) { return SLOT_UNDEF }
+    let result = nd_obj(mut vm)
+    let diff = op != 3205 && !val_is_undef(prev)
+    if diff && !nps_validate(mut vm,"object",prev,"prevValue") { return SLOT_UNDEF }
+    let offset = 0u64
+    for key in ["user","system"] {
+        let seconds = bi_arr_get(mut vm,values,offset)
+        let micros = bi_arr_get(mut vm,values,offset+1u64)
+        let duration = val_as_num(seconds)*1000000.0 + val_as_num(micros)
+        if diff {
+            let previous = nd_get(mut vm,prev,key)
+            if !val_is_num(previous) { return nps_bad_type(mut vm,"prevValue.$key","of type number",previous) }
+            let prior = val_as_num(previous)
+            if !(prior >= 0.0 && prior <= 9007199254740991.0) {
+                let f = nd_internal(mut vm,"badValue")
+                let field = nd_str(mut vm,"prevValue.$key")
+                let err = nd_call(mut vm,f,SLOT_UNDEF,[field,previous])
+                if !vm.has_exception && !vm.has_fatal { vm_throw(mut vm,err) }
+                return SLOT_UNDEF
+            }
+            duration -= prior
+        }
+        let name = if op == 3205 { "${key}CPUTime" } else { key.clone() }
+        nd_set(mut vm,result,name,val_num(duration))
+        offset += 2u64
+    }
+    if op == 3205 {
+        for name in ["maxRSS","sharedMemorySize","unsharedDataSize","unsharedStackSize","minorPageFault","majorPageFault",
+                     "swappedOut","fsRead","fsWrite","ipcSent","ipcReceived","signalsCount","voluntaryContextSwitches","involuntaryContextSwitches"] {
+            let item = bi_arr_get(mut vm,values,offset)
+            nd_set(mut vm,result,name,item)
+            offset += 1u64
+        }
+    }
+    result
+}
+
+priv fn nps_metrics(mut vm: Vm, ctx: Slot, op: u64, args: Vec<Slot>) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    let prev = bi_core_arg(args,0)
+    if op <= 3202 { return nps_time(mut vm,op,prev) }
+    if op <= 3205 { return nps_cpu(mut vm,op,prev) }
+    if op <= 3209 {
+        let memory = nd_host(mut vm,"os.memory",[])
+        let which = if op == 3208 { 4u64 } else if op == 3209 { 2u64 } else { 3u64 }
+        let bytes = bi_arr_get(mut vm,memory,which)
+        if op != 3206 { return bytes }
+        let result = nd_obj(mut vm)
+        let weak = nd_internal(mut vm,"weak")
+        let heap = nd_call(mut vm,weak,SLOT_UNDEF,[val_u32(13)])
+        nd_set(mut vm,result,"rss",bytes)
+        nd_set(mut vm,result,"heapTotal",heap)
+        nd_set(mut vm,result,"heapUsed",heap)
+        nd_set(mut vm,result,"external",val_u32(0))
+        nd_set(mut vm,result,"arrayBuffers",val_u32(0))
+        return result
+    }
+    if op == 3211 { return nps_fail(mut vm,"Error","ERR_FEATURE_UNAVAILABLE","Diagnostic reports cannot be written") }
+    let p = nd_get(mut vm,ctx,"p")
+    let report = nd_obj(mut vm)
+    let header = nd_obj(mut vm)
+    for field in [("nodejsVersion","version"),("platform","platform"),("arch","arch"),("processId","pid"),("commandLine","argv")] {
+        let value = nd_get(mut vm,p,field.1)
+        nd_set(mut vm,header,field.0,value)
+    }
+    let dir = nd_invoke(mut vm,p,"cwd",[])
+    nd_set(mut vm,header,"cwd",dir)
+    nd_set(mut vm,report,"header",header)
+    let usage = nd_invoke(mut vm,p,"resourceUsage",[])
+    nd_set(mut vm,report,"resourceUsage",usage)
+    report
+}

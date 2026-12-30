@@ -1,0 +1,25 @@
+namespace blood_repl
+
+priv fn child_process(name: str, args: Vec<ps.Value>, timeout: u64) -> ps.Return needs { std.Unsafe, Win, Http } {
+    if name == "child.spawn" {
+        let command = arg_text(args,0)
+        let cwd = arg_text(args,1)
+        let env = arg_text(args,2)
+        if command.contains("\x00") || cwd.contains("\x00") || env.len() != 0 && !env.ends_with("\x00") { return fault("Invalid command parameters") }
+        let id = child_spawn(command,cwd,env,timeout)
+        return number_return(id.to_f64())
+    }
+    let id = number_arg(args,0).to_u32()
+    if name == "child.drop" { child_drop(id); return number_return(0.0) }
+    if name == "child.op" { return number_return(child_op(id,number_arg(args,1).to_i32())) }
+    if name == "child.write" && args.len() == 2 && args[1u64] is .Bytes { data } { return number_return(child_write(id,data).to_f64()) }
+    if name == "child.read" {
+        let data = Vec.filled<u8>(16384u64,0u8)
+        let n = child_read(id,number_arg(args,1).to_i32(),mut data)
+        if n <= 0 { return number_return(n.to_f64()) }
+        if n == 1 { return .Value { value: .Null } }
+        data.truncate(n.to_u64()-1u64)
+        return .Value { value: .Bytes { data: move data } }
+    }
+    fault("Invalid child process operation")
+}

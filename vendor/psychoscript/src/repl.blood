@@ -1,0 +1,242 @@
+/// Independent submissions share VM cells, including bindings captured by closures.
+namespace ps
+
+@derive(Copy)
+priv struct ReplName {
+    name: u32
+    cell: u32
+    constant: bool
+}
+
+pub struct Repl {
+    rt: Runtime
+    names: Vec<ReplName>
+    previous: str
+    previous_entry: u32
+    retained_bytes: u64
+    ready: bool
+}
+
+pub fn repl_new() -> Repl needs { std.sys.Clock } {
+    Repl { rt: rt_new(), names: [], previous: "", previous_entry: 0xffff_ffffu32, retained_bytes: 0u64, ready: false }
+}
+
+priv fn repl_import(mut c: Comp, names: Vec<ReplName>, strs: StrTable, src: str) {
+    // A literal name must occur in the source to be referenced, including in
+    // nested functions. Escapes, eval and large inputs keep the general path.
+    let filter = src.len() < 4096 && !src.contains("\\") && !src.contains("eval")
+    for n in names {
+        if filter && !src.contains(str_get_utf8(strs,n.name)) { continue }
+        let slot = comp_declare(mut c, n.name, COMP_LK_VAR, false, n.constant, true)
+        comp_push_num(mut c, n.cell.to_f64(), 0u32)
+        comp_emit(mut c, OP_SET_LOCAL, slot, 0u32, 0u32)
+    }
+}
+
+// Only the program's own declarations live beyond a submission. Link their
+// creation instructions to reserved cells, independent of async suspension.
+priv fn repl_export(mut c: Comp, mut names: Vec<ReplName>, base: u32, imported: u64) {
+    let old = names.len()
+    for i in imported..c.fns[0u32].locals.len() {
+        let local = c.fns[0u32].locals[i]
+        for j in old..names.len() {
+            if names[j].name == local.name {
+                comp_set_err(mut c, "Identifier has already been declared in this session", 0u32)
+                return
+            }
+        }
+        let id = base + (i - imported).to_u32()
+        let found = for j in 0..c.prog.protos[0u32].code.len() {
+            let ins = c.prog.protos[0u32].code[j]
+            if ins.op == OP_NEW_CELL && ins.a == local.slot {
+                c.prog.protos[0u32].code[j].b = id + 1u32
+                break true
+            }
+        } else { false }
+        if !found {
+            comp_set_err(mut c, "Unsupported REPL declaration", 0u32)
+            return
+        }
+        names.push(ReplName { name: local.name, cell: id, constant: local.is_const })
+    }
+}
+
+// A suspended top-level await needs its own promise. Ordinary submissions
+// can keep the synchronous entry and avoid a coroutine allocation.
+priv fn repl_execute(mut vm: Vm, entry: u32) -> Option<Slot>
+    needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    for ins in vm.program.protos[entry].code {
+        if ins.op == OP_AWAIT {
+            let cid = heap_alloc_closure(mut vm.heap, vm.protos.function_proto.to_i32(), entry)
+            return vm_call_async(mut vm, val_obj(cid), SLOT_UNDEF, [])
+        }
+    }
+    vm_exec_module_sync(mut vm, entry)
+}
+
+// Keeps the cells of the session's names alive between submissions.
+priv fn repl_pin(mut r: Repl) {
+    r.rt.active_vm.pinned.clear()
+    for name in r.names { r.rt.active_vm.pinned.push(name.cell) }
+}
+
+priv fn repl_run(mut r: Repl, source: str, meta: str) -> OutcomeData
+    needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    r.rt.active_vm.images.clear()
+    let entry = r.previous_entry
+    let old = r.names.len()
+    if entry == 0xffff_ffffu32 || source != r.previous {
+        let parsed = ps_parse_program(source, r.rt.limits.max_source_bytes)
+        if !parsed.ok { return rt_finish_error(mut r.rt, parsed.error) }
+        let base = r.rt.active_vm.cells.len().to_u32()
+        let comp = repl_compile_ast(parsed.arena, parsed.body_start, parsed.body_len, source,
+            "<repl>", false, false, [], mut r.rt.active_vm.strs, true, mut r.names, base)
+        if !comp.ok {
+            r.names.truncate(old)
+            return rt_finish_error(mut r.rt, comp.error)
+        }
+        let instructions = r.rt.active_vm.code_flat.len()
+        for proto in comp.program.protos { instructions += proto.code.len() }
+        if r.names.len() > 2048 || instructions > 2000000 || r.retained_bytes + source.len() > 16777216 || r.rt.active_vm.extra_mod_sources.len() >= 32768 {
+            r.names.truncate(old)
+            return rt_fail(mut r.rt, "Session capacity reached. Reset with js_reset or :reset.")
+        }
+        for _ in old..r.names.len() { r.rt.active_vm.cells.push(SLOT_UNINIT) }
+        repl_pin(mut r)
+        r.retained_bytes += source.len()
+        entry = vm_merge_module_program(mut r.rt.active_vm, move comp.program, "<repl>", source)
+        if r.names.len() == old {
+            r.previous_entry = entry
+            r.previous = source.clone()
+        } else {
+            r.previous_entry = 0xffff_ffffu32
+        }
+    }
+    rt_reset_call_budget(mut r.rt.active_vm)
+    r.rt.active_vm.write_tail = false
+    r.rt.active_vm.logs.clear()
+    r.rt.active_vm.log_bytes = 0u64
+    r.rt.active_vm.dropped_logs = 0u64
+    r.rt.active_vm.warnings.clear()
+    r.rt.active_vm.program_rejected = false
+    repl_meta(mut r.rt.active_vm, meta)
+    if r.rt.active_vm.has_fatal { return rt_outcome_for(mut r.rt.active_vm,vm_limits_copy(r.rt.limits)) }
+    r.rt.active_vm.weak_keep.clear()
+    run_finalizers(mut r.rt.active_vm)
+    let value = repl_execute(mut r.rt.active_vm, entry) ?? SLOT_UNDEF
+    if !r.rt.active_vm.has_fatal && !r.rt.active_vm.has_exception {
+        rt_set_program_result(mut r.rt.active_vm, value)
+        prom_drain_jobs(mut r.rt.active_vm)
+        if r.rt.active_vm.timers.len() > 0 { drain_timers(mut r.rt.active_vm, value) }
+        let status = rt_promise_status(r.rt.active_vm, value)
+        if status != RT_PROM_PENDING && status != RT_PROM_REJECTED && !r.rt.active_vm.has_exception && !r.rt.active_vm.has_fatal {
+            let key = str_intern(mut r.rt.active_vm.strs,"workerDrain")
+            let api = r.rt.active_vm.hooks[4u64]
+            if obj_get_own(r.rt.active_vm.heap,val_as_id(api),key,false) is .Some(hook) {
+                value = vm_call(mut r.rt.active_vm,hook.val,SLOT_UNDEF,[]) ?? SLOT_UNDEF
+                rt_set_program_result(mut r.rt.active_vm,value)
+                prom_drain_jobs(mut r.rt.active_vm)
+                if r.rt.active_vm.timers.len() > 0 { drain_timers(mut r.rt.active_vm,value) }
+                status = rt_promise_status(r.rt.active_vm,value)
+            }
+        }
+        if status == RT_PROM_PENDING && !r.rt.active_vm.has_fatal && !r.rt.active_vm.has_exception {
+            let deadline = r.rt.active_vm.start_ns + r.rt.active_vm.limits.timeout_ms * 1000000u64
+            let now = vm_mono_ns()
+            if now < deadline { std.sys.Clock.sleep(std.time.nanos(deadline-now)) }
+            r.rt.active_vm.has_fatal = true
+            r.rt.active_vm.fatal = diag_new(DIAG_TIMEOUT_EXCEEDED, "Promise did not settle before the deadline.")
+            r.names.truncate(old)
+            return rt_fail(mut r.rt, "Promise did not settle before the deadline.")
+        }
+        if status == RT_PROM_REJECTED {
+            let reason = rt_promise_value(r.rt.active_vm, value)
+            r.names.truncate(old)
+            return rt_finish_session_thrown(mut r.rt, reason)
+        }
+        if status != RT_PROM_NONE {
+            let settled = rt_promise_value(r.rt.active_vm, value)
+            rt_set_program_result(mut r.rt.active_vm, settled)
+        }
+    }
+    if r.rt.active_vm.has_fatal || r.rt.active_vm.has_exception { r.names.truncate(old) }
+    else if r.names.len() > old {
+        // Shadow old names only after successful evaluation. Closures keep
+        // their original cells and a rejected submission leaves names intact.
+        let kept: Vec<ReplName> = []
+        for i in 0..r.names.len() {
+            let hidden = false
+            if i < old {
+                for j in old..r.names.len() {
+                    if r.names[i].name == r.names[j].name { hidden = true; break }
+                }
+            }
+            if !hidden { kept.push(r.names[i]) }
+        }
+        r.names = move kept
+        repl_pin(mut r)
+    }
+    let result = r.rt.active_vm.program_result
+    let silent = r.rt.active_vm.repl_mcp || val_is_undef(result) || ops_is_callable(r.rt.active_vm, result) || r.rt.active_vm.logs.len() > 0
+    if silent { rt_set_program_result(mut r.rt.active_vm, SLOT_UNDEF) }
+    let lim = vm_limits_copy(r.rt.limits)
+    let out = rt_outcome_for(mut r.rt.active_vm, lim)
+    if silent && out.ok { out.value_json = "" }
+    out
+}
+
+pub struct ReplOptions {
+    cwd: str
+    home: str
+    temp: str
+    mcp: bool
+    eval_mode: bool
+    files: bool
+    writes: bool
+    net: bool
+    addons: bool
+    processes: bool
+}
+
+pub fn repl_eval(mut r: Repl, source: str, timeout: u64, opts: ReplOptions, meta: str) -> OutcomeData
+    needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    if !r.ready {
+        let lim = diag_limits_default()
+        lim.has_max_output_bytes = true
+        lim.max_output_bytes = 1048576u64
+        lim.has_max_result_bytes = true
+        lim.max_result_bytes = 1048576u64
+        lim.has_max_heap_bytes = true
+        lim.max_heap_bytes = 134217728u64
+        lim.has_timeout_ms = true
+        lim.timeout_ms = 10000u64
+        if rt_set_limits(mut r.rt, lim) is .Some(msg) { return rt_fail(mut r.rt, msg) }
+        // Start with a blank VM. Only guest submissions need parser entries.
+        rt_drop_run(mut r.rt)
+        let vm = rt_boot_vm(mut r.rt)
+        if vm.has_fatal { return rt_finish_vm(mut r.rt,mut vm) }
+        rt_reset_call_budget(mut vm)
+        let exports = bi_core_new_object(mut vm,vm.protos.object_proto.to_i32())
+        vm.session_exports = val_obj(exports)
+        vm.program_done = true
+        r.rt.active_vm = move vm
+        r.rt.has_active_vm = true
+        r.rt.is_session = true
+        install_repl(mut r.rt.active_vm, opts.cwd, opts.home, opts.temp, opts.files)
+        r.rt.active_vm.repl_mcp = opts.mcp
+        nd_setup(mut r.rt.active_vm,opts,source)
+        if r.rt.active_vm.has_fatal { return rt_outcome_for(mut r.rt.active_vm,vm_limits_copy(r.rt.limits)) }
+        if r.rt.active_vm.has_exception {
+            let thrown = r.rt.active_vm.exception
+            return rt_finish_session_thrown(mut r.rt,thrown)
+        }
+        r.ready = true
+    }
+    r.rt.active_vm.limits.timeout_ms = timeout
+    let out = repl_run(mut r, source, meta)
+    if r.rt.active_vm.has_fatal {
+        r = repl_new()
+        out.error.message.push(" Session reset.")
+    }
+    out
+}

@@ -1,0 +1,143 @@
+namespace blood_repl
+
+priv fn display(out: ps.OutcomeData) -> str {
+    let text = ""
+    for line in out.logs {
+        if text.len() != 0 { text.push("\n") }
+        text.push(line)
+    }
+    if out.truncated { text.push("\n[output truncated]") }
+    if !out.ok {
+        if text.len() != 0 { text.push("\n") }
+        text.push(out.error.message)
+    } else if text.len() == 0 && out.value_json.len() != 0 {
+        text = out.value_json.clone()
+    }
+    text
+}
+
+priv const VERSION: str = "1.6.0-preview.3"
+
+priv struct Options {
+    config: ps.ReplOptions
+    dirs: Vec<str>
+}
+
+priv fn grants_of(c: ps.ReplOptions) -> Grants {
+    Grants { read: c.files, write: c.writes, net: c.net, process: c.processes }
+}
+
+priv fn evaluate(mut r: ps.Repl, code: str, timeout: u64, opts: Options, meta: str) -> ps.OutcomeData
+    needs { std.Unsafe, Win, Library, std.sys.Clock, ps.CodeStore, std.sys.Fs, Http, Icu, WorkerBus, Connections } {
+    provide { Access(grants_of(opts.config),opts.config.addons,0,"",opts.config.cwd,opts.dirs,timeout), ps.NoOs, ps.InternalSecrets } {
+        let out = ps.repl_eval(mut r, code, timeout, opts.config, meta)
+        if !out.ok && out.error.message.ends_with(" Session reset.") { WorkerBus.reset(); Connections.clear(); Library.clear_sqlite() }
+        out
+    }
+}
+
+priv fn read_lines(mut r: ps.Repl, mcp: bool, mut opts: Options) -> u8
+    needs { std.Unsafe, Win, Library, std.sys.Stdio, std.sys.Clock, ps.CodeStore, std.sys.Fs, Http, Icu, WorkerBus, Connections } fails { std.sys.IoError } {
+    let input = std.bytes.Bytes.with_capacity(8192)
+    let prompt = !mcp && std.sys.Stdio.is_tty(0)
+    let eof = false
+    loop {
+        if prompt { std.sys.Stdio.write_out("blood> ")? }
+        let end = std.bytes.find_byte(input.view_of(), 0, input.len(), 10)
+        while !eof && end == input.len() {
+            if end > 2097152 { std.sys.Stdio.eprintln("Input line exceeds 2 MiB"); return 2 }
+            if std.sys.Stdio.read_in(mut input)? == 0 { eof = true }
+            end = std.bytes.find_byte(input.view_of(), end, input.len(), 10)
+        }
+        if eof && input.is_empty() { return 0 }
+        if end > 2097152 { std.sys.Stdio.eprintln("Input line exceeds 2 MiB"); return 2 }
+        let line = input.to_str_range(0, end) ?? ""
+        input.consume(if end == input.len() { end } else { end + 1 })
+        if line.trim().len() == 0 { continue }
+        if mcp {
+            let msg = handle(mut r, line, mut opts)
+            if msg.len() > 0 { std.sys.Stdio.write_out("$msg\n")? }
+        } else if line.trim() == ":quit" { return 0 }
+        else if line.trim() == ":reset" {
+            WorkerBus.reset(); Connections.clear(); Library.clear_sqlite()
+            r = ps.repl_new()
+            std.sys.Stdio.write_out("Session reset.\n")?
+        } else {
+            let out = evaluate(mut r, line, 30000, opts, "{}")
+            std.sys.Stdio.write_out("${display(out)}\n")?
+        }
+    }
+}
+
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Clock, std.sys.Stdio, std.sys.FsSys, std.sys.Fs }
+    fails { std.sys.IoError, std.Malformed } {
+    let offset: u64 = 0
+    let grants = Grants { read: false, write: false, net: false, process: false }
+    let addons = false
+    let workers = false
+    let jit = true
+    loop {
+        let flag = std.sys.Env.arg(offset) ?? ""
+        if flag == "--modern" { grants.read = true; grants.net = true }
+        else if flag == "--allow-read" { grants.read = true }
+        else if flag == "--allow-write" { grants.read = true; grants.write = true }
+        else if flag == "--allow-net" { grants.net = true }
+        else if flag == "--allow-addons" { grants.read = true; addons = true }
+        else if flag == "--allow-process" { grants.process = true }
+        else if flag == "--allow-workers" { workers = true }
+        else if flag == "--no-jit" { jit = false }
+        else { break }
+        offset += 1u64
+    }
+    let queue = std.sync.Channel.new<Job>(16u64)
+    defer std.sync.Channel.release(move queue)
+    provide { std.Unsafe } { provide { Win, Own, Http, Icu, SQLite, SqliteStoreLayer(), SystemLibrary(), WebSockets(), Messages(workers,queue) } {
+        defer Library.clear_sqlite()
+        if workers {
+            if !jit { return provide { std.tasks.PoolTasks, ps.NoCodeStore } { parallel_run(offset,grants,addons)? } }
+            return provide { std.tasks.PoolTasks, Native, HotCode() } { parallel_run(offset,grants,addons)? }
+        }
+        if !jit { return provide { ps.NoCodeStore } { run(offset,grants,addons)? } }
+        provide { Native, HotCode() } { run(offset,grants,addons)? }
+    } }
+}
+
+priv fn run(offset: u64, grants: Grants, addons: bool) -> u8 needs { std.Unsafe, Win, Library, Http, Icu, WorkerBus, Connections, std.sys.Env, std.sys.Clock, std.sys.Stdio, std.sys.FsSys, std.sys.Fs, ps.CodeStore }
+    fails { std.sys.IoError, std.Malformed } {
+    let mode = std.sys.Env.arg(offset) ?? ""
+    if mode == "--version" { std.sys.Stdio.write_out("blood-repl $VERSION\n")?; return 0 }
+    if mode == "--help" || mode == "-h" {
+        std.sys.Stdio.write_out("blood-repl [--no-jit] [--allow-read] [--allow-write] [--allow-net] [--modern] [--allow-addons] [--allow-process] [--allow-workers] [-e CODE | --file PATH | --mcp]\nOne JavaScript submission per line. :reset clears bindings. :quit exits.\nblood.sum, dot, sorted, stats, matmul and metrics are available. Use nodeRepl.write or console.log. Includes timers, path, buffer, URL, assertions, utilities and Windows ICU formatting. Use --allow-net for HTTP, WebSocket, DNS, TCP and TLS sockets, --allow-read for file reads and JS modules, --allow-write to create, change and delete files. --allow-workers enables parallel Blood VMs. --allow-process permits launching and stopping programs, and reading or changing the environment. --allow-addons enables file reads and trusted native DLLs with full user privileges. Proxy, private fields and data URLs run locally. --modern enables both network and file reads for trusted scripts.\n")?
+        return 0
+    }
+    let cwd = std.sys.cwd()?
+    let config = ps.ReplOptions { mcp: mode == "--mcp", eval_mode: mode == "-e" || mode == "--eval", cwd: cwd, home: std.sys.Env.var("USERPROFILE") ?? "", temp: std.sys.Env.var("TEMP") ?? "", files: grants.read, writes: grants.write, net: grants.net, addons: addons, processes: grants.process }
+    let opts = Options { config: config, dirs: [] }
+    let r = ps.repl_new()
+    if mode == "" || mode == "--mcp" { return read_lines(mut r, mode == "--mcp", mut opts)? }
+    if mode != "-e" && mode != "--eval" && mode != "--file" {
+        std.sys.Stdio.eprintln("Unknown option. Use blood-repl --help.")
+        return 2
+    }
+    let .Some(arg) = std.sys.Env.arg(offset + 1) else { std.sys.Stdio.eprintln("Missing argument."); return 2 }
+    let source = if mode == "--file" { std.sys.Fs.read_text(arg)? } else { arg }
+    let out = evaluate(mut r, source, 30000, opts, "{}")
+    if !out.ok { std.sys.Stdio.eprintln(display(out)); return 1 }
+    std.sys.Stdio.write_out("${display(out)}\n")?
+    0
+}
+
+priv fn parallel_run(offset: u64, grants: Grants, addons: bool) -> u8
+    needs { Win, Library, Http, Icu, WorkerBus, Connections, std.sys.Env, std.sys.Clock, std.sys.Stdio, std.sys.FsSys, std.sys.Fs, std.tasks.Tasks, std.Unsafe, ps.CodeStore }
+    fails { std.sys.IoError, std.Malformed } {
+    let status: u8 = 0
+    scope {
+        let a = fork { worker_loop() }
+        let b = fork { worker_loop() }
+        defer std.tasks.Task.join_ok(move b)
+        defer std.tasks.Task.join_ok(move a)
+        defer WorkerBus.finish_workers()
+        status = run(offset,grants,addons)?
+    }
+    status
+}

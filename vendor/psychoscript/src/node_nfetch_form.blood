@@ -1,0 +1,116 @@
+namespace ps
+
+priv fn nf_quote(text: str) -> str {
+    let normalized = std.bytes.Bytes.with_capacity(text.len())
+    std_multipart_normalize_crlf(text,mut normalized)
+    std_multipart_escape_name(std.text.from_utf8_lossy(normalized.view_of()))
+}
+
+priv fn nf_encode_form(mut vm: Vm, form: Slot) -> (Slot,str) needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    let crypto = nd_load(mut vm,"crypto")
+    let uuid = nd_invoke(mut vm,crypto,"randomUUID",[])
+    let suffix = std.text.replace(nd_text(mut vm,uuid),"-","")
+    let mark = "----formdata-$suffix"
+    let out = std.bytes.Bytes.with_capacity(512u64)
+    let array = nd_global(mut vm,"Array")
+    let entries = nd_invoke(mut vm,array,"from",[form])
+    let length = nd_get(mut vm,entries,"length")
+    if !val_is_num(length) { return (SLOT_UNDEF,"") }
+    for i in 0u64..val_as_num(length).to_u64() {
+        let pair = ops_get_elem(mut vm,entries,val_num(i.to_f64())) ?? SLOT_UNDEF
+        let name = nf_quote(nf_text(mut vm,pair,"0"))
+        let value = nd_get(mut vm,pair,"1")
+        out.push_str("--$mark\r\nContent-Disposition: form-data; name=\"$name\"")
+        if val_is_str(value) {
+            out.push_str("\r\n\r\n")
+            std_multipart_normalize_crlf(str_get_utf8(vm.strs,val_as_id(value)),mut out)
+        } else {
+            let filename = nf_quote(nf_text(mut vm,value,"name"))
+            let mime = nf_text(mut vm,value,"type")
+            if mime.len() == 0 { mime = "application/octet-stream" }
+            out.push_str("; filename=\"$filename\"\r\nContent-Type: $mime\r\n\r\n")
+            let view = nf_bytes(mut vm,value)
+            let .Some(data) = std_extract_buffer_only(vm,view) else {
+                vm_throw_type(mut vm,"Invalid FormData file")
+                return (SLOT_UNDEF,"")
+            }
+            for b in data { out.push_byte(b) }
+        }
+        out.push_str("\r\n")
+        if vm.has_exception || vm.has_fatal { return (SLOT_UNDEF,"") }
+    }
+    out.push_str("--$mark--\r\n")
+    let bytes = nf_byte_array(mut vm,out.view_of())
+    (bytes,"multipart/form-data; boundary=$mark")
+}
+
+priv fn nf_byte_array(mut vm: Vm, data: [u8]) -> Slot {
+    let bytes = Vec.with_capacity<u8>(data.len())
+    for i in 0u64..data.len() { bytes.push(data[i]) }
+    let result = std_make_uint8_array(mut vm,move bytes)
+    nd_root(mut vm,result)
+}
+
+priv fn nf_malformed_form(mut vm: Vm) -> Slot {
+    vm_throw_type(mut vm,"Failed to parse body as FormData.")
+    SLOT_UNDEF
+}
+
+priv fn nf_parse_form(mut vm: Vm, value: Slot, mime: str) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    let form = nf_new(mut vm,"FormData",[])
+    let .Some(data) = std_extract_buffer_only(vm,value) else { return nf_malformed_form(mut vm) }
+    let low = bi_web_lower_ascii(mime)
+    if low.starts_with("application/x-www-form-urlencoded") {
+        let entries = bi_web_parse_query(std.text.from_utf8_lossy(data.view_of()))
+        for pair in entries {
+            let name = nd_str(mut vm,pair.key)
+            let field = nd_str(mut vm,pair.val)
+            let _ = nd_invoke(mut vm,form,"append",[name,field])
+        }
+        return form
+    }
+    let mark = std_extract_boundary(mime) ?? ""
+    if !low.starts_with("multipart/form-data;") || mark.len() == 0 {
+        vm_throw_type(mut vm,"Content-Type was not one of \"multipart/form-data\" or \"application/x-www-form-urlencoded\".")
+        return SLOT_UNDEF
+    }
+    let first = "--$mark"
+    let edge = "\r\n--$mark"
+    let bytes = data.view_of()
+    let at = std_bytes_find(bytes,first,0u64)
+    while at >= 0 {
+        let start = at.to_u64() + first.len()
+        if start + 2u64 > bytes.len() || bytes[start] == 45 { break }
+        let next = std_bytes_find(bytes,edge,start)
+        if next < 0 { break }
+        let cut = std_bytes_find(bytes,"\r\n\r\n",start)
+        if cut < 0 || cut.to_u64()+4u64 > next.to_u64() { return nf_malformed_form(mut vm) }
+        let head = std.text.from_utf8_lossy(bytes[start..cut.to_u64()])
+        let lines = bi_web_split(head,10u8)
+        let mime_type = "text/plain"
+        let disposition = ""
+        for line in lines {
+            let colon = bi_web_find_byte(line,58u8,0u64)
+            if colon <= 0 { continue }
+            let key = bi_web_lower_ascii(line[0u64..colon.to_u64()].clone())
+            let text = std.text.trim(line[(colon.to_u64()+1u64)..line.len()].clone())
+            if key == "content-type" { mime_type = text.clone() }
+            if key == "content-disposition" { disposition = text.clone() }
+        }
+        let .Some(name) = std_extract_disp_param(disposition,"name") else { return nf_malformed_form(mut vm) }
+        let key = nd_str(mut vm,name)
+        let body = bytes[(cut.to_u64()+4u64)..next.to_u64()]
+        let field = if std_extract_disp_param(disposition,"filename") is .Some(filename) {
+            let raw = nf_byte_array(mut vm,body)
+            let parts = nf_array(mut vm,[raw])
+            let file = nd_str(mut vm,filename)
+            let options = nd_obj(mut vm)
+            nf_string(mut vm,options,"type",mime_type)
+            nf_new(mut vm,"File",[parts,file,options])
+        } else { nd_str(mut vm,std.text.from_utf8_lossy(body)) }
+        let _ = nd_invoke(mut vm,form,"append",[key,field])
+        if vm.has_exception || vm.has_fatal { return SLOT_UNDEF }
+        at = next + 2i64
+    }
+    form
+}

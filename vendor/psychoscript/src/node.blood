@@ -1,0 +1,105 @@
+namespace ps
+
+// Native module calls keep their transient values in the VM's traced operand stack.
+// A nested dispatch releases only the roots created in its own frame.
+priv fn nd_root(mut vm: Vm, v: Slot) -> Slot {
+    if val_is_obj(v) || val_is_str(v) || val_is_big(v) { vm.stack.push(v) }
+    v
+}
+priv fn nd_obj(mut vm: Vm) -> Slot {
+    let id = bi_core_new_object(mut vm,vm.protos.object_proto.to_i32())
+    nd_root(mut vm,val_obj(id))
+}
+priv fn nd_str(mut vm: Vm, text: str) -> Slot {
+    let id = str_intern(mut vm.strs,text)
+    nd_root(mut vm,val_str(id))
+}
+priv fn nd_set(mut vm: Vm, obj: Slot, name: str, value: Slot) {
+    if !val_is_obj(obj) { return }
+    let key = str_intern(mut vm.strs,name)
+    obj_define_prop(mut vm.heap,val_as_id(obj),key,false,value,PROP_DEFAULT)
+}
+priv fn nd_hide(mut vm: Vm, obj: Slot, name: str, value: Slot) {
+    if !val_is_obj(obj) { return }
+    let key = str_intern(mut vm.strs,name)
+    obj_define_prop(mut vm.heap,val_as_id(obj),key,false,value,PROP_HIDDEN)
+}
+priv fn nd_func(mut vm: Vm, name: str, op: u64, length: u8) -> Slot {
+    let f = bi_core_new_native(mut vm,name,BI_GLOBAL_FN,op.to_i64(),length,false)
+    nd_root(mut vm,f)
+}
+priv fn nd_ctor(mut vm: Vm, name: str, op: u64, length: u8) -> Slot {
+    let f = bi_core_new_native(mut vm,name,BI_GLOBAL_FN,op.to_i64(),length,true)
+    nd_root(mut vm,f)
+}
+priv fn nd_closure(mut vm: Vm, name: str, op: u64, length: u8, env: Slot) -> Slot {
+    let packed = ((val_as_id(env).to_u64() + 1u64) << 16u64) | op
+    nd_func(mut vm,name,packed,length)
+}
+priv fn nd_env(vm: Vm) -> Slot { vm.hooks[5u64] }
+priv fn nd_method(mut vm: Vm, obj: Slot, name: str, op: u64, length: u8) {
+    let f = nd_func(mut vm,name,op,length)
+    nd_set(mut vm,obj,name,f)
+}
+priv fn nd_get(mut vm: Vm, obj: Slot, name: str) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    if vm.has_exception || vm.has_fatal { return SLOT_UNDEF }
+    let key = str_intern(mut vm.strs,name)
+    let v = ops_get_prop(mut vm,obj,key,false) ?? SLOT_UNDEF
+    nd_root(mut vm,v)
+}
+priv fn nd_internal(mut vm: Vm, name: str) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    let obj = vm.hooks[4u64]
+    nd_get(mut vm,obj,name)
+}
+priv fn nd_global(mut vm: Vm, name: str) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    let global = val_obj(vm.global_obj)
+    nd_get(mut vm,global,name)
+}
+priv fn nd_call(mut vm: Vm, f: Slot, receiver: Slot, args: Vec<Slot>) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    if vm.has_exception || vm.has_fatal { return SLOT_UNDEF }
+    let v = vm_call(mut vm,f,receiver,args) ?? SLOT_UNDEF
+    nd_root(mut vm,v)
+}
+priv fn nd_invoke(mut vm: Vm, obj: Slot, name: str, args: Vec<Slot>) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    let f = nd_get(mut vm,obj,name)
+    nd_call(mut vm,f,obj,args)
+}
+priv fn nd_new(mut vm: Vm, f: Slot, args: Vec<Slot>) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    if vm.has_exception || vm.has_fatal { return SLOT_UNDEF }
+    let v = vm_construct(mut vm,f,args) ?? SLOT_UNDEF
+    nd_root(mut vm,v)
+}
+priv fn nd_text(mut vm: Vm, value: Slot) -> str needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    if vm.has_exception || vm.has_fatal { return "" }
+    bi_core_to_text(mut vm,value) ?? ""
+}
+priv fn nd_load(mut vm: Vm, name: str) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    if vm.has_exception || vm.has_fatal { return SLOT_UNDEF }
+    let cache = vm.hooks[6u64]
+    let key = str_intern(mut vm.strs,name)
+    if obj_get_own(vm.heap,val_as_id(cache),key,false) is .Some(p) { return p.val }
+    let value = nd_module(mut vm,name)
+    if !val_is_undef(value) && !vm.has_exception && !vm.has_fatal { nd_set(mut vm,cache,name,value) }
+    nd_root(mut vm,value)
+}
+priv fn nd_host(mut vm: Vm, name: str, args: Vec<Slot>) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    let f = nd_internal(mut vm,"hostCall")
+    let a: Vec<Slot> = [nd_str(mut vm,name)]
+    for arg in args { a.push(arg) }
+    nd_call(mut vm,f,SLOT_UNDEF,a)
+}
+
+priv fn nd_dispatch(mut vm: Vm, packed: u64, receiver: Slot, args: Vec<Slot>, ctor: bool) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    let mark = vm.stack.len()
+    let prev = vm.hooks[5u64]
+    vm.stack.push(prev)
+    vm.stack.push(receiver)
+    for a in args { vm.stack.push(a) }
+    let capture = packed >> 16u64
+    vm.hooks[5u64] = if capture == 0 { SLOT_UNDEF } else { val_obj((capture-1u64).to_u32()) }
+    let op = packed & 65535u64
+    let out = nd_run(mut vm,op,receiver,args,ctor)
+    vm.hooks[5u64] = prev
+    vm.stack.truncate(mark)
+    out
+}

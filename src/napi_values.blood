@@ -1,0 +1,317 @@
+namespace blood_repl
+
+// Node-API functions for primitives, conversions, errors and handle scopes.
+
+/// Stores a handle result. A zero handle means the handle table is full.
+priv fn give(e: u64, out: u64, h: u64) -> i32 needs { std.Unsafe } {
+    if e == 0 || out == 0 { return finish_call(e,BAD_ARG) }
+    if h == 0 { return finish_call(e,FAILED) }
+    store64(out,h)
+    finish_call(e,OK)
+}
+/// Sends a request and stores the reply as a handle, a bool, or nothing.
+priv fn ask_value(e: u64, out: u64, op: u32, a: Ask) -> i32 needs { std.Unsafe, Win } {
+    if e == 0 { return BAD_ARG }
+    let status = ask(op,a)
+    if status != OK { return finish_call(e,status) }
+    if out == 0 { return finish_call(e,OK) }
+    give(e,out,answer())
+}
+priv fn ask_bool(e: u64, out: u64, op: u32, a: Ask) -> i32 needs { std.Unsafe, Win } {
+    if e == 0 { return BAD_ARG }
+    let status = ask(op,a)
+    if status == OK && out != 0 { store8(out,if answer_number() != 0.0 { 1u8 } else { 0u8 }) }
+    finish_call(e,status)
+}
+priv fn ask_only(e: u64, op: u32, a: Ask) -> i32 needs { std.Unsafe, Win } {
+    if e == 0 { return BAD_ARG }
+    finish_call(e,ask(op,a))
+}
+
+priv fn kind_of(h: u64) -> u32 needs { std.Unsafe } { if h == 0 { 99u32 } else { load32(h) } }
+priv fn is_object(h: u64) -> bool needs { std.Unsafe } {
+    let k = kind_of(h)
+    k == 6 || k == 7 || k == 8
+}
+priv fn text_size(p: u64, size: u64) -> u64 needs { std.Unsafe } { if p == 0 { 0u64 } else if size == 0xffffffffffffffffu64 { c_len(p) } else { size } }
+
+priv fn number_handle(n: f64) -> u64 needs { std.Unsafe, Win } { new_handle(3u32,n.to_bits(),0u64,0u64) }
+priv fn text_handle(p: u64, size: u64) -> u64 needs { std.Unsafe, Win } {
+    let n = text_size(p,size)
+    let copy = alloc(n + 2u64)
+    if copy == 0 { return 0 }
+    if n > 0 { let _ = Win.copy(copy,p,n) }
+    new_handle(4u32,0u64,copy,n)
+}
+priv fn wide_handle(p: u64, size: u64) -> u64 needs { std.Unsafe, Win } {
+    let n = if p == 0 { 0u64 } else if size == 0xffffffffffffffffu64 { wide_len(p) } else { size }
+    let text = from_wide(p,n)
+    new_handle(4u32,0u64,text.0,text.1)
+}
+priv fn latin_handle(p: u64, size: u64) -> u64 needs { std.Unsafe, Win } {
+    let n = text_size(p,size)
+    let out = alloc(n * 2u64 + 2u64)
+    if out == 0 { return 0 }
+    let at = 0u64
+    for i in 0u64..n {
+        let c = load8(p + i)
+        if c < 128 { store8(out + at,c)
+at += 1u64 }
+        else { store8(out + at,192u8 | (c >> 6u8))
+store8(out + at + 1u64,128u8 | (c & 63u8))
+at += 2u64 }
+    }
+    new_handle(4u32,0u64,out,at)
+}
+
+@export("napi_get_undefined") pub fn napi_get_undefined(e: u64, out: u64) -> i32 { provide { std.Unsafe } { provide { Win, Uv } { give(e,out,constant(0u64)) } } }
+@export("napi_get_null") pub fn napi_get_null(e: u64, out: u64) -> i32 { provide { std.Unsafe } { provide { Win, Uv } { give(e,out,constant(1u64)) } } }
+@export("napi_get_boolean") pub fn napi_get_boolean(e: u64, value: u8, out: u64) -> i32 { provide { std.Unsafe } { provide { Win, Uv } { give(e,out,constant(if value != 0 { 3u64 } else { 2u64 })) } } }
+@export("napi_get_global") pub fn napi_get_global(e: u64, out: u64) -> i32 { provide { std.Unsafe } { provide { Win, Uv } { ask_value(e,out,80u32,.{}) } } }
+@export("napi_create_double") pub fn napi_create_double(e: u64, value: f64, out: u64) -> i32 { provide { std.Unsafe } { provide { Win, Uv } { give(e,out,number_handle(value)) } } }
+@export("napi_create_int32") pub fn napi_create_int32(e: u64, value: i32, out: u64) -> i32 { provide { std.Unsafe } { provide { Win, Uv } { give(e,out,number_handle(value.to_f64())) } } }
+@export("napi_create_uint32") pub fn napi_create_uint32(e: u64, value: u32, out: u64) -> i32 { provide { std.Unsafe } { provide { Win, Uv } { give(e,out,number_handle(value.to_f64())) } } }
+@export("napi_create_int64") pub fn napi_create_int64(e: u64, value: i64, out: u64) -> i32 { provide { std.Unsafe } { provide { Win, Uv } { give(e,out,number_handle(value.to_f64())) } } }
+@export("napi_create_string_utf8") pub fn napi_create_string_utf8(e: u64, p: u64, size: u64, out: u64) -> i32 { provide { std.Unsafe } { provide { Win, Uv } { give(e,out,text_handle(p,size)) } } }
+@export("napi_create_string_latin1") pub fn napi_create_string_latin1(e: u64, p: u64, size: u64, out: u64) -> i32 { provide { std.Unsafe } { provide { Win, Uv } { give(e,out,latin_handle(p,size)) } } }
+@export("napi_create_string_utf16") pub fn napi_create_string_utf16(e: u64, p: u64, size: u64, out: u64) -> i32 { provide { std.Unsafe } { provide { Win, Uv } { give(e,out,wide_handle(p,size)) } } }
+@export("node_api_create_property_key_utf8") pub fn node_api_create_property_key_utf8(e: u64, p: u64, size: u64, out: u64) -> i32 { provide { std.Unsafe } { provide { Win, Uv } { give(e,out,text_handle(p,size)) } } }
+@export("node_api_create_property_key_latin1") pub fn node_api_create_property_key_latin1(e: u64, p: u64, size: u64, out: u64) -> i32 { provide { std.Unsafe } { provide { Win, Uv } { give(e,out,latin_handle(p,size)) } } }
+@export("node_api_create_property_key_utf16") pub fn node_api_create_property_key_utf16(e: u64, p: u64, size: u64, out: u64) -> i32 { provide { std.Unsafe } { provide { Win, Uv } { give(e,out,wide_handle(p,size)) } } }
+
+/// External strings are copied, so their finalizer runs at once and `copied` is true.
+priv fn copied_text(e: u64, h: u64, p: u64, fp: u64, hint: u64, out: u64, copied: u64) -> i32 needs { std.Unsafe, Win, Uv } {
+    let status = give(e,out,h)
+    if status != OK { return status }
+    if copied != 0 { store8(copied,1u8) }
+    if fp != 0 { { Uv.finalizer(fp,e,p,hint) } }
+    OK
+}
+@export("node_api_create_external_string_latin1") pub fn node_api_create_external_string_latin1(e: u64, p: u64, size: u64, fp: u64, hint: u64, out: u64, copied: u64) -> i32 { provide { std.Unsafe } { provide { Win, Uv } { copied_text(e,latin_handle(p,size),p,fp,hint,out,copied) } } }
+@export("node_api_create_external_string_utf16") pub fn node_api_create_external_string_utf16(e: u64, p: u64, size: u64, fp: u64, hint: u64, out: u64, copied: u64) -> i32 { provide { std.Unsafe } { provide { Win, Uv } { copied_text(e,wide_handle(p,size),p,fp,hint,out,copied) } } }
+
+// napi_valuetype numbers match the handle kinds.
+@export("napi_typeof") pub fn napi_typeof(e: u64, v: u64, out: u64) -> i32 { provide { std.Unsafe } { provide { Win, Uv } { if v == 0 || out == 0 { finish_call(e,BAD_ARG) } else { store32(out,load32(v))
+finish_call(e,OK) } } } }
+
+/// JavaScript's ToInt32 for a finite double. Other values become 0.
+priv fn wrap32(n: f64) -> u32 {
+    if !(n - n == 0.0) { return 0 }
+    let m = std.f64.trunc(n) % 4294967296.0
+    if m < 0.0 { m = m + 4294967296.0 }
+    m.to_u32()
+}
+priv fn number_of(e: u64, v: u64, out: u64) -> i32 needs { std.Unsafe } {
+    if e == 0 || v == 0 || out == 0 { return finish_call(e,BAD_ARG) }
+    finish_call(e,if load32(v) == 3 { OK } else { 6i32 })
+}
+@export("napi_get_value_double") pub fn napi_get_value_double(e: u64, v: u64, out: u64) -> i32 { provide { std.Unsafe } { provide { Win, Uv } { let s = number_of(e,v,out)
+if s == OK { store64(out,load64(v + H_NUM)) }
+s } } }
+@export("napi_get_value_int32") pub fn napi_get_value_int32(e: u64, v: u64, out: u64) -> i32 { provide { std.Unsafe } { provide { Win, Uv } { let s = number_of(e,v,out)
+if s == OK { store32(out,wrap32(loadf(v + H_NUM))) }
+s } } }
+@export("napi_get_value_uint32") pub fn napi_get_value_uint32(e: u64, v: u64, out: u64) -> i32 { provide { std.Unsafe } { provide { Win, Uv } { let s = number_of(e,v,out)
+if s == OK { store32(out,wrap32(loadf(v + H_NUM))) }
+s } } }
+@export("napi_get_value_int64") pub fn napi_get_value_int64(e: u64, v: u64, out: u64) -> i32 { provide { std.Unsafe } { provide { Win, Uv } { let s = number_of(e,v,out)
+if s == OK { let n = loadf(v + H_NUM)
+if !(n - n == 0.0) { store64(out,0u64) }
+else if n >= 9223372036854775808.0 { store64(out,0x7fffffffffffffffu64) }
+else if n <= -9223372036854775808.0 { store64(out,0x8000000000000000u64) }
+else { storel(out,n.to_i64()) } }
+s } } }
+@export("napi_get_value_bool") pub fn napi_get_value_bool(e: u64, v: u64, out: u64) -> i32 { provide { std.Unsafe } { provide { Win, Uv } { if v == 0 || out == 0 { return finish_call(e,BAD_ARG) }
+if load32(v) != 2 { return finish_call(e,7i32) }
+store8(out,if load64(v + H_NUM) != 0 { 1u8 } else { 0u8 })
+finish_call(e,OK) } } }
+
+/// Copies text into a caller buffer of `cap` units, or reports the full length when it is null.
+priv fn copy_text(e: u64, from: u64, units: u64, wide: bool, buffer: u64, cap: u64, out: u64) -> i32 needs { std.Unsafe, Win } {
+    let step = if wide { 2u64 } else { 1u64 }
+    if buffer == 0 {
+        if out == 0 { return finish_call(e,BAD_ARG) }
+        store64(out,units)
+        return finish_call(e,OK)
+    }
+    let n = if cap == 0 { 0u64 } else if units < cap { units } else { cap - 1u64 }
+    // Never cut a UTF-8 sequence in half.
+    if !wide && n < units { while n > 0 && (load8(from + n) & 192u8) == 128 { n -= 1u64 } }
+    if n > 0 { let _ = Win.copy(buffer,from,n * step) }
+    if cap > 0 { if wide { store16(buffer + n * 2u64,0u16) } else { store8(buffer + n,0u8) } }
+    if out != 0 { store64(out,n) }
+    finish_call(e,OK)
+}
+@export("napi_get_value_string_utf8") pub fn napi_get_value_string_utf8(e: u64, v: u64, buffer: u64, cap: u64, out: u64) -> i32 { provide { std.Unsafe } { provide { Win, Uv } { if kind_of(v) != 4 { return finish_call(e,if v == 0 { BAD_ARG } else { 3i32 }) }
+copy_text(e,load64(v + H_PTR),load64(v + H_LEN),false,buffer,cap,out) } } }
+@export("napi_get_value_string_utf16") pub fn napi_get_value_string_utf16(e: u64, v: u64, buffer: u64, cap: u64, out: u64) -> i32 { provide { std.Unsafe } { provide { Win, Uv } { if kind_of(v) != 4 { return finish_call(e,if v == 0 { BAD_ARG } else { 3i32 }) }
+let w = to_wide(load64(v + H_PTR),load64(v + H_LEN))
+let s = copy_text(e,w.0,w.1,true,buffer,cap,out)
+free_mem(w.0)
+s } } }
+@export("napi_get_value_string_latin1") pub fn napi_get_value_string_latin1(e: u64, v: u64, buffer: u64, cap: u64, out: u64) -> i32 { provide { std.Unsafe } { provide { Win, Uv } { if kind_of(v) != 4 { return finish_call(e,if v == 0 { BAD_ARG } else { 3i32 }) }
+let w = to_wide(load64(v + H_PTR),load64(v + H_LEN))
+if buffer == 0 { let s = copy_text(e,w.0,w.1,true,0u64,0u64,out)
+free_mem(w.0)
+return s }
+let n = if cap == 0 { 0u64 } else if w.1 < cap { w.1 } else { cap - 1u64 }
+for i in 0u64..n { store8(buffer + i,(load16(w.0 + i * 2u64) & 255u16).to_u8()) }
+if cap > 0 { store8(buffer + n,0u8) }
+if out != 0 { store64(out,n) }
+free_mem(w.0)
+finish_call(e,OK) } } }
+
+priv fn big_handle(negative: bool, count: u64, words: u64) -> u64 needs { std.Unsafe, Win } {
+    let p = alloc(count * 8u64 + 8u64)
+    if p == 0 { return 0 }
+    if count > 0 { let _ = Win.copy(p,words,count * 8u64) }
+    let h = new_handle(9u32,0u64,p,count)
+    if h != 0 && negative { store32(h + H_SIGN,1u32) }
+    h
+}
+priv fn big_word(value: u64, negative: bool) -> u64 needs { std.Unsafe, Win } {
+    let h = big_handle(negative,0u64,0u64)
+    if h != 0 && value != 0 { store64(load64(h + H_PTR),value)
+store64(h + H_LEN,1u64) }
+    h
+}
+@overflow(wrap) priv fn negate(n: u64) -> u64 { 0u64 - n }
+@export("napi_create_bigint_uint64") pub fn napi_create_bigint_uint64(e: u64, value: u64, out: u64) -> i32 { provide { std.Unsafe } { provide { Win, Uv } { give(e,out,big_word(value,false)) } } }
+@export("napi_create_bigint_int64") pub fn napi_create_bigint_int64(e: u64, value: u64, out: u64) -> i32 { provide { std.Unsafe } { provide { Win, Uv } { let negative = value >= 0x8000000000000000u64
+give(e,out,big_word(if negative { negate(value) } else { value },negative)) } } }
+@export("napi_create_bigint_words") pub fn napi_create_bigint_words(e: u64, sign: i32, count: u64, words: u64, out: u64) -> i32 { provide { std.Unsafe } { provide { Win, Uv } { if words == 0 || count > 0x7fffffffu64 { return finish_call(e,BAD_ARG) }
+if count > 16777216u64 { raise(2.0,"Maximum BigInt size exceeded")
+return finish_call(e,PENDING) }
+give(e,out,big_handle(sign != 0,count,words)) } } }
+priv fn big_low(e: u64, v: u64, out: u64, lossless: u64, signed: bool) -> i32 needs { std.Unsafe } {
+    if v == 0 || out == 0 || lossless == 0 { return finish_call(e,BAD_ARG) }
+    if load32(v) != 9 { return finish_call(e,17i32) }
+    let count = load64(v + H_LEN)
+    let word = if count == 0 { 0u64 } else { load64(load64(v + H_PTR)) }
+    let negative = load32(v + H_SIGN) != 0
+    let exact = count < 2 && (if signed { word < 0x8000000000000000u64 || (negative && word == 0x8000000000000000u64) } else { !negative || word == 0 })
+    store64(out,if negative { negate(word) } else { word })
+    store8(lossless,if exact { 1u8 } else { 0u8 })
+    finish_call(e,OK)
+}
+@export("napi_get_value_bigint_int64") pub fn napi_get_value_bigint_int64(e: u64, v: u64, out: u64, lossless: u64) -> i32 { provide { std.Unsafe } { provide { Win, Uv } { big_low(e,v,out,lossless,true) } } }
+@export("napi_get_value_bigint_uint64") pub fn napi_get_value_bigint_uint64(e: u64, v: u64, out: u64, lossless: u64) -> i32 { provide { std.Unsafe } { provide { Win, Uv } { big_low(e,v,out,lossless,false) } } }
+@export("napi_get_value_bigint_words") pub fn napi_get_value_bigint_words(e: u64, v: u64, sign: u64, count: u64, words: u64) -> i32 { provide { std.Unsafe } { provide { Win, Uv } { if v == 0 || count == 0 { return finish_call(e,BAD_ARG) }
+if load32(v) != 9 { return finish_call(e,17i32) }
+let have = load64(v + H_LEN)
+if words != 0 { if sign != 0 { store32(sign,load32(v + H_SIGN)) }
+let room = load64(count)
+let n = if room < have { room } else { have }
+if n > 0 { let _ = Win.copy(words,load64(v + H_PTR),n * 8u64) } }
+store64(count,have)
+finish_call(e,OK) } } }
+
+@export("napi_coerce_to_bool") pub fn napi_coerce_to_bool(e: u64, v: u64, out: u64) -> i32 { provide { std.Unsafe } { provide { Win, Uv } { if v == 0 { finish_call(e,BAD_ARG) } else { ask_value(e,out,13u32,.{ n0: 0.0, v0: v }) } } } }
+@export("napi_coerce_to_number") pub fn napi_coerce_to_number(e: u64, v: u64, out: u64) -> i32 { provide { std.Unsafe } { provide { Win, Uv } { if v == 0 { finish_call(e,BAD_ARG) } else { ask_value(e,out,13u32,.{ n0: 1.0, v0: v }) } } } }
+@export("napi_coerce_to_object") pub fn napi_coerce_to_object(e: u64, v: u64, out: u64) -> i32 { provide { std.Unsafe } { provide { Win, Uv } { if v == 0 { finish_call(e,BAD_ARG) } else { ask_value(e,out,13u32,.{ n0: 2.0, v0: v }) } } } }
+@export("napi_coerce_to_string") pub fn napi_coerce_to_string(e: u64, v: u64, out: u64) -> i32 { provide { std.Unsafe } { provide { Win, Uv } { if v == 0 { finish_call(e,BAD_ARG) } else { ask_value(e,out,13u32,.{ n0: 3.0, v0: v }) } } } }
+@export("napi_strict_equals") pub fn napi_strict_equals(e: u64, a: u64, b: u64, out: u64) -> i32 { provide { std.Unsafe } { provide { Win, Uv } { if a == 0 || b == 0 || out == 0 { finish_call(e,BAD_ARG) } else { ask_bool(e,out,14u32,.{ v0: a, v1: b }) } } } }
+
+priv fn make_error(e: u64, kind: f64, code: u64, message: u64, out: u64) -> i32 needs { std.Unsafe, Win } {
+    if message == 0 || out == 0 { return finish_call(e,BAD_ARG) }
+    if load32(message) != 4 || (code != 0 && load32(code) > 0 && load32(code) != 4) { return finish_call(e,3i32) }
+    ask_value(e,out,68u32,.{ n0: kind, v0: code, v1: message })
+}
+@export("napi_create_error") pub fn napi_create_error(e: u64, code: u64, message: u64, out: u64) -> i32 { provide { std.Unsafe } { provide { Win, Uv } { make_error(e,0.0,code,message,out) } } }
+@export("napi_create_type_error") pub fn napi_create_type_error(e: u64, code: u64, message: u64, out: u64) -> i32 { provide { std.Unsafe } { provide { Win, Uv } { make_error(e,1.0,code,message,out) } } }
+@export("napi_create_range_error") pub fn napi_create_range_error(e: u64, code: u64, message: u64, out: u64) -> i32 { provide { std.Unsafe } { provide { Win, Uv } { make_error(e,2.0,code,message,out) } } }
+@export("node_api_create_syntax_error") pub fn node_api_create_syntax_error(e: u64, code: u64, message: u64, out: u64) -> i32 { provide { std.Unsafe } { provide { Win, Uv } { make_error(e,3.0,code,message,out) } } }
+
+/// Makes a value the pending exception. Succeeds when nothing was pending before.
+priv fn throw_value(e: u64, v: u64) -> i32 needs { std.Unsafe, Win } {
+    if v == 0 || e == 0 { return finish_call(e,BAD_ARG) }
+    let f = load64(process_state() + G_FRAME)
+    if f != 0 && load64(f + F_THREW) != 0 { return finish_call(e,PENDING) }
+    let status = ask(33u32,.{ v0: v })
+    finish_call(e,if status == PENDING { OK } else { status })
+}
+priv fn throw_text(e: u64, kind: f64, code: u64, message: u64) -> i32 needs { std.Unsafe, Win } {
+    let f = load64(process_state() + G_FRAME)
+    if f != 0 && load64(f + F_THREW) != 0 { return finish_call(e,PENDING) }
+    let status = ask(68u32,.{ n0: kind, v0: if code == 0 { 0u64 } else { text_handle(code,0xffffffffffffffffu64) }, v1: text_handle(message,0xffffffffffffffffu64) })
+    if status != OK { return finish_call(e,status) }
+    throw_value(e,answer())
+}
+/// Raises an error of type 0 Error, 1 TypeError, 2 RangeError or 3 SyntaxError from Blood code.
+priv fn raise(kind: f64, message: str) needs { std.Unsafe, Win } {
+    let p = c_copy(std.bytes.of_str(message))
+    let e = load64(load64(process_state() + G_FRAME) + F_ENV)
+    let _ = throw_text(e,kind,0u64,p)
+    free_mem(p)
+}
+@export("napi_throw") pub fn napi_throw(e: u64, v: u64) -> i32 { provide { std.Unsafe } { provide { Win, Uv } { throw_value(e,v) } } }
+@export("napi_throw_error") pub fn napi_throw_error(e: u64, code: u64, message: u64) -> i32 { provide { std.Unsafe } { provide { Win, Uv } { throw_text(e,0.0,code,message) } } }
+@export("napi_throw_type_error") pub fn napi_throw_type_error(e: u64, code: u64, message: u64) -> i32 { provide { std.Unsafe } { provide { Win, Uv } { throw_text(e,1.0,code,message) } } }
+@export("napi_throw_range_error") pub fn napi_throw_range_error(e: u64, code: u64, message: u64) -> i32 { provide { std.Unsafe } { provide { Win, Uv } { throw_text(e,2.0,code,message) } } }
+@export("node_api_throw_syntax_error") pub fn node_api_throw_syntax_error(e: u64, code: u64, message: u64) -> i32 { provide { std.Unsafe } { provide { Win, Uv } { throw_text(e,3.0,code,message) } } }
+@export("napi_is_exception_pending") pub fn napi_is_exception_pending(e: u64, out: u64) -> i32 { provide { std.Unsafe } { provide { Win, Uv } { if out == 0 { return finish_call(e,BAD_ARG) }
+let f = load64(process_state() + G_FRAME)
+store8(out,if f != 0 && load64(f + F_THREW) != 0 { 1u8 } else { 0u8 })
+finish_call(e,OK) } } }
+@export("napi_get_and_clear_last_exception") pub fn napi_get_and_clear_last_exception(e: u64, out: u64) -> i32 { provide { std.Unsafe } { provide { Win, Uv } { if out == 0 { return finish_call(e,BAD_ARG) }
+let f = load64(process_state() + G_FRAME)
+if f == 0 || load64(f + F_THREW) == 0 { return give(e,out,constant(0u64)) }
+store64(f + F_THREW,0u64)
+ask_value(e,out,79u32,.{}) } } }
+@export("napi_fatal_exception") pub fn napi_fatal_exception(e: u64, v: u64) -> i32 { provide { std.Unsafe } { provide { Win, Uv } { if v == 0 { finish_call(e,BAD_ARG) } else { ask_only(e,81u32,.{ v0: v }) } } } }
+
+priv fn status_text(code: u32) -> str {
+    let names = ["","Invalid argument","An object was expected","A string was expected","A string or symbol was expected","A function was expected","A number was expected","A boolean was expected","An array was expected","Unknown failure","An exception is pending","The async work item was cancelled","napi_escape_handle already called on scope","Invalid handle scope usage","Invalid callback scope usage","Thread-safe function queue is full","Thread-safe function handle is closing","A bigint was expected","A date was expected","An arraybuffer was expected","A detachable arraybuffer was expected","Main thread would deadlock","External buffers are not allowed","Cannot run JavaScript"]
+    if code.to_u64() < names.len() { names[code.to_u64()].clone() } else { "Unknown failure" }
+}
+@export("napi_get_last_error_info") pub fn napi_get_last_error_info(e: u64, out: u64) -> i32 { provide { std.Unsafe } { provide { Win, Uv } { if e == 0 || out == 0 { return BAD_ARG }
+free_mem(load64(e + E_ERROR))
+let code = load32(e + E_CODE)
+store64(e + E_ERROR,if code == 0 { 0u64 } else { c_copy(std.bytes.of_str(status_text(code))) })
+store64(out,e + E_ERROR)
+OK } } }
+
+// A scope records the handle and table marks to restore. An escapable scope also owns one outer slot.
+priv fn open_scope(e: u64, out: u64, escapable: bool) -> i32 needs { std.Unsafe, Win } {
+    if e == 0 || out == 0 { return finish_call(e,BAD_ARG) }
+    let g = process_state()
+    let s = alloc(32u64)
+    if s == 0 { return finish_call(e,FAILED) }
+    if escapable {
+        store64(s + 16u64,new_handle(0u32,load64(g + G_JS),0u64,0u64))
+        store64(g + G_JS,load64(g + G_JS) + 1u64)
+    }
+    store64(s,load64(g + G_USED))
+    store64(s + 8u64,load64(g + G_JS))
+    store64(out,s)
+    finish_call(e,OK)
+}
+priv fn close_scope(e: u64, s: u64) -> i32 needs { std.Unsafe, Win } {
+    if e == 0 || s == 0 { return finish_call(e,BAD_ARG) }
+    let g = process_state()
+    if load64(s) > load64(g + G_USED) { return finish_call(e,13i32) }
+    drop_handles(load64(s))
+    store64(g + G_JS,load64(s + 8u64))
+    free_mem(s)
+    finish_call(e,OK)
+}
+@export("napi_open_handle_scope") pub fn napi_open_handle_scope(e: u64, out: u64) -> i32 { provide { std.Unsafe } { provide { Win, Uv } { open_scope(e,out,false) } } }
+@export("napi_close_handle_scope") pub fn napi_close_handle_scope(e: u64, s: u64) -> i32 { provide { std.Unsafe } { provide { Win, Uv } { close_scope(e,s) } } }
+@export("napi_open_escapable_handle_scope") pub fn napi_open_escapable_handle_scope(e: u64, out: u64) -> i32 { provide { std.Unsafe } { provide { Win, Uv } { open_scope(e,out,true) } } }
+@export("napi_close_escapable_handle_scope") pub fn napi_close_escapable_handle_scope(e: u64, s: u64) -> i32 { provide { std.Unsafe } { provide { Win, Uv } { close_scope(e,s) } } }
+@export("napi_escape_handle") pub fn napi_escape_handle(e: u64, s: u64, v: u64, out: u64) -> i32 { provide { std.Unsafe } { provide { Win, Uv } { if s == 0 || v == 0 || out == 0 { return finish_call(e,BAD_ARG) }
+if load64(s + 24u64) != 0 { return finish_call(e,12i32) }
+store64(s + 24u64,1u64)
+let to = load64(s + 16u64)
+let js = load64(to + H_NUM)
+let k = load32(v)
+let p = load64(v + H_PTR)
+let n = load64(v + H_LEN)
+if k > 3 && k != 4 && k != 9 { let status = ask(87u32,.{ n0: js.to_f64(), v0: v })
+if status != OK { return finish_call(e,status) }
+put_handle(to,k,js,0u64,n) } else { let size = if k == 9 { n * 8u64 } else { n }
+let copy = if p == 0 { 0u64 } else { alloc(size + 8u64) }
+if copy != 0 { let _ = Win.copy(copy,p,size) }
+put_handle(to,k,load64(v + H_NUM),copy,n)
+store32(to + H_SIGN,load32(v + H_SIGN)) }
+give(e,out,to) } } }

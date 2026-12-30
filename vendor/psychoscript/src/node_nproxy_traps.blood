@@ -1,0 +1,129 @@
+namespace ps
+
+priv fn nproxy_filter(mut vm: Vm, info: Slot, keys: Slot, strings_only: bool) -> Slot
+    needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    let list = bi_core_new_array(mut vm)
+    vm.stack.push(val_obj(list))
+    let .Some(it) = iter_get_ctx(mut vm,keys,0u32) else { return SLOT_UNDEF }
+    vm.stack.push(it)
+    let mark = vm.stack.len()
+    loop {
+        let .Some(pair) = iter_next(mut vm,it,SLOT_UNDEF) else { return SLOT_UNDEF }
+        if pair.1 { break }
+        let key = pair.0
+        if !strings_only || val_is_str(key) {
+            vm.stack.push(key)
+            let desc = nd_invoke(mut vm,info,"desc",[key])
+            if !val_is_nullish(desc) {
+                let enumerable = nd_get(mut vm,desc,"enumerable")
+                if ops_truthy(vm,enumerable) { bi_core_array_push(mut vm,list,key) }
+            }
+        }
+        if vm.has_exception || vm.has_fatal { return SLOT_UNDEF }
+        vm.stack.truncate(mark)
+    }
+    val_obj(list)
+}
+
+// ownKeys must include each fixed property once. A non-extensible object
+// also forbids extra keys or missing configurable properties.
+priv fn nproxy_keys(mut vm: Vm, original: Slot, target: Slot, keys: Slot) -> Slot
+    needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    let set_ctor = nd_global(mut vm,"Set")
+    let seen = nd_new(mut vm,set_ctor,[])
+    let .Some(it) = iter_get_ctx(mut vm,keys,0u32) else { return SLOT_UNDEF }
+    vm.stack.push(it)
+    let mark = vm.stack.len()
+    let count = 0u64
+    loop {
+        let .Some(pair) = iter_next(mut vm,it,SLOT_UNDEF) else { return SLOT_UNDEF }
+        if pair.1 { break }
+        let key = pair.0
+        vm.stack.push(key)
+        if !val_is_str(key) && !val_is_sym(key) { return nproxy_error(mut vm,"Invalid proxy key list") }
+        let found = nd_invoke(mut vm,seen,"has",[key])
+        if ops_truthy(vm,found) { return nproxy_error(mut vm,"Invalid proxy key list") }
+        let _ = nd_invoke(mut vm,seen,"add",[key])
+        if vm.has_exception || vm.has_fatal { return SLOT_UNDEF }
+        count += 1u64
+        vm.stack.truncate(mark)
+    }
+    let own = nd_invoke(mut vm,original,"ownKeys",[target])
+    let extensible = nd_invoke(mut vm,original,"isExtensible",[target])
+    if !val_is_obj(own) || vm.has_exception || vm.has_fatal { return SLOT_UNDEF }
+    let n = bi_core_array_len(vm,val_as_id(own))
+    let can_extend = ops_truthy(vm,extensible)
+    let base = vm.stack.len()
+    for i in 0u64..n {
+        let key = bi_core_array_get(vm,val_as_id(own),i)
+        let found = nd_invoke(mut vm,seen,"has",[key])
+        if !ops_truthy(vm,found) {
+            let desc = nd_invoke(mut vm,original,"getOwnPropertyDescriptor",[target,key])
+            let flag = nd_get(mut vm,desc,"configurable")
+            if !can_extend || !ops_truthy(vm,flag) { return nproxy_error(mut vm,"Missing fixed key") }
+        }
+        if vm.has_exception || vm.has_fatal { return SLOT_UNDEF }
+        vm.stack.truncate(base)
+    }
+    if !can_extend && count != n { return nproxy_error(mut vm,"Unexpected proxy key") }
+    keys
+}
+
+priv fn nproxy_fixed(mut vm: Vm, original: Slot, desc: Slot, op: str, value: Slot, result: Slot) -> Slot
+    needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    let key = str_intern(mut vm.strs,"value")
+    let data = obj_get_own(vm.heap,val_as_id(desc),key,false) is .Some(_)
+    let invalid = false
+    if data {
+        let writable = nd_get(mut vm,desc,"writable")
+        if !ops_truthy(vm,writable) {
+            let current = nd_get(mut vm,desc,"value")
+            let candidate = if op == "get" { result } else { value }
+            let equal = nd_invoke(mut vm,original,"is",[current,candidate])
+            invalid = !ops_truthy(vm,equal)
+        }
+    } else {
+        let accessor = nd_get(mut vm,desc,op)
+        invalid = !ops_truthy(vm,accessor) && (op == "set" || !val_is_undef(result))
+    }
+    if invalid { return nproxy_error(mut vm,if op == "get" { "Invalid proxy get" } else { "Invalid proxy set" }) }
+    result
+}
+
+priv fn nproxy_dispatch(mut vm: Vm, proxy: Slot, target: Slot, handler: Slot, op: str, key: Slot, value: Slot) -> Slot
+    needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    if op == "enumerable" {
+        let registry = nd_internal(mut vm,"proxyInfo")
+        let info = nd_invoke(mut vm,registry,"get",[proxy])
+        let name = nd_str(mut vm,"ownKeys")
+        let keys = nd_invoke(mut vm,info,"dispatch",[name])
+        if vm.has_exception || vm.has_fatal { return SLOT_UNDEF }
+        return nproxy_filter(mut vm,info,keys,false)
+    }
+    let original = nd_internal(mut vm,"proxyIntrinsics")
+    let trap = nd_get(mut vm,handler,op)
+    let args: Vec<Slot> = [target]
+    if op != "ownKeys" { args.push(key) }
+    if op == "set" { args.push(value) }
+    if op == "get" || op == "set" { args.push(proxy) }
+    let result = if val_is_nullish(trap) {
+        let intrinsic = nd_get(mut vm,original,op)
+        let reflect = nd_global(mut vm,"Reflect")
+        nd_call(mut vm,intrinsic,reflect,args)
+    } else { nd_call(mut vm,trap,handler,args) }
+    if vm.has_exception || vm.has_fatal { return SLOT_UNDEF }
+    if op == "ownKeys" { return nproxy_keys(mut vm,original,target,result) }
+    let desc = nd_invoke(mut vm,original,"getOwnPropertyDescriptor",[target,key])
+    if !val_is_obj(desc) { return result }
+    let configurable = nd_get(mut vm,desc,"configurable")
+    let fixed = !ops_truthy(vm,configurable)
+    let ok = ops_truthy(vm,result)
+    if fixed && (op == "get" || (op == "set" && ok)) {
+        return nproxy_fixed(mut vm,original,desc,op,value,result)
+    }
+    if (op == "has" && !ok) || (op == "deleteProperty" && ok) {
+        let extensible = nd_invoke(mut vm,original,"isExtensible",[target])
+        if fixed || !ops_truthy(vm,extensible) { return nproxy_error(mut vm,"Cannot hide fixed property") }
+    }
+    result
+}

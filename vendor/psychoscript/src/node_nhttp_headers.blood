@@ -1,0 +1,198 @@
+namespace ps
+
+priv fn nhttp_name(text: str) -> bool {
+    if text.len() == 0 { return false }
+    for b in std.bytes.of_str(text) {
+        if (b >= 48 && b <= 57) || (b >= 65 && b <= 90) || (b >= 97 && b <= 122) { continue }
+        if b == 33 || b == 35 || b == 36 || b == 37 || b == 38 || b == 39 || b == 42 ||
+            b == 43 || b == 45 || b == 46 || b == 94 || b == 95 || b == 96 || b == 124 || b == 126 { continue }
+        return false
+    }
+    true
+}
+priv fn nhttp_valid_value(text: str) -> bool {
+    // UTF-8 leading bytes through C3 encode exactly the Latin-1 range.
+    for byte in std.bytes.of_str(text) {
+        if (byte < 32 && byte != 9) || byte == 127 || byte > 195 { return false }
+    }
+    true
+}
+
+priv fn nhttp_validate(mut vm: Vm, key: Slot, value: Slot, name: bool) needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    if name {
+        if !val_is_str(key) || !nhttp_name(nd_text(mut vm,key)) {
+            let err = nhttp_error(mut vm,"TypeError","ERR_INVALID_HTTP_TOKEN","Invalid header name")
+            vm_throw(mut vm,err)
+        }
+        return
+    }
+    let label = nd_text(mut vm,key)
+    let bad = val_is_undef(value) || val_is_null(value)
+    // A field value can contain horizontal tab and Latin-1 bytes, never CR, LF,
+    // C0 controls or DEL.
+    if bad {
+        let shown = nd_text(mut vm,value)
+        let err = nhttp_error(mut vm,"TypeError","ERR_HTTP_INVALID_HEADER_VALUE","Invalid value \"$shown\" for header \"$label\"")
+        vm_throw(mut vm,err)
+        return
+    }
+    let text = nd_text(mut vm,value)
+    if !nhttp_valid_value(text) {
+        let err = nhttp_error(mut vm,"TypeError","ERR_INVALID_CHAR","Invalid value for $label")
+        vm_throw(mut vm,err)
+    }
+}
+
+priv fn nhttp_entries(mut vm: Vm, obj: Slot) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    let array = nd_global(mut vm,"Array")
+    nd_invoke(mut vm,array,"from",[obj])
+}
+priv fn nhttp_headers(mut vm: Vm, outgoing: Slot, input: Slot) needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    let map = nd_global(mut vm,"Map")
+    let headers = nd_global(mut vm,"Headers")
+    let is_map = ops_instanceof(mut vm,input,map) ?? false
+    let is_headers = ops_is_callable(vm,headers) && (ops_instanceof(mut vm,input,headers) ?? false)
+    let pairs = if is_map || is_headers { nhttp_entries(mut vm,input) } else {
+        let object = nd_global(mut vm,"Object")
+        nd_invoke(mut vm,object,"entries",[input])
+    }
+    if vm.has_exception { return }
+    let n = bi_arr_len(mut vm,pairs)
+    for i in 0u64..n {
+        let pair = bi_arr_get(mut vm,pairs,i)
+        let k = bi_arr_get(mut vm,pair,0u64)
+        let v = bi_arr_get(mut vm,pair,1u64)
+        let _ = nd_invoke(mut vm,outgoing,"setHeader",[k,v])
+        if vm.has_exception { return }
+    }
+}
+priv fn nhttp_header(mut vm: Vm, outgoing: Slot, op: u64, key: Slot, value: Slot) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    if op == 4421 { nhttp_headers(mut vm,outgoing,key); return outgoing }
+    let map = nd_get(mut vm,outgoing,"_headers")
+    if op == 4426 {
+        let keys = nd_invoke(mut vm,map,"keys",[])
+        return nhttp_entries(mut vm,keys)
+    }
+    if op == 4427 {
+        let result = nhttp_dict(mut vm)
+        let pairs = nhttp_entries(mut vm,map)
+        let n = bi_arr_len(mut vm,pairs)
+        for i in 0u64..n {
+            let pair = bi_arr_get(mut vm,pairs,i)
+            let k = bi_arr_get(mut vm,pair,0u64)
+            let stored = bi_arr_get(mut vm,pair,1u64)
+            let v = bi_arr_get(mut vm,stored,1u64)
+            let name = nd_text(mut vm,k)
+            nd_set(mut vm,result,name,v)
+        }
+        return result
+    }
+    if op == 4422 || op == 4423 {
+        if nhttp_flag(mut vm,outgoing,"headersSent") {
+            let err = nhttp_error(mut vm,"Error","ERR_HTTP_HEADERS_SENT","Headers already sent")
+            vm_throw(mut vm,err)
+            return SLOT_UNDEF
+        }
+        nhttp_validate(mut vm,key,SLOT_UNDEF,true)
+        if !vm.has_exception { nhttp_validate(mut vm,key,value,false) }
+        if vm.has_exception { return SLOT_UNDEF }
+    }
+    let name = nd_invoke(mut vm,key,"toLowerCase",[])
+    if op == 4422 {
+        let pair = nhttp_array(mut vm,[key,value])
+        let _ = nd_invoke(mut vm,map,"set",[name,pair])
+        return outgoing
+    }
+    if op == 4425 { return nd_invoke(mut vm,map,"has",[name]) }
+    if op == 4428 { let _ = nd_invoke(mut vm,map,"delete",[name]); return SLOT_UNDEF }
+    let old = nd_invoke(mut vm,map,"get",[name])
+    let last = if val_is_undef(old) { SLOT_UNDEF } else { bi_arr_get(mut vm,old,1u64) }
+    if op == 4424 { return last }
+    let joined = value
+    if !val_is_undef(last) {
+        let arr = nhttp_array(mut vm,[])
+        joined = nd_invoke(mut vm,arr,"concat",[last,value])
+    }
+    nd_invoke(mut vm,outgoing,"setHeader",[key,joined])
+}
+
+priv fn nhttp_encode(mut vm: Vm, outgoing: Slot, line: Slot, skip: bool) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    let text = nd_text(mut vm,line)
+    if text.contains("\r") || text.contains("\n") { vm_throw_type(mut vm,"Invalid start line"); return SLOT_UNDEF }
+    let buffer = nd_global(mut vm,"Buffer")
+    let parts = nd_get(mut vm,outgoing,"_parts")
+    let body = nd_invoke(mut vm,buffer,"concat",[parts])
+    let empty = nhttp_array(mut vm,[])
+    nd_set(mut vm,outgoing,"_parts",empty)
+    let te = nd_str(mut vm,"transfer-encoding")
+    let _ = nd_invoke(mut vm,outgoing,"removeHeader",[te])
+    let conn = nd_str(mut vm,"Connection")
+    let close = nd_str(mut vm,"close")
+    let _ = nd_invoke(mut vm,outgoing,"setHeader",[conn,close])
+    if !skip {
+        let length = nd_str(mut vm,"Content-Length")
+        let n = nd_get(mut vm,body,"length")
+        let _ = nd_invoke(mut vm,outgoing,"setHeader",[length,n])
+    }
+    if vm.has_exception { return SLOT_UNDEF }
+    let map = nd_get(mut vm,outgoing,"_headers")
+    let iterator = nd_invoke(mut vm,map,"values",[])
+    let pairs = nhttp_entries(mut vm,iterator)
+    text.push("\r\n")
+    let n = bi_arr_len(mut vm,pairs)
+    for i in 0u64..n {
+        let pair = bi_arr_get(mut vm,pairs,i)
+        let key = bi_arr_get(mut vm,pair,0u64)
+        let name = nd_text(mut vm,key)
+        let v = bi_arr_get(mut vm,pair,1u64)
+        let values = nd_invoke(mut vm,empty,"concat",[v])
+        let m = bi_arr_len(mut vm,values)
+        for j in 0u64..m {
+            let item = bi_arr_get(mut vm,values,j)
+            nhttp_validate(mut vm,key,item,false)
+            if vm.has_exception { return SLOT_UNDEF }
+            let s = nd_text(mut vm,item)
+            text.push("$name: $s\r\n")
+        }
+    }
+    text.push("\r\n")
+    nd_set(mut vm,outgoing,"headersSent",SLOT_TRUE)
+    let start = nd_str(mut vm,text)
+    let encoding = nd_str(mut vm,"latin1")
+    let prefix = nd_invoke(mut vm,buffer,"from",[start,encoding])
+    if skip { return prefix }
+    let list = nhttp_array(mut vm,[prefix,body])
+    nd_invoke(mut vm,buffer,"concat",[list])
+}
+
+priv fn nhttp_output(mut vm: Vm, outgoing: Slot, op: u64, args: Vec<Slot>) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    let a = bi_core_arg(args,0u64)
+    let b = bi_core_arg(args,1u64)
+    if op > 4420 && op <= 4428 { return nhttp_header(mut vm,outgoing,op,a,b) }
+    if op == 4429 {
+        let parts = nd_get(mut vm,outgoing,"_parts")
+        let buffer = nd_global(mut vm,"Buffer")
+        let chunk = nd_invoke(mut vm,buffer,"from",[a])
+        let _ = nd_invoke(mut vm,parts,"push",[chunk])
+        let _ = nd_call(mut vm,bi_core_arg(args,2u64),SLOT_UNDEF,[])
+        return SLOT_UNDEF
+    }
+    if op == 4430 {
+        let skip = ops_truthy(vm,b)
+        return nhttp_encode(mut vm,outgoing,a,skip)
+    }
+    let socket = nd_get(mut vm,outgoing,"socket")
+    if op == 4420 { let _ = nd_invoke(mut vm,socket,"setTimeout",[a,b]); return outgoing }
+    if op == 4431 {
+        nd_set(mut vm,outgoing,"_timeout",a)
+        if ops_truthy(vm,b) { nhttp_on(mut vm,outgoing,true,"timeout",b) }
+        if !val_is_nullish(socket) {
+            let callback = nd_closure(mut vm,"",4443u64,0u8,outgoing)
+            let _ = nd_invoke(mut vm,socket,"setTimeout",[a,callback])
+        }
+        return outgoing
+    }
+    if !val_is_nullish(socket) { let _ = nd_invoke(mut vm,socket,"destroy",[]) }
+    let _ = nd_call(mut vm,b,SLOT_UNDEF,[a])
+    SLOT_UNDEF
+}

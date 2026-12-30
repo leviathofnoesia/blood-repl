@@ -1,0 +1,124 @@
+namespace ps
+
+priv fn nintl_pattern_keys() -> Vec<str> {
+    ["protocol","username","password","hostname","port","pathname","search","hash"]
+}
+
+// Separators in a pattern group or after an escape belong to the component.
+priv fn nintl_separator(text: str, start: u64, chars: str) -> u64 {
+    let depth = 0u64
+    let i = start
+    while i < text.len() {
+        let c = text.byte(i)
+        if c == 92u8 { i += 2u64; continue }
+        if c == 123u8 || c == 40u8 { depth += 1u64 }
+        else if c == 125u8 || c == 41u8 { if depth > 0 { depth -= 1u64 } }
+        else if depth == 0 && bi_web_find_byte(chars,c,0u64) >= 0 {
+            let prev = if i > 0 { text.byte(i-1u64) } else { 0u8 }
+            if c != 63u8 || (!bi_web_is_alpha(prev) && !bi_web_is_digit(prev) && bi_web_find_byte(":_)*}",prev,0u64) < 0) { return i }
+        }
+        i += 1u64
+    }
+    text.len()
+}
+priv fn nintl_port(text: str) -> bool {
+    if text == "*" || (text.starts_with("(") && text.ends_with(")")) || (text.starts_with("{") && text.ends_with("}")) { return true }
+    for i in 0u64..text.len() { if !bi_web_is_digit(text.byte(i)) { return false } }
+    true
+}
+priv fn nintl_split_host(mut vm: Vm, out: Slot, input: str) {
+    let host = input.clone()
+    let at = bi_web_find_last(input,64u8)
+    if at >= 0 {
+        let auth = input[0u64..at.to_u64()].clone()
+        let i = nmime_prefix(auth,":")
+        nmime_put(mut vm,out,"username",auth[0u64..i].clone())
+        if i < auth.len() { nmime_put(mut vm,out,"password",auth[(i+1u64)..auth.len()].clone()) }
+        host = input[(at.to_u64()+1u64)..input.len()].clone()
+    }
+    let port = ""
+    let colon = bi_web_find_last(host,58u8)
+    if colon >= 0 && !host.ends_with("]") {
+        let tail = host[(colon.to_u64()+1u64)..host.len()].clone()
+        if nintl_port(tail) { port = tail; host = host[0u64..colon.to_u64()].clone() }
+    }
+    nmime_put(mut vm,out,"port",port)
+    nmime_put(mut vm,out,"hostname",host)
+}
+priv fn nintl_split(mut vm: Vm, text: str) -> Slot {
+    let out = nd_obj(mut vm)
+    let slash = nintl_separator(text,0u64,"/")
+    let absolute = slash > 0 && slash+1u64 < text.len() && text.byte(slash-1u64) == 58u8 && text.byte(slash+1u64) == 47u8
+    let at = 0u64
+    if absolute {
+        nmime_put(mut vm,out,"protocol",text[0u64..(slash-1u64)].clone())
+        at = slash+2u64
+    } else {
+        let proto = nmime_scheme(text)
+        if proto != "" && bi_web_is_alpha(text.byte(0u64)) {
+            let next = if proto.len() < text.len() { text.byte(proto.len()) } else { 0u8 }
+            if !bi_web_is_alpha(next) && !bi_web_is_digit(next) && next != 95u8 && next != 40u8 {
+                at = proto.len()
+                nmime_put(mut vm,out,"protocol",text[0u64..(at-1u64)].clone())
+            }
+        }
+    }
+    let end = nintl_separator(text,at,"#")
+    if end < text.len() { nmime_put(mut vm,out,"hash",text[(end+1u64)..text.len()].clone()) }
+    let cut = nintl_separator(text[0u64..end],at,"?")
+    if cut < end { nmime_put(mut vm,out,"search",text[(cut+1u64)..end].clone()) }
+    if absolute {
+        let p = nintl_separator(text[0u64..cut],at,"/")
+        nintl_split_host(mut vm,out,text[at..p].clone())
+        let path = if p < cut { text[p..cut].clone() } else if cut < text.len() { "/" } else { "*" }
+        nmime_put(mut vm,out,"pathname",path)
+    } else if at != 0 || cut > at { nmime_put(mut vm,out,"pathname",text[at..cut].clone()) }
+    out
+}
+priv fn nintl_normalize(key: str, text: str) -> str {
+    if key == "protocol" && text.ends_with(":") { return text[0u64..(text.len()-1u64)].clone() }
+    if (key == "search" && text.starts_with("?")) || (key == "hash" && text.starts_with("#")) { return text[1u64..text.len()].clone() }
+    text.clone()
+}
+priv fn nintl_url_parts(mut vm: Vm, input: Slot, base: Slot) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    let args: Vec<Slot> = [input]
+    if !val_is_undef(base) { args.push(base) }
+    let obj = bi_web_url_ctor(mut vm,args,true)
+    if vm.has_exception { return SLOT_UNDEF }
+    let _ = nd_root(mut vm,obj)
+    let result = nd_obj(mut vm)
+    for k in nintl_pattern_keys() {
+        let raw = nmime_field(mut vm,obj,k)
+        nmime_put(mut vm,result,k,nintl_normalize(k,raw))
+    }
+    result
+}
+priv fn nintl_base(mut vm: Vm, init: Slot, base: Slot) needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    let url = nintl_url_parts(mut vm,base,SLOT_UNDEF)
+    if vm.has_exception { return }
+    let keys = nintl_pattern_keys()
+    let first = keys.len()
+    for i in 0u64..keys.len() {
+        if !val_is_undef(nd_get(mut vm,init,keys[i])) { first = i; break }
+    }
+    for i in [0u64,3u64,4u64] {
+        if i < first {
+            let v = nmime_field(mut vm,url,keys[i])
+            nmime_put(mut vm,init,keys[i],nintl_quote(v,true))
+        }
+    }
+    let path = nd_get(mut vm,init,"pathname")
+    let base_path = nmime_field(mut vm,url,"pathname")
+    if val_is_undef(path) {
+        if first > 5 || (val_is_undef(nd_get(mut vm,init,"search")) && val_is_undef(nd_get(mut vm,init,"hash"))) {
+            nmime_put(mut vm,init,"pathname",nintl_quote(base_path,true))
+        }
+    } else {
+        let raw = nd_text(mut vm,path)
+        if raw == "" || bi_web_find_byte("/{*(",raw.byte(0u64),0u64) < 0 {
+            let start = (bi_web_find_last(base_path,47u8)+1i64).to_u64()
+            let dir = nintl_quote(base_path[0u64..start].clone(),true)
+            nmime_put(mut vm,init,"pathname","$dir$raw")
+        }
+    }
+}

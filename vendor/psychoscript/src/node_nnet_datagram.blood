@@ -1,0 +1,162 @@
+namespace ps
+
+priv fn nn_udp_bytes(mut vm: Vm, msg: Slot) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    let buffer = nd_global(mut vm,"Buffer")
+    if !bi_arr_is_array(vm,msg) { return nd_invoke(mut vm,buffer,"from",[msg]) }
+    let values = bi_core_array_like(mut vm,msg) ?? []
+    let chunks: Vec<Slot> = []
+    for v in values {
+        let b = nd_invoke(mut vm,buffer,"from",[v])
+        if vm.has_exception { return SLOT_UNDEF }
+        chunks.push(b)
+    }
+    let list = nn_list(mut vm,move chunks)
+    nd_invoke(mut vm,buffer,"concat",[list])
+}
+
+priv fn nn_udp_send(mut vm: Vm, s: Slot, args: Vec<Slot>) needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    let connected = nn_truth(mut vm,s,"_connected")
+    let n = args.len()
+    let cb = SLOT_UNDEF
+    if n > 1 && ops_is_callable(vm,args[n-1u64]) {
+        n -= 1u64
+        cb = args[n]
+    }
+    let bytes = nn_udp_bytes(mut vm,bi_core_arg(args,0u64))
+    if vm.has_exception { return }
+    let at = 1u64
+    if n >= (if connected { 3u64 } else { 4u64 }) {
+        let off = args[1u64]
+        let len = args[2u64]
+        let need = nd_internal(mut vm,"need")
+        let offset = nd_str(mut vm,"offset")
+        let length = nd_str(mut vm,"length")
+        let size = nn_num(mut vm,bytes,"length")
+        let _ = nd_invoke(mut vm,need,"int",[off,offset,val_num(0.0),val_num(size)])
+        if vm.has_exception || !val_is_num(off) { return }
+        let start = val_as_num(off)
+        let _ = nd_invoke(mut vm,need,"int",[len,length,val_num(0.0),val_num(size - start)])
+        if vm.has_exception || !val_is_num(len) { return }
+        bytes = nd_invoke(mut vm,bytes,"subarray",[off,val_num(start + val_as_num(len))])
+        at = 3u64
+    }
+    if connected && n > at {
+        let _ = nn_throw(mut vm,"ERR_SOCKET_DGRAM_IS_CONNECTED","Already connected")
+        return
+    }
+    let port = if connected { val_num(0.0) } else {
+        let arg = if at < n { args[at] } else { SLOT_UNDEF }
+        nn_socket(mut vm,"port",[arg,SLOT_FALSE])
+    }
+    if vm.has_exception || !nn_udp_check(mut vm,s) { return }
+    let host = if at+1u64 < n { args[at+1u64] } else { SLOT_UNDEF }
+    let size = nn_num(mut vm,bytes,"length")
+    nn_add(mut vm,s,"_queue",1.0)
+    nn_add(mut vm,s,"_length",size)
+    let done = nn_bind(mut vm,s,3146u64,[cb,val_num(size)])
+    let send = nn_bind(mut vm,s,3145u64,[bytes,port,done])
+    let ready = nn_bind(mut vm,s,3144u64,[host,send])
+    nn_udp_ready(mut vm,s,ready)
+}
+
+priv fn nn_udp_option(mut vm: Vm, s: Slot, op: u64, args: Vec<Slot>) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    if !nn_udp_check(mut vm,s) { return SLOT_UNDEF }
+    let id = nd_get(mut vm,s,"_id")
+    let a = bi_core_arg(args,0u64)
+    let b = bi_core_arg(args,1u64)
+    let c = bi_core_arg(args,2u64)
+    let key = if op == 3109 { nd_text(mut vm,a) } else {
+        match op {
+            3110 => "broadcast", 3111 => "ttl", 3112 => "multicast_ttl",
+            3113 => "multicast_loop", 3114 => "interface",
+            3115 => "join", 3117 => "join", 3116 => "leave", 3118 => "leave",
+            3119 => "receive_buffer", 3121 => "receive_buffer", 3120 => "send_buffer", 3122 => "send_buffer",
+            _ => "ref",
+        }
+    }
+    let val = if op == 3109 { ops_to_number(mut vm,b) ?? std.f64.NAN }
+        else if (op >= 3110 && op <= 3113) || op == 3119 || op == 3120 { ops_to_number(mut vm,a) ?? std.f64.NAN }
+        else if op == 3125 { 1.0f64 } else { 0.0f64 }
+    let values: Vec<Slot> = [nd_str(mut vm,key),val_num(val)]
+    if op == 3109 {
+        for i in 2u64..args.len() { values.push(args[i]) }
+    } else if op == 3114 { values.push(a) }
+    else if op >= 3115 && op <= 3118 {
+        let iface = if op <= 3116 { b } else { c }
+        values.push(if op <= 3116 { a } else { b })
+        values.push(if ops_truthy(vm,iface) { iface } else { nd_str(mut vm,"") })
+        if op >= 3117 { values.push(a) }
+    }
+    let result = nn_op(mut vm,"set",id,values)
+    let checked = nn_checked(mut vm,result,key)
+    if op == 3109 || op == 3121 || op == 3122 { return checked }
+    if op == 3125 || op == 3126 { return s }
+    if op >= 3111 && op <= 3113 { return a }
+    SLOT_UNDEF
+}
+
+priv fn nn_udp(mut vm: Vm, op: u64, s: Slot, args: Vec<Slot>) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    let a = bi_core_arg(args,0u64)
+    let b = bi_core_arg(args,1u64)
+    let c = bi_core_arg(args,2u64)
+    if op == 3100 { let _ = nn_udp_check(mut vm,s) }
+    else if op == 3101 { nn_udp_resolve(mut vm,s,a,b) }
+    else if op == 3102 { return nn_udp_bind(mut vm,s,args) }
+    else if op == 3103 { nn_udp_ready(mut vm,s,a) }
+    else if op == 3104 { nn_udp_connect(mut vm,s,a,b,c) }
+    else if op == 3105 {
+        if !nn_truth(mut vm,s,"_connected") { return nn_throw(mut vm,"ERR_SOCKET_DGRAM_NOT_CONNECTED","Not connected") }
+        let id = nd_get(mut vm,s,"_id")
+        let empty = nd_str(mut vm,"")
+        let result = nn_op(mut vm,"connect",id,[val_num(0.0),empty,val_num(0.0)])
+        let _ = nn_checked(mut vm,result,"disconnect")
+        if !vm.has_exception { nd_set(mut vm,s,"_connected",SLOT_FALSE) }
+    } else if op == 3106 { nn_udp_send(mut vm,s,args) }
+    else if op == 3107 || op == 3108 {
+        if !nn_udp_check(mut vm,s) { return SLOT_UNDEF }
+        let id = nd_get(mut vm,s,"_id")
+        let text = nn_op(mut vm,"name",id,[val_num(if op == 3107 { 0.0f64 } else { 1.0f64 })])
+        let checked = nn_checked(mut vm,text,if op == 3107 { "getsockname" } else { "getpeername" })
+        return nn_socket(mut vm,"address",[checked])
+    } else if op == 3123 { return nd_get(mut vm,s,"_queue") }
+    else if op == 3124 { return nd_get(mut vm,s,"_length") }
+    else if op >= 3109 && op <= 3126 { return nn_udp_option(mut vm,s,op,args) }
+    else if op == 3127 {
+        if !nn_udp_check(mut vm,s) { return SLOT_UNDEF }
+        if ops_truthy(vm,a) { nn_event(mut vm,s,"once","close",[a]) }
+        let id = nd_get(mut vm,s,"_id")
+        let _ = nn_loop(mut vm,"close",[id])
+        nd_set(mut vm,s,"_id",val_num(0.0))
+        return s
+    } else if op == 3128 { return nn_dispose(mut vm,s,true) }
+    else if op == 3140 { nn_udp_receive(mut vm,s,args) }
+    else if op == 3141 { nn_udp_listen(mut vm,s,a,b,c) }
+    else if op == 3142 {
+        let ready = nn_bind(mut vm,s,3143u64,[a,c])
+        nn_udp_resolve(mut vm,s,b,ready)
+    } else if op == 3143 { nn_udp_connected(mut vm,s,args) }
+    else if op == 3144 {
+        if nn_truth(mut vm,s,"_connected") {
+            let empty = nd_str(mut vm,"")
+            let _ = nd_call(mut vm,b,SLOT_UNDEF,[SLOT_NULL,empty])
+        } else {
+            let host = nn_udp_host(mut vm,s,a,false)
+            nn_udp_resolve(mut vm,s,host,b)
+        }
+    } else if op == 3145 {
+        let err = bi_core_arg(args,3u64)
+        if ops_truthy(vm,err) { let _ = nd_call(mut vm,c,SLOT_UNDEF,[err]) }
+        else {
+            let id = nd_get(mut vm,s,"_id")
+            nn_request(mut vm,"send",id,[a,bi_core_arg(args,4u64),b],c)
+        }
+    } else if op == 3146 {
+        nn_add(mut vm,s,"_queue",-1.0)
+        nn_add(mut vm,s,"_length",-val_as_num(b))
+        if ops_truthy(vm,a) {
+            let size = if ops_truthy(vm,c) { val_num(0.0) } else { b }
+            let _ = nd_call(mut vm,a,SLOT_UNDEF,[c,size])
+        } else if ops_truthy(vm,c) { nn_event(mut vm,s,"emit","error",[c]) }
+    }
+    SLOT_UNDEF
+}

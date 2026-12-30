@@ -1,0 +1,217 @@
+namespace ps
+
+// Operation 3400+i is the synchronous operation for NFS_NAMES[i].
+priv fn nfcore_module(mut vm: Vm, _name: str) -> Slot
+    needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    let core = nd_obj(mut vm)
+    let api = nd_obj(mut vm)
+    let constants = nd_load(mut vm,"internal/constants")
+    let fs = nd_get(mut vm,constants,"fs")
+    nd_set(mut vm,core,"F",api)
+    nd_set(mut vm,core,"C",fs)
+    nfc_classes(mut vm,core)
+    let helpers = ["toPath","toFd","toFlags","toMode","toTime","unix","optionsOf","encodingOf","sys"]
+    let arities = [1u8,1u8,1u8,3u8,1u8,1u8,1u8,2u8,2u8]
+    for i in 0u64..helpers.len() { nd_method(mut vm,core,helpers[i],3300u64 + i,arities[i]) }
+    let lengths: [u8; 40] = [
+        3,1,3,2,1,2,3,3,2,1,2,1,1,3,3,2,2,3,2,2,
+        1,2,2,2,2,2,1,2,2,2,3,2,1,3,3,2,5,5,3,3
+    ]
+    for i in 0u64..NFS_NAMES.len() {
+        let n = NFS_NAMES[i].clone()
+        let key = "${n}Sync"
+        let method = nd_func(mut vm,key,3400u64 + i,lengths[i])
+        nd_set(mut vm,api,key,method)
+        if n == "realpath" { nd_method(mut vm,method,"native",3443u64,2u8) }
+    }
+    nd_method(mut vm,api,"existsSync",3440u64,1u8)
+    nd_method(mut vm,api,"mkdtempDisposableSync",3441u64,2u8)
+    nd_method(mut vm,api,"globSync",3442u64,2u8)
+    core
+}
+
+priv fn nfc_def(v: Slot, fallback: Slot) -> Slot { if val_is_undef(v) { fallback } else { v } }
+priv fn nfc_coal(v: Slot, fallback: Slot) -> Slot { if val_is_nullish(v) { fallback } else { v } }
+priv fn nfc_get(mut vm: Vm, obj: Slot, key: str) -> Slot
+    needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    if val_is_nullish(obj) { return SLOT_UNDEF }
+    nd_get(mut vm,obj,key)
+}
+priv fn nfc_num(mut vm: Vm, x: Slot) -> f64
+    needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    if vm.has_exception || vm.has_fatal { return 0.0 }
+    if val_is_big(x) { return big_to_f64(ops_big_val(vm,x)) }
+    ops_to_number(mut vm,x) ?? 0.0
+}
+priv fn nfc_eq(vm: Vm, v: Slot, s: str) -> bool {
+    val_is_str(v) && str_get_utf8(vm.strs,val_as_id(v)) == s
+}
+priv fn nfc_str_set(mut vm: Vm, obj: Slot, name: str, value: str) {
+    let text = nd_str(mut vm,value)
+    nd_set(mut vm,obj,name,text)
+}
+priv fn nfc_take_error(mut vm: Vm) -> Slot {
+    let err = vm.exception
+    vm.has_exception = false
+    vm.exception = SLOT_UNDEF
+    nd_root(mut vm,err)
+}
+priv fn nfc_bad(mut vm: Vm, kind: str, name: str, value: Slot, why: str) -> Slot
+    needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    if vm.has_exception || vm.has_fatal { return SLOT_UNDEF }
+    let make = nd_internal(mut vm,kind)
+    let field = nd_str(mut vm,name)
+    let reason = if why.len() == 0 { SLOT_UNDEF } else { nd_str(mut vm,why) }
+    let args: Vec<Slot> = if kind == "badValue" { [field,value,reason] } else { [field,reason,value] }
+    let err = nd_call(mut vm,make,SLOT_UNDEF,args)
+    if !vm.has_exception && !vm.has_fatal { vm_throw(mut vm,err) }
+    SLOT_UNDEF
+}
+priv fn nfc_need(mut vm: Vm, check: str, value: Slot, name: str)
+    needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    let need = nd_internal(mut vm,"need")
+    let key = nd_str(mut vm,name)
+    let _ = nd_invoke(mut vm,need,check,[value,key])
+}
+priv fn nfc_int(mut vm: Vm, value: Slot, name: str, lo: f64, hi: f64)
+    needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    let need = nd_internal(mut vm,"need")
+    let key = nd_str(mut vm,name)
+    let _ = nd_invoke(mut vm,need,"int",[value,key,val_num(lo),val_num(hi)])
+}
+priv fn nfc_view(mut vm: Vm, value: Slot) -> bool
+    needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    let array = nd_global(mut vm,"ArrayBuffer")
+    let answer = nd_invoke(mut vm,array,"isView",[value])
+    ops_truthy(vm,answer)
+}
+priv fn nfc_buffer(mut vm: Vm, args: Vec<Slot>) -> Slot
+    needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    let buffer = nd_global(mut vm,"Buffer")
+    nd_invoke(mut vm,buffer,"from",args)
+}
+priv fn nfc_path(mut vm: Vm, path: Slot, name: str) -> Slot
+    needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    let p = path
+    if val_is_obj(p) {
+        let url = nd_global(mut vm,"URL")
+        let convert = ops_instanceof(mut vm,p,url) ?? false
+        if !convert {
+            let href = nd_get(mut vm,p,"href")
+            if val_is_str(href) {
+                let scheme = nd_get(mut vm,p,"protocol")
+                convert = ops_truthy(vm,scheme) && val_is_undef(nd_get(mut vm,p,"auth"))
+            }
+        }
+        if convert {
+            let urls = nd_load(mut vm,"url")
+            p = nd_invoke(mut vm,urls,"fileURLToPath",[p])
+        } else if nfc_view(mut vm,p) {
+            let uint8 = nd_global(mut vm,"Uint8Array")
+            let is_byte = ops_instanceof(mut vm,p,uint8) ?? false
+            if is_byte {
+                let data = nd_get(mut vm,p,"buffer")
+                let offset = nd_get(mut vm,p,"byteOffset")
+                let size = nd_get(mut vm,p,"byteLength")
+                let bytes = nfc_buffer(mut vm,[data,offset,size])
+                p = nd_invoke(mut vm,bytes,"toString",[])
+            }
+        }
+    }
+    if !val_is_str(p) { return nfc_bad(mut vm,"badType",name,p,"of type string or an instance of Buffer or URL") }
+    if str_get_utf8(vm.strs,val_as_id(p)).contains("\x00") {
+        return nfc_bad(mut vm,"badValue",name,p,"must be a string, Uint8Array, or URL without null bytes")
+    }
+    p
+}
+priv fn nfc_fd(mut vm: Vm, value: Slot, name: str) -> Slot
+    needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    if val_is_obj(value) && !ops_is_callable(vm,value) {
+        let fd = nd_get(mut vm,value,"fd")
+        if val_is_num(fd) { return fd }
+    }
+    nfc_int(mut vm,value,name,0.0,2147483647.0)
+    value
+}
+priv fn nfc_mode(mut vm: Vm, value: Slot, name: str, fallback: Slot) -> Slot
+    needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    if val_is_nullish(value) && !val_is_undef(fallback) { return fallback }
+    let mode = value
+    if val_is_str(value) {
+        let s = str_get_utf8(vm.strs,val_as_id(value))
+        let number = 0.0f64
+        let valid = s.len() > 0
+        for byte in std.bytes.of_str(s) {
+            if byte < 48 || byte > 55 { valid = false; break }
+            number = number * 8.0f64 + (byte - 48u8).to_f64()
+        }
+        if !valid { return nfc_bad(mut vm,"badValue",name,value,"must be a 32-bit unsigned integer or an octal string") }
+        mode = val_num(number)
+    }
+    nfc_int(mut vm,mode,name,0.0,4294967295.0)
+    mode
+}
+priv fn nfc_flags(mut vm: Vm, value: Slot, name: str) -> Slot
+    needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    if val_is_num(value) { nfc_int(mut vm,value,name,-2147483648.0,2147483647.0); return value }
+    if val_is_nullish(value) { return val_num(0.0) }
+    let key = nd_text(mut vm,value)
+    let flags = match key {
+        "r" | "rs" | "sr" => 0.0, "r+" | "rs+" | "sr+" => 2.0,
+        "w" => 769.0, "wx" | "xw" => 1793.0, "w+" => 770.0, "wx+" | "xw+" => 1794.0,
+        "a" | "as" | "sa" => 265.0, "ax" | "xa" => 1289.0,
+        "a+" | "as+" | "sa+" => 266.0, "ax+" | "xa+" => 1290.0,
+        _ => return nfc_bad(mut vm,"badValue",name,value,"")
+    }
+    val_num(flags)
+}
+priv fn nfc_time(mut vm: Vm, value: Slot, name: str) -> Slot
+    needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    if val_is_num(value) && std.f64.is_finite(val_as_num(value)) { return value }
+    if val_is_str(value) {
+        let n = nfc_num(mut vm,value)
+        if !std.f64.is_nan(n) { return val_num(n) }
+    }
+    let date = nd_global(mut vm,"Date")
+    let is_date = ops_instanceof(mut vm,value,date) ?? false
+    if is_date {
+        let ms = nd_invoke(mut vm,value,"getTime",[])
+        return val_num(nfc_num(mut vm,ms) / 1000.0)
+    }
+    nfc_bad(mut vm,"badType",name,value,"an instance of Date, a Time in seconds, or a string")
+}
+priv fn nfc_encoding(mut vm: Vm, options: Slot, fallback: Slot) -> Slot
+    needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    let encoding = if val_is_str(options) { options } else { nfc_coal(nfc_get(mut vm,options,"encoding"),fallback) }
+    if ops_truthy(vm,encoding) && !nfc_eq(vm,encoding,"buffer") {
+        let buffer = nd_global(mut vm,"Buffer")
+        let valid = nd_invoke(mut vm,buffer,"isEncoding",[encoding])
+        if !ops_truthy(vm,valid) { return nfc_bad(mut vm,"badValue","encoding",encoding,"is invalid encoding") }
+    }
+    encoding
+}
+priv fn nfc_options(mut vm: Vm, opt: Slot) -> Slot
+    needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    if val_is_nullish(opt) || ops_is_callable(vm,opt) { return nd_obj(mut vm) }
+    if val_is_str(opt) {
+        let _ = nfc_encoding(mut vm,opt,SLOT_UNDEF)
+        let out = nd_obj(mut vm)
+        nd_set(mut vm,out,"encoding",opt)
+        return out
+    }
+    if !val_is_obj(opt) { return nfc_bad(mut vm,"badType","options",opt,"of type string or an instance of Object") }
+    let _ = nfc_encoding(mut vm,opt,SLOT_UNDEF)
+    let signal = nd_get(mut vm,opt,"signal")
+    nfc_need(mut vm,"signal",signal,"options.signal")
+    opt
+}
+priv fn nfc_named(mut vm: Vm, value: Slot, options: Slot) -> Slot
+    needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    let utf8 = nd_str(mut vm,"utf8")
+    let encoding = nfc_encoding(mut vm,options,utf8)
+    if nfc_eq(vm,encoding,"utf8") || nfc_eq(vm,encoding,"utf-8") { return value }
+    let buf = nfc_buffer(mut vm,[value])
+    if nfc_eq(vm,encoding,"buffer") { return buf }
+    nd_invoke(mut vm,buf,"toString",[encoding])
+}
+

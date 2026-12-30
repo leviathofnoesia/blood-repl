@@ -1,0 +1,236 @@
+namespace ps
+
+priv fn nssql_params(mut vm: Vm, args: Vec<Slot>) -> Slot {
+    if args.len() == 1u64 && val_is_obj(args[0u64]) { return args[0u64] }
+    let id = bi_core_new_array(mut vm)
+    for item in args { bi_core_array_push(mut vm,id,item) }
+    val_obj(id)
+}
+
+priv fn nssql_stmt_parts(mut vm: Vm, statement: Slot) -> (Slot, Slot, Slot) needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    let db = nd_get(mut vm,statement,"_db")
+    let db_id = if val_is_obj(db) { nd_get(mut vm,db,"_id") } else { SLOT_UNDEF }
+    let stmt_id = nd_get(mut vm,statement,"_id")
+    (db,db_id,stmt_id)
+}
+
+priv fn nssql_stmt_open(mut vm: Vm, statement: Slot) -> (Slot, Slot, Slot) needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    let parts = nssql_stmt_parts(mut vm,statement)
+    if !val_is_obj(parts.0) || !val_is_num(parts.1) || !val_is_num(parts.2) {
+        vm_throw_err(mut vm,"Error","The statement is closed")
+        return (SLOT_UNDEF,SLOT_UNDEF,SLOT_UNDEF)
+    }
+    let closed = nd_get(mut vm,parts.0,"_closed")
+    if ops_truthy(vm,closed) {
+        vm_throw_err(mut vm,"Error","The database is not open")
+        return (SLOT_UNDEF,SLOT_UNDEF,SLOT_UNDEF)
+    }
+    let stmt_closed = nd_get(mut vm,statement,"_closed")
+    if ops_truthy(vm,stmt_closed) {
+        vm_throw_err(mut vm,"Error","The statement is closed")
+        return (SLOT_UNDEF,SLOT_UNDEF,SLOT_UNDEF)
+    }
+    parts
+}
+
+priv fn nssql_bind(mut vm: Vm, statement: Slot, db_id: Slot, stmt_id: Slot, args: Vec<Slot>) -> bool
+    needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    let params = nssql_params(mut vm,args)
+    let bare = nd_get(mut vm,statement,"_allowBare")
+    let unknown = nd_get(mut vm,statement,"_allowUnknown")
+    let _ = nd_host(mut vm,"sqlite",[nd_str(mut vm,"bind"),db_id,stmt_id,params,
+        val_num(if ops_truthy(vm,bare) { 1.0 } else { 0.0 }),
+        val_num(if ops_truthy(vm,unknown) { 1.0 } else { 0.0 })])
+    !vm.has_exception && !vm.has_fatal
+}
+
+priv fn nssql_step(mut vm: Vm, db_id: Slot, stmt_id: Slot) -> Slot
+    needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    nd_host(mut vm,"sqlite",[nd_str(mut vm,"step"),db_id,stmt_id])
+}
+
+priv fn nssql_reset(mut vm: Vm, db_id: Slot, stmt_id: Slot)
+    needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    let _ = nd_host(mut vm,"sqlite",[nd_str(mut vm,"reset"),db_id,stmt_id])
+}
+
+priv fn nssql_cell(mut vm: Vm, statement: Slot, value: Slot, kind: Slot) -> Slot
+    needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    if val_is_num(kind) && val_as_num(kind) == 1.0 && ops_truthy(vm,nd_get(mut vm,statement,"_readBigInts")) {
+        let ctor = nd_global(mut vm,"BigInt")
+        let text = nd_text(mut vm,value)
+        return nd_call(mut vm,ctor,SLOT_UNDEF,[nd_str(mut vm,text)])
+    }
+    value
+}
+
+priv fn nssql_row_object(mut vm: Vm, statement: Slot, row: Slot, types: Slot) -> Slot
+    needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    let arrays = nd_get(mut vm,statement,"_returnArrays")
+    if ops_truthy(vm,arrays) {
+        if !val_is_obj(row) || !val_is_obj(types) { return row }
+        let count = bi_core_array_len(vm,val_as_id(row))
+        for i in 0u64..count {
+            let value = nssql_cell(mut vm,statement,bi_core_array_get(vm,val_as_id(row),i),bi_core_array_get(vm,val_as_id(types),i))
+            vm.heap.arrays[val_as_id(row).to_u64()][i] = value
+        }
+        return row
+    }
+    let columns = nd_get(mut vm,statement,"_columns")
+    let out = nd_obj(mut vm)
+    if !val_is_obj(row) || !val_is_obj(columns) { return out }
+    let count = bi_core_array_len(vm,val_as_id(row))
+    for i in 0u64..count {
+        let value = nssql_cell(mut vm,statement,bi_core_array_get(vm,val_as_id(row),i),bi_core_array_get(vm,val_as_id(types),i))
+        let meta = bi_core_array_get(vm,val_as_id(columns),i)
+        let raw_name = nd_get(mut vm,meta,"name")
+        let name = if val_is_str(raw_name) { nd_text(mut vm,raw_name) } else { "column$i" }
+        let key = str_intern(mut vm.strs,name)
+        obj_define_prop(mut vm.heap,val_as_id(out),key,false,value,PROP_DEFAULT)
+    }
+    out
+}
+
+priv fn nssql_status(mut vm: Vm, result: Slot) -> i64 needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    let status = nd_get(mut vm,result,"status")
+    if val_is_num(status) { val_as_num(status).to_i64() } else { -1i64 }
+}
+
+priv fn nssql_run(mut vm: Vm, statement: Slot, db_id: Slot, stmt_id: Slot, args: Vec<Slot>) -> Slot
+    needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    if !nssql_bind(mut vm,statement,db_id,stmt_id,args) { return SLOT_UNDEF }
+    let result = nssql_step(mut vm,db_id,stmt_id)
+    if vm.has_exception { return SLOT_UNDEF }
+    while val_is_obj(result) && nssql_status(mut vm,result) == 100i64 {
+        result = nssql_step(mut vm,db_id,stmt_id)
+        if vm.has_exception { return SLOT_UNDEF }
+    }
+    nssql_reset(mut vm,db_id,stmt_id)
+    if vm.has_exception { return SLOT_UNDEF }
+    let out = nd_obj(mut vm)
+    let changes = nd_get(mut vm,result,"changes")
+    let rowid = nd_get(mut vm,result,"lastInsertRowid")
+    let big = ops_truthy(vm,nd_get(mut vm,statement,"_readBigInts"))
+    if big {
+        let ctor = nd_global(mut vm,"BigInt")
+        let changes_text = nd_text(mut vm,changes)
+        let rowid_text = nd_text(mut vm,rowid)
+        changes = nd_call(mut vm,ctor,SLOT_UNDEF,[nd_str(mut vm,changes_text)])
+        rowid = nd_call(mut vm,ctor,SLOT_UNDEF,[nd_str(mut vm,rowid_text)])
+    }
+    nd_set(mut vm,out,"changes",changes)
+    nd_set(mut vm,out,"lastInsertRowid",rowid)
+    out
+}
+
+priv fn nssql_rows(mut vm: Vm, statement: Slot, db_id: Slot, stmt_id: Slot, args: Vec<Slot>, first_only: bool) -> Slot
+    needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    if !nssql_bind(mut vm,statement,db_id,stmt_id,args) { return SLOT_UNDEF }
+    let rows = bi_core_new_array(mut vm)
+    let result = nssql_step(mut vm,db_id,stmt_id)
+    while !vm.has_exception && val_is_obj(result) {
+        let status = nssql_status(mut vm,result)
+        if status == 100i64 {
+            let row = nd_get(mut vm,result,"row")
+            let types = nd_get(mut vm,result,"types")
+            bi_core_array_push(mut vm,rows,nssql_row_object(mut vm,statement,row,types))
+            if first_only { break }
+            result = nssql_step(mut vm,db_id,stmt_id)
+        } else { break }
+    }
+    nssql_reset(mut vm,db_id,stmt_id)
+    if vm.has_exception { return SLOT_UNDEF }
+    if first_only {
+        if bi_core_array_len(vm,rows) == 0u64 { SLOT_UNDEF } else { bi_core_array_get(vm,rows,0u64) }
+    } else { val_obj(rows) }
+}
+
+priv fn nsqlite_call(mut vm: Vm, op: u64, receiver: Slot, args: Vec<Slot>, ctor: bool) -> Slot
+    needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    if op == 8890 {
+        let db = nssql_require_db(mut vm,bi_core_arg(args,0))
+        let path = bi_core_arg(args,1)
+        let options = bi_core_arg(args,2)
+        if vm.has_exception { return SLOT_UNDEF }
+        if !val_is_str(path) { vm_throw_type(mut vm,"Expected a destination filename"); return SLOT_UNDEF }
+        let source = if val_is_obj(options) { nd_get(mut vm,options,"source") } else { SLOT_UNDEF }
+        let schema = if val_is_undef(source) { nd_str(mut vm,"main") } else { source }
+        if !val_is_str(schema) { vm_throw_type(mut vm,"Invalid source schema"); return SLOT_UNDEF }
+        if val_is_obj(options) {
+            for key in ["target","progress","rate"] {
+                if !val_is_undef(nd_get(mut vm,options,key)) { return nl_error(mut vm,"ERR_NOT_SUPPORTED","Only single-step backups to main are supported") }
+            }
+        }
+        let pid = prom_new(mut vm)
+        vm.stack.push(val_obj(pid))
+        let count = nd_host(mut vm,"sqlite",[nd_str(mut vm,"backup"),db,path,schema])
+        if vm.has_exception {
+            let error = vm.exception
+            vm.has_exception = false
+            prom_reject(mut vm,pid,error)
+        } else if !vm.has_fatal { prom_fulfill(mut vm,pid,count) }
+        return val_obj(pid)
+    }
+    if op == NS_DB_CTOR { return nssql_database(mut vm,args,ctor) }
+    if op == NS_STMT_CTOR {
+        vm_throw_type(mut vm,"StatementSync cannot be constructed directly")
+        return SLOT_UNDEF
+    }
+    if op == NS_DB_OPEN { return val_bool(nssql_db_open(mut vm,receiver)) }
+    if op == NS_DB_LOCATION { return nd_get(mut vm,receiver,"_location") }
+    if op == NS_DB_LOAD_EXTENSION {
+        vm_throw_err(mut vm,"Error","SQLite extension loading is disabled")
+        return SLOT_UNDEF
+    }
+    if op == NS_DB_CLOSE {
+        let id = nssql_require_db(mut vm,receiver)
+        if vm.has_exception { return SLOT_UNDEF }
+        let _ = nd_host(mut vm,"sqlite",[nd_str(mut vm,"close"),id])
+        if !vm.has_exception { nd_hide(mut vm,receiver,"_closed",SLOT_TRUE) }
+        return SLOT_UNDEF
+    }
+    if op == NS_DB_EXEC {
+        let id = nssql_require_db(mut vm,receiver)
+        let sql = bi_core_arg(args,0u64)
+        if vm.has_exception { return SLOT_UNDEF }
+        if !val_is_str(sql) { vm_throw_type(mut vm,"The SQL statement must be a string"); return SLOT_UNDEF }
+        let _ = nd_host(mut vm,"sqlite",[nd_str(mut vm,"exec"),id,sql])
+        return SLOT_UNDEF
+    }
+    if op == NS_DB_PREPARE {
+        let sql = bi_core_arg(args,0u64)
+        return nssql_statement(mut vm,receiver,sql)
+    }
+
+    let parts = nssql_stmt_open(mut vm,receiver)
+    if vm.has_exception { return SLOT_UNDEF }
+    let db_id = parts.1
+    let stmt_id = parts.2
+    if op == NS_STMT_SOURCE { return nd_get(mut vm,receiver,"_sql") }
+    if op == NS_STMT_EXPANDED {
+        return nd_host(mut vm,"sqlite",[nd_str(mut vm,"expanded"),db_id,stmt_id])
+    }
+    if op == NS_STMT_COLUMNS {
+        return nd_host(mut vm,"sqlite",[nd_str(mut vm,"columns"),db_id,stmt_id])
+    }
+    if op == NS_STMT_BIGINTS || op == NS_STMT_ARRAYS || op == NS_STMT_BARE || op == NS_STMT_UNKNOWN {
+        let name = if op == NS_STMT_BIGINTS { "_readBigInts" } else if op == NS_STMT_ARRAYS { "_returnArrays" }
+            else if op == NS_STMT_BARE { "_allowBare" } else { "_allowUnknown" }
+        nd_hide(mut vm,receiver,name,val_bool(ops_truthy(vm,bi_core_arg(args,0u64))))
+        return receiver
+    }
+    if op == NS_STMT_FINALIZE {
+        let _ = nd_host(mut vm,"sqlite",[nd_str(mut vm,"finalize"),db_id,stmt_id])
+        if !vm.has_exception { nd_hide(mut vm,receiver,"_closed",SLOT_TRUE) }
+        return SLOT_UNDEF
+    }
+    if op == NS_STMT_RUN { return nssql_run(mut vm,receiver,db_id,stmt_id,args) }
+    if op == NS_STMT_GET { return nssql_rows(mut vm,receiver,db_id,stmt_id,args,true) }
+    if op == NS_STMT_ALL || op == NS_STMT_ITERATE {
+        let rows = nssql_rows(mut vm,receiver,db_id,stmt_id,args,false)
+        if op == NS_STMT_ITERATE && !vm.has_exception { return nd_invoke(mut vm,rows,"values",[]) }
+        return rows
+    }
+    vm_throw_type(mut vm,"Unknown SQLite operation")
+    SLOT_UNDEF
+}

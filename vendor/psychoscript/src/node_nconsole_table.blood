@@ -1,0 +1,165 @@
+namespace ps
+
+// Keep the rendered cells outside the VM heap once inspect has converted them.
+priv fn nconsole_show(mut vm: Vm, state: Slot, util: Slot, value: Slot) -> str
+    needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    let mark = vm.stack.len()
+    let options = nd_obj(mut vm)
+    let depth: f64 = 0.0
+    if val_is_obj(value) && !ops_is_callable(vm,value) && ops_obj_kind(vm,val_as_id(value)) != KIND_ARRAY {
+        let keys = ops_own_keys_full(mut vm,val_as_id(value),false,false)
+        if keys.len() > 2 { depth = -1.0 }
+    }
+    nd_set(mut vm,options,"maxArrayLength",val_num(3.0))
+    nd_set(mut vm,options,"breakLength",val_num(std.f64.INFINITY))
+    nd_set(mut vm,options,"depth",val_num(depth))
+    let defaults = nconsole_options(mut vm,state,"log")
+    let _ = ops_object_spread(mut vm,options,defaults)
+    let inspected = nd_invoke(mut vm,util,"inspect",[value,options])
+    let text = nd_text(mut vm,inspected)
+    vm.stack.truncate(mark)
+    text
+}
+
+priv fn nconsole_rule(mut out: str, widths: Vec<u64>, left: str, middle: str, right: str) {
+    out.push(left)
+    for i in 0u64..widths.len() {
+        if i > 0 { out.push(middle) }
+        for _j in 0u64..widths[i] { out.push("─") }
+    }
+    out.push(right)
+}
+priv fn nconsole_row(mut out: str, widths: Vec<u64>, cells: Vec<str>) {
+    out.push("\n│")
+    for i in 0u64..cells.len() {
+        out.push(" ")
+        out.push(cells[i])
+        let width = bi_str_utf8_u16_len(cells[i])
+        for _j in (width+1u64)..widths[i] { out.push(" ") }
+        out.push("│")
+    }
+}
+priv fn nconsole_draw(mut vm: Vm, head: Vec<str>, rows: Vec<Vec<str>>) -> str needs { std.sys.Clock } {
+    let widths: Vec<u64> = []
+    for h in head { widths.push(bi_str_utf8_u16_len(h) + 2u64) }
+    for row in rows {
+        for i in 0u64..row.len() {
+            let width = bi_str_utf8_u16_len(row[i]) + 2u64
+            if width > widths[i] { widths[i] = width }
+        }
+    }
+    let out = ""
+    nconsole_rule(mut out,widths,"┌","┬","┐")
+    nconsole_row(mut out,widths,head)
+    nconsole_rule(mut out,widths,"\n├","┼","┤")
+    for i in 0u64..rows.len() {
+        if !vm_budget_point(mut vm,i) { return "" }
+        nconsole_row(mut out,widths,rows[i])
+        if vm.limits.has_max_output_bytes && out.len() > vm.limits.max_output_bytes { return out }
+    }
+    nconsole_rule(mut out,widths,"\n└","┴","┘")
+    out
+}
+
+priv fn nconsole_collection(mut vm: Vm, state: Slot, util: Slot, data: Slot, is_map: bool)
+    needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    let head: Vec<str> = ["(iteration index)"]
+    if is_map { head.push("Key") }
+    head.push("Values")
+    let rows: Vec<Vec<str>> = []
+    let array = nd_global(mut vm,"Array")
+    let entries = nd_invoke(mut vm,array,"from",[data])
+    if !val_is_obj(entries) || ops_obj_kind(vm,val_as_id(entries)) != KIND_ARRAY { return }
+    let n = ops_arr_len(vm,val_as_id(entries))
+    for i in 0u64..n {
+        if !vm_budget_point(mut vm,i) { return }
+        let entry = bi_core_array_get(vm,val_as_id(entries),i)
+        let row: Vec<str> = [bi_core_dec_u64(i)]
+        if is_map {
+            let k = nd_get(mut vm,entry,"0")
+            let v = nd_get(mut vm,entry,"1")
+            row.push(nconsole_show(mut vm,state,util,k))
+            row.push(nconsole_show(mut vm,state,util,v))
+        } else {
+            row.push(nconsole_show(mut vm,state,util,entry))
+        }
+        if vm.has_exception || vm.has_fatal { return }
+        rows.push(move row)
+    }
+    let text = nconsole_draw(mut vm,head,rows)
+    nconsole_put(mut vm,state,"log",text)
+}
+
+priv fn nconsole_table(mut vm: Vm, state: Slot, target: Slot, data: Slot, columns: Slot)
+    needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    if !val_is_obj(data) || ops_is_callable(vm,data) {
+        let _ = nd_invoke(mut vm,target,"log",[data])
+        return
+    }
+    let restricted = !val_is_undef(columns)
+    if restricted && !(val_is_obj(columns) && ops_obj_kind(vm,val_as_id(columns)) == KIND_ARRAY) {
+        let key = nd_str(mut vm,"properties")
+        let expected = nd_str(mut vm,"an instance of Array")
+        let _ = nconsole_fail(mut vm,"badType",[key,expected,columns])
+        return
+    }
+    let util = nd_load(mut vm,"util")
+    let kind = ops_obj_kind(vm,val_as_id(data))
+    if kind == KIND_MAP || kind == KIND_SET {
+        nconsole_collection(mut vm,state,util,data,kind == KIND_MAP)
+        return
+    }
+    let keys = ops_own_keys_full(mut vm,val_as_id(data),false,false)
+    let entries: Vec<(str,Slot)> = []
+    let fields: Vec<str> = []
+    let primitive = false
+    let objects = false
+    for i in 0u64..keys.len() {
+        if !vm_budget_point(mut vm,i) { return }
+        let label = str_get_utf8(vm.strs,keys[i].key)
+        let value = nd_get(mut vm,data,label)
+        if vm.has_exception || vm.has_fatal { return }
+        entries.push((label,value))
+        if !val_is_obj(value) { primitive = true; continue }
+        objects = true
+        if restricted { continue }
+        let props = ops_own_keys_full(mut vm,val_as_id(value),false,false)
+        for prop in props {
+            let key = str_get_utf8(vm.strs,prop.key)
+            if !fields.contains(key) { fields.push(move key) }
+        }
+    }
+    if restricted && objects {
+        let n = ops_arr_len(vm,val_as_id(columns))
+        for i in 0u64..n {
+            if !vm_budget_point(mut vm,i) { return }
+            let prop = nd_get(mut vm,columns,bi_core_dec_u64(i))
+            let key = nd_text(mut vm,prop)
+            if !fields.contains(key) { fields.push(move key) }
+        }
+    }
+    let head: Vec<str> = ["(index)"]
+    for key in fields { head.push(key.clone()) }
+    if primitive { head.push("Values") }
+    let rows: Vec<Vec<str>> = []
+    for i in 0u64..entries.len() {
+        if !vm_budget_point(mut vm,i) { return }
+        let item = entries[i].1
+        let row: Vec<str> = [entries[i].0.clone()]
+        for field in fields {
+            let key = str_intern(mut vm.strs,field)
+            if val_is_obj(item) && bi_core_has_own(vm,item,key,false) {
+                let v = nd_get(mut vm,item,field)
+                row.push(nconsole_show(mut vm,state,util,v))
+            } else { row.push("") }
+        }
+        if primitive {
+            row.push(if val_is_obj(item) { "" } else { nconsole_show(mut vm,state,util,item) })
+        }
+        if vm.has_exception || vm.has_fatal { return }
+        rows.push(move row)
+    }
+    let text = nconsole_draw(mut vm,head,rows)
+    nconsole_put(mut vm,state,"log",text)
+}
+

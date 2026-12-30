@@ -1,0 +1,186 @@
+namespace ps
+
+priv fn nr_dispose(mut vm: Vm, op: u64, stream: Slot, ctx: Slot, arg: Slot) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    if op == 4910 {
+        let expected = nd_get(mut vm,ctx,"expected")
+        let p = nd_get(mut vm,ctx,"promise")
+        let failed = ops_truthy(vm,arg) && !ops_strict_eq(vm,arg,expected)
+        let _ = nevt_settle(mut vm,p,if failed { arg } else { SLOT_NULL },failed)
+        return SLOT_UNDEF
+    }
+    let err = SLOT_UNDEF
+    if !nr_flag(mut vm,stream,"destroyed") {
+        if nr_flag(mut vm,stream,"readableEnded") { err = SLOT_NULL }
+        else {
+            let abort = nd_internal(mut vm,"abortError")
+            err = nd_call(mut vm,abort,SLOT_UNDEF,[])
+        }
+        let _ = nd_invoke(mut vm,stream,"destroy",[err])
+    }
+    let result = nevt_promise(mut vm)
+    let state = nd_obj(mut vm)
+    nd_set(mut vm,state,"expected",err)
+    nd_set(mut vm,state,"promise",result)
+    let callback = nd_closure(mut vm,"",4910u64,1u8,state)
+    let api = nd_load(mut vm,"internal/stream_state")
+    let _ = nd_invoke(mut vm,api,"eos",[stream,callback])
+    if vm.has_exception {
+        let e = vm.exception
+        vm.has_exception = false
+        let _ = nevt_settle(mut vm,result,e,true)
+    }
+    result
+}
+
+priv fn nr_await(mut vm: Vm, ctx: Slot, value: Slot, ok: u64, fail: u64) needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    let ctor = nd_global(mut vm,"Promise")
+    let p = nd_invoke(mut vm,ctor,"resolve",[value])
+    let yes = nd_closure(mut vm,"",ok,1u8,ctx)
+    let no = nd_closure(mut vm,"",fail,1u8,ctx)
+    let _ = nd_invoke(mut vm,p,"then",[yes,no])
+}
+
+priv fn nr_iter_start(mut vm: Vm, ctx: Slot, stream: Slot) needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    nd_set(mut vm,ctx,"started",SLOT_TRUE)
+    let notify = nd_closure(mut vm,"next",4994u64,1u8,ctx)
+    nd_set(mut vm,ctx,"notify",notify)
+    let _ = nr_event(mut vm,stream,"on","readable",[notify])
+    let api = nd_load(mut vm,"internal/stream_state")
+    let opts = nd_obj(mut vm)
+    nd_set(mut vm,opts,"writable",SLOT_FALSE)
+    let end = nd_closure(mut vm,"",4995u64,1u8,ctx)
+    let clean = nd_invoke(mut vm,api,"eos",[stream,opts,end])
+    nd_set(mut vm,ctx,"clean",clean)
+}
+
+priv fn nr_iter_finish(mut vm: Vm, ctx: Slot, stream: Slot, err: Slot) needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    if nr_flag(mut vm,ctx,"closed") { return }
+    nd_set(mut vm,ctx,"closed",SLOT_TRUE)
+    if !nr_flag(mut vm,ctx,"started") { return }
+    let state = nd_get(mut vm,stream,"_readableState")
+    if (ops_truthy(vm,err) || nr_flag(mut vm,ctx,"destroy")) && (val_is_undef(err) || nr_flag(mut vm,state,"autoDestroy")) {
+        let api = nd_load(mut vm,"internal/stream_state")
+        let _ = nd_invoke(mut vm,api,"destroyer",[stream,SLOT_NULL])
+    } else {
+        let notify = nd_get(mut vm,ctx,"notify")
+        let _ = nr_event(mut vm,stream,"off","readable",[notify])
+        let clean = nd_get(mut vm,ctx,"clean")
+        if ops_is_callable(vm,clean) { let _ = nd_call(mut vm,clean,SLOT_UNDEF,[]) }
+    }
+}
+
+// Requests are serialized so return() cannot jump ahead of a pending next().
+priv fn nr_iter_pump(mut vm: Vm, ctx: Slot) needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    if nr_flag(mut vm,ctx,"busy") { return }
+    let queue = nd_get(mut vm,ctx,"queue")
+    let stream = nd_get(mut vm,ctx,"stream")
+    let mark = vm.stack.len()
+    while !vm.has_exception && !vm.has_fatal && nr_flag(mut vm,queue,"length") {
+        let req = nd_get(mut vm,queue,"0")
+        let p = nd_get(mut vm,req,"promise")
+        let op = nr_num(mut vm,req,"op")
+        let v = nd_get(mut vm,req,"value")
+        let err = nd_get(mut vm,ctx,"error")
+        let failed = op == 4992.0
+        if op == 4990.0 && !nr_flag(mut vm,ctx,"closed") {
+            nd_set(mut vm,ctx,"busy",SLOT_TRUE)
+            if !nr_flag(mut vm,ctx,"started") { nr_iter_start(mut vm,ctx,stream) }
+            let chunk = if nr_flag(mut vm,stream,"destroyed") { SLOT_NULL } else { nd_invoke(mut vm,stream,"read",[]) }
+            if vm.has_exception {
+                err = vm.exception
+                vm.has_exception = false
+                failed = true
+                v = err
+            } else if !val_is_null(chunk) {
+                nr_await(mut vm,ctx,chunk,4997u64,4998u64)
+                return
+            } else {
+                err = nd_get(mut vm,ctx,"error")
+                if val_is_undef(err) {
+                    nd_set(mut vm,ctx,"busy",SLOT_FALSE)
+                    return
+                }
+                failed = ops_truthy(vm,err)
+                v = if failed { err } else { SLOT_UNDEF }
+            }
+        }
+        if failed { err = v }
+        nr_iter_finish(mut vm,ctx,stream,err)
+        nd_set(mut vm,ctx,"busy",SLOT_FALSE)
+        let _ = nd_invoke(mut vm,queue,"shift",[])
+        let result = if failed { v } else { nevt_result(mut vm,v,true) }
+        let _ = nevt_settle(mut vm,p,result,failed)
+        vm.stack.truncate(mark)
+    }
+}
+
+priv fn nr_iterator(mut vm: Vm, op: u64, receiver: Slot, ctx: Slot, a: Slot) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    if op == 4925 || op == 4926 {
+        let opts = if op == 4926 { a } else { SLOT_UNDEF }
+        if !val_is_undef(opts) {
+            let need = nd_internal(mut vm,"need")
+            let name = nd_str(mut vm,"options")
+            let _ = nd_invoke(mut vm,need,"object",[opts,name])
+            let flag = nevt_option(mut vm,opts,"destroyOnReturn")
+            if !val_is_nullish(flag) {
+                let key = nd_str(mut vm,"options.destroyOnReturn")
+                let _ = nd_invoke(mut vm,need,"bool",[flag,key])
+            }
+        }
+        let state = nd_obj(mut vm)
+        let out = nd_obj(mut vm)
+        let queue = nevt_array(mut vm,[])
+        let destroy = nevt_option(mut vm,opts,"destroyOnReturn").raw != SLOT_FALSE.raw
+        nd_set(mut vm,state,"destroy",val_bool(destroy))
+        nd_set(mut vm,state,"stream",receiver)
+        nd_set(mut vm,state,"queue",queue)
+        if op == 4925 { nd_set(mut vm,out,"stream",receiver) }
+        for item in [("next",4990u64),("return",4991u64),("throw",4992u64)] {
+            let f = nd_closure(mut vm,item.0,item.1,1u8,state)
+            nd_hide(mut vm,out,item.0,f)
+        }
+        let identity = nd_func(mut vm,"",4993u64,0u8)
+        nevt_set(mut vm,out,val_sym(SYM_ASYNC_ITERATOR),identity)
+        return out
+    }
+    if op == 4993 { return receiver }
+    if op == 4994 || op == 4995 {
+        if op == 4995 {
+            let error = if ops_truthy(vm,a) { a } else { SLOT_NULL }
+            nd_set(mut vm,ctx,"error",error)
+        }
+        if !nr_flag(mut vm,ctx,"scheduled") && !nr_flag(mut vm,ctx,"closed") {
+            nd_set(mut vm,ctx,"scheduled",SLOT_TRUE)
+            nr_await(mut vm,ctx,SLOT_UNDEF,4996u64,4996u64)
+        }
+        return SLOT_UNDEF
+    }
+    if op == 4996 {
+        nd_set(mut vm,ctx,"scheduled",SLOT_FALSE)
+        nr_iter_pump(mut vm,ctx)
+        return SLOT_UNDEF
+    }
+    let queue = nd_get(mut vm,ctx,"queue")
+    if op == 4997 || op == 4998 {
+        let req = nd_invoke(mut vm,queue,"shift",[])
+        let p = nd_get(mut vm,req,"promise")
+        if op == 4998 {
+            let stream = nd_get(mut vm,ctx,"stream")
+            nr_iter_finish(mut vm,ctx,stream,a)
+        }
+        let result = if op == 4998 { a } else { nevt_result(mut vm,a,false) }
+        let _ = nevt_settle(mut vm,p,result,op == 4998)
+        nd_set(mut vm,ctx,"busy",SLOT_FALSE)
+        nr_iter_pump(mut vm,ctx)
+        return SLOT_UNDEF
+    }
+    let promise = nevt_promise(mut vm)
+    let req = nd_obj(mut vm)
+    nd_set(mut vm,req,"promise",promise)
+    nd_set(mut vm,req,"op",val_num(op.to_f64()))
+    nd_set(mut vm,req,"value",if op == 4990 { SLOT_UNDEF } else { a })
+    let _ = nd_invoke(mut vm,queue,"push",[req])
+    nr_iter_pump(mut vm,ctx)
+    promise
+}
+

@@ -1,0 +1,263 @@
+namespace ps
+
+// Language features that need the compiler or collector at run time: symbols, new targets,
+// Function and eval, weak references and stable buffer addresses.
+
+priv const SYM_NAMES: [str; 15] = ["Symbol.iterator","Symbol.asyncIterator","Symbol.toPrimitive","Symbol.toStringTag",
+    "Symbol.hasInstance","Symbol.species","Symbol.isConcatSpreadable","Symbol.unscopables","Symbol.match","Symbol.matchAll",
+    "Symbol.replace","Symbol.search","Symbol.split","Symbol.dispose","Symbol.asyncDispose"]
+
+priv fn sym_defaults() -> Vec<Option<str>> {
+    let out: Vec<Option<str>> = []
+    for name in SYM_NAMES { out.push(.Some(name.clone())) }
+    out
+}
+
+priv fn sym_new(mut vm: Vm, text: Option<str>) -> Slot {
+    if vm.symbols.len() >= 1048576 { vm_throw_range(mut vm,"Too many symbols"); return SLOT_UNDEF }
+    vm.symbols.push(text.clone())
+    val_sym((vm.symbols.len() - 1u64).to_u32())
+}
+
+/// Operation 0 is `Symbol(text)`, 1 is `Symbol.for(key)` and 2 is `Symbol.keyFor(symbol)`.
+priv fn sym_call(mut vm: Vm, op: i64, arg: Slot) -> Slot
+    needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    if op == 2 {
+        if !val_is_sym(arg) { vm_throw_type(mut vm,"Symbol.keyFor expects a symbol"); return SLOT_UNDEF }
+        let id = val_as_id(arg)
+        let text = ops_sym_name(vm,id)
+        if vm.symbol_keys.lookup(text) is .Some(found) && found == id { return val_str(str_intern(mut vm.strs,text)) }
+        return SLOT_UNDEF
+    }
+    if op == 0 && val_is_undef(arg) { return sym_new(mut vm,.None) }
+    if val_is_sym(arg) { vm_throw_type(mut vm,"Cannot convert a Symbol value to a string"); return SLOT_UNDEF }
+    let .Some(id) = ops_to_string(mut vm,arg) else { return SLOT_UNDEF }
+    let text = str_get_utf8(vm.strs,id)
+    if op == 0 { return sym_new(mut vm,.Some(text)) }
+    if vm.symbol_keys.lookup(text) is .Some(found) { return val_sym(found) }
+    let made = sym_new(mut vm,.Some(text.clone()))
+    if val_is_sym(made) { vm.symbol_keys.insert(text,val_as_id(made)) }
+    made
+}
+
+/// Ordinary functions and classes construct. Arrows, async functions and generators do not.
+priv fn proto_constructs(p: FuncProto) -> bool {
+    p.class_kind != CLASS_NONE || !(p.is_arrow || p.is_async || p.is_generator || p.home)
+}
+
+/// `[[Construct]]` with an explicit new target, shared by `super()` and `Reflect.construct`.
+priv fn construct_as(mut vm: Vm, ctor: Slot, args: Vec<Slot>, new_target: Slot) -> Option<Slot>
+    needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    if ctor.raw == new_target.raw || !val_is_obj(ctor) || !val_is_obj(new_target) { return vm_construct(mut vm,ctor,args) }
+    let id = val_as_id(ctor)
+    let kind = vm_obj_kind(vm,id)
+    if kind == KIND_CLOSURE {
+        if vm_fast_ctor_derived(vm,ctor) { return vm_invoke_closure(mut vm,ctor,SLOT_UNINIT,args,true,new_target) }
+        let made = vm_new_instance(mut vm,new_target)
+        if vm.has_exception { return .None }
+        let .Some(out) = vm_invoke_closure(mut vm,ctor,made,args,true,new_target) else { return .None }
+        return .Some(if val_is_obj(out) { out } else { made })
+    }
+    let at = vm.heap.objs[id.to_u64()].payload.to_u64()
+    if kind == KIND_NATIVE && vm.heap.natives[at].native_id == BI_ERROR_CTOR {
+        let saved = vm.pending_new_target
+        vm.pending_new_target = new_target
+        let out = vm_construct(mut vm,ctor,args)
+        vm.pending_new_target = saved
+        return out
+    }
+    let out = vm_construct(mut vm,ctor,args)
+    if out is .Some(made) && val_is_obj(made) {
+        let proto = ops_get_prop(mut vm,new_target,ATOM_PROTOTYPE,false) ?? SLOT_UNDEF
+        if vm.has_exception { return .None }
+        if val_is_obj(proto) { vm.heap.objs[val_as_id(made).to_u64()].proto = val_as_id(proto).to_i32() }
+    }
+    out
+}
+
+/// Compiles `code` as a function body and returns the value of its top-level `return`.
+priv fn run_body(mut vm: Vm, code: str, name: str) -> Slot
+    needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    let comp = comp_compile_module_with(code,name,vm.limits.max_source_bytes,vm.labels.cfg.enabled,mut vm.strs)
+    if !comp.ok {
+        let shown = diag_format_parse_error(comp.error,code,name).message
+        if shown.starts_with("SyntaxError: ") { shown = shown[13u64..shown.len()].clone() }
+        vm_throw_syntax(mut vm,shown)
+        return SLOT_UNDEF
+    }
+    let entry = vm_merge_module_program(mut vm,move comp.program,name,code)
+    vm_exec_module_sync(mut vm,entry) ?? SLOT_UNDEF
+}
+
+priv fn function_from_text(mut vm: Vm, args: Vec<Slot>) -> Slot
+    needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    let params = ""
+    let body = ""
+    for i in 0..args.len() {
+        let .Some(id) = ops_to_string(mut vm,args[i]) else { return SLOT_UNDEF }
+        let text = str_get_utf8(vm.strs,id)
+        if i + 1u64 == args.len() { body = text } else {
+            if i > 0 { params.push(",") }
+            params.push(text)
+        }
+    }
+    run_body(mut vm,"return (function anonymous($params\n) {\n$body\n})","anonymous")
+}
+
+/// Evaluates a script in the global scope and returns its completion value.
+priv fn eval_text(mut vm: Vm, source: Slot) -> Slot
+    needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    if !val_is_str(source) { return source }
+    let code = str_get_utf8(vm.strs,val_as_id(source))
+    let parsed = ps_parse_program(code,vm.limits.max_source_bytes)
+    if !parsed.ok { vm_throw_syntax(mut vm,parsed.error.message); return SLOT_UNDEF }
+    let names: Vec<ReplName> = []
+    let base = vm.cells.len().to_u32()
+    let comp = repl_compile_ast(parsed.arena,parsed.body_start,parsed.body_len,code,"<eval>",false,true,[],mut vm.strs,true,mut names,base)
+    if !comp.ok { vm_throw_syntax(mut vm,comp.error.message); return SLOT_UNDEF }
+    let pins = vm.pinned.len()
+    for n in names {
+        vm.cells.push(SLOT_UNINIT)
+        vm.pinned.push(n.cell)
+    }
+    let entry = vm_merge_module_program(mut vm,move comp.program,"<eval>",code)
+    let out = vm_exec_module_sync(mut vm,entry) ?? SLOT_UNDEF
+    vm.pinned.truncate(pins)
+    if vm.has_exception || vm.has_fatal { return SLOT_UNDEF }
+    // Names declared by the script become properties of the global object.
+    for n in names {
+        let value = vm.cells[n.cell.to_u64()]
+        if !val_is_uninit(value) {
+            let text = str_get_utf8(vm.strs,n.name)
+            vm_define_global(mut vm,text,value)
+        }
+    }
+    out
+}
+
+/// After a collection: publishes dead cells for reuse and clears weak references to freed objects.
+priv fn weak_sweep(mut vm: Vm) {
+    vm.free_cells.clear()
+    for i in 0..vm.cells.len() {
+        if i >= vm.gc.cell_marked.len() || vm.gc.cell_marked[i] != GC_WHITE { continue }
+        vm.cells[i] = SLOT_UNDEF
+        vm.free_cells.push(i.to_u32())
+    }
+    for i in 0..vm.weak.len() {
+        if !val_is_obj(vm.weak[i]) { continue }
+        let at = val_as_id(vm.weak[i]).to_u64()
+        if at < vm.gc.colors.len() && (vm.gc.colors[at] == GC_GREY || vm.gc.colors[at] == GC_BLACK) { continue }
+        vm.weak[i] = SLOT_UNDEF
+        vm.weak_died = true
+    }
+}
+
+priv fn run_finalizers(mut vm: Vm) needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    if !vm.weak_died || vm.has_exception || vm.has_fatal || !ops_is_callable(vm,vm.hooks[1u64]) { return }
+    vm.weak_died = false
+    let _ = vm_call(mut vm,vm.hooks[1u64],SLOT_UNDEF,[])
+    if !vm.has_exception && !vm.has_fatal { prom_drain_jobs(mut vm) }
+}
+
+/// Reads a name through an accessor of the global object, which is how on-demand globals load.
+priv fn global_accessor(mut vm: Vm, name: u32) -> Option<Slot>
+    needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    if !vm.repl_active || obj_get_own(vm.heap,vm.global_obj,name,false) is .None { return .None }
+    ops_get_prop(mut vm,val_obj(vm.global_obj),name,false)
+}
+
+/// Gives the global object a hidden property for every global binding.
+priv fn mirror_globals(mut vm: Vm) {
+    let names: Vec<u32> = []
+    for name in vm.globals.keys() { names.push(name) }
+    for name in names {
+        let text = str_get_utf8(vm.strs,name)
+        if text.starts_with("__") { continue }
+        let value = vm.globals.lookup(name) ?? SLOT_UNDEF
+        let fixed = text == "undefined" || text == "NaN" || text == "Infinity"
+        obj_define_prop(mut vm.heap,vm.global_obj,name,false,value,if fixed { 0u8 } else { PROP_DEFAULT ^ PROP_ENUM })
+    }
+}
+
+/// Runs the queued `process.nextTick` callbacks, which come before promise jobs.
+priv fn run_ticks(mut vm: Vm) needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    vm.tick_pending = false
+    if vm.has_exception || vm.has_fatal || !ops_is_callable(vm,vm.hooks[3u64]) { return }
+    let _ = vm_call(mut vm,vm.hooks[3u64],SLOT_UNDEF,[])
+}
+
+/// Session internals for the JS bootstrap.
+/// 26 `eval(text)`, 27 `compile(body,name)`, 28 `weak(op,value)`, 29 `memory(op,buffer)`.
+/// Weak operations: 0 make, 1 read, 2 module hook, 3 finalizer hook, 4 collect, 5 idle hook, 6 drop, 7 alive,
+/// 8 publish globals, 9 tick hook, 10 read the async context, 11 replace it, 12 request a tick, 13 heap bytes, 14 run ticks and jobs.
+priv fn dynamic_api(mut vm: Vm, op: u64, args: Vec<Slot>) -> Slot
+    needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    let first = bi_core_arg(args,0u64)
+    let second = bi_core_arg(args,1u64)
+    if op == 26 { return eval_text(mut vm,first) }
+    if op == 27 {
+        if !val_is_str(first) || !val_is_str(second) { vm_throw_type(mut vm,"Expected source text and a name"); return SLOT_UNDEF }
+        let code = str_get_utf8(vm.strs,val_as_id(first))
+        let name = str_get_utf8(vm.strs,val_as_id(second))
+        return run_body(mut vm,code,name)
+    }
+    let what = if val_is_num(first) { val_as_num(first).to_u64() } else { 99u64 }
+    if op == 28 {
+        if what == 0 && val_is_obj(second) {
+            vm.weak_keep.push(second)
+            let spare = vm.free_weak.len()
+            if spare > 0 {
+                let at = vm.free_weak[spare - 1u64]
+                vm.free_weak.truncate(spare - 1u64)
+                vm.weak[at.to_u64()] = second
+                return val_num(at.to_f64())
+            }
+            vm.weak.push(second)
+            return val_num((vm.weak.len() - 1u64).to_f64())
+        }
+        if what == 1 && val_is_num(second) {
+            let at = val_as_num(second).to_u64()
+            if at >= vm.weak.len() { return SLOT_UNDEF }
+            if val_is_obj(vm.weak[at]) { vm.weak_keep.push(vm.weak[at]) }
+            return vm.weak[at]
+        }
+        if (what == 2 || what == 3 || what == 5 || what == 9) && ops_is_callable(vm,second) { vm.hooks[if what == 5 { 2u64 } else if what == 9 { 3u64 } else { what - 2u64 }] = second; return SLOT_UNDEF }
+        if what == 7 && val_is_num(second) {
+            let at = val_as_num(second).to_u64()
+            return val_bool(at < vm.weak.len() && val_is_obj(vm.weak[at]))
+        }
+        if what == 6 && val_is_num(second) {
+            let at = val_as_num(second).to_u64()
+            if at < vm.weak.len() {
+                vm.weak[at] = SLOT_UNDEF
+                vm.free_weak.push(at.to_u32())
+            }
+            return SLOT_UNDEF
+        }
+        if what == 10 { return vm.async_ctx }
+        if what == 11 { vm.async_ctx = second; return SLOT_UNDEF }
+        if what == 8 { mirror_globals(mut vm); return SLOT_UNDEF }
+        if what == 12 { vm.tick_pending = true; return SLOT_UNDEF }
+        if what == 4 { vm_gc_force(mut vm); return SLOT_UNDEF }
+        if what == 14 { run_ticks(mut vm); prom_drain_jobs(mut vm); return SLOT_UNDEF }
+        if what == 13 { return val_num(rt_estimate_heap_bytes(vm).to_f64()) }
+    }
+    if op == 29 && bi_typed_array_buffer_of(vm,second) is .Some(owner) {
+        let store = vm.heap.objs[owner.to_u64()].payload.to_u64()
+        if what == 0 { return val_num(ps.Host.address(vm.heap.storages[store].data).to_f64()) }
+        if what == 1 {
+            vm.heap.storages[store].data = []
+            vm.heap.storages[store].detached = true
+            for i in 0..vm.heap.typed_views.len() {
+                if vm.heap.typed_views[i].store_id.to_u64() != store { continue }
+                vm.heap.typed_views[i].byte_offset = 0u64
+                vm.heap.typed_views[i].byte_len = 0u64
+                vm.heap.typed_views[i].elem_len = 0u64
+            }
+            return SLOT_UNDEF
+        }
+        if what == 2 { return val_bool(vm.heap.storages[store].detached) }
+    }
+    vm_throw_type(mut vm,"Invalid internal operation")
+    SLOT_UNDEF
+}

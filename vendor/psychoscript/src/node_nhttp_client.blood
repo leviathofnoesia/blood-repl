@@ -1,0 +1,171 @@
+namespace ps
+
+priv fn nhttp_request(mut vm: Vm, config: Slot, args: Vec<Slot>, get: bool) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    let input = bi_core_arg(args,0u64)
+    let options = bi_core_arg(args,1u64)
+    let callback = bi_core_arg(args,2u64)
+    if ops_is_callable(vm,options) { callback = options; options = SLOT_UNDEF }
+    let protocol = if nhttp_flag(mut vm,config,"tls") { "https:" } else { "http:" }
+    let url = nd_global(mut vm,"URL")
+    if val_is_str(input) || (ops_instanceof(mut vm,input,url) ?? false) {
+        let text = nd_text(mut vm,input)
+        let value = nd_str(mut vm,text)
+        let u = nd_new(mut vm,url,[value])
+        input = nd_obj(mut vm)
+        if vm.has_exception { return SLOT_UNDEF }
+        let host = nhttp_text(mut vm,u,"hostname")
+        if host.starts_with("[") && host.ends_with("]") && host.len() >= 2 {
+            host = host[1u64..host.len()-1u64].clone()
+        }
+        nhttp_string(mut vm,input,"hostname",host)
+        for key in ["port","protocol"] {
+            let value_at_key = nd_get(mut vm,u,key)
+            nd_set(mut vm,input,key,value_at_key)
+        }
+        let path = nhttp_text(mut vm,u,"pathname")
+        path.push(nhttp_text(mut vm,u,"search"))
+        nhttp_string(mut vm,input,"path",path)
+    }
+    let opts = nd_obj(mut vm)
+    nhttp_string(mut vm,opts,"protocol",protocol)
+    let object = nd_global(mut vm,"Object")
+    let _ = nd_invoke(mut vm,object,"assign",[opts,input,options])
+    if nhttp_text(mut vm,opts,"protocol") != protocol { vm_throw_type(mut vm,"Invalid protocol"); return SLOT_UNDEF }
+    let agent = nd_get(mut vm,opts,"agent")
+    if val_is_undef(agent) {
+        agent = nd_get(mut vm,config,"globalAgent")
+        nd_set(mut vm,opts,"agent",agent)
+    }
+    let state = nd_get(mut vm,config,"state")
+    let constructor = nd_get(mut vm,state,"ClientRequest")
+    let req = nd_new(mut vm,constructor,[opts,callback])
+    if get { let _ = nd_invoke(mut vm,req,"end",[]) }
+    req
+}
+
+priv fn nhttp_incoming(mut vm: Vm, state: Slot, socket: Slot) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    let opts = nd_obj(mut vm)
+    nd_set(mut vm,opts,"socket",socket)
+    let read = nd_closure(mut vm,"read",4442u64,0u8,opts)
+    nd_set(mut vm,opts,"read",read)
+    let obj = nhttp_instance(mut vm,state,"IncomingMessage","Readable",opts)
+    let headers = nhttp_dict(mut vm)
+    let raw = nhttp_array(mut vm,[])
+    let trailers = nd_obj(mut vm)
+    nd_set(mut vm,obj,"socket",socket)
+    nd_set(mut vm,obj,"connection",socket)
+    nd_set(mut vm,obj,"headers",headers)
+    nd_set(mut vm,obj,"rawHeaders",raw)
+    nd_set(mut vm,obj,"complete",SLOT_FALSE)
+    nhttp_string(mut vm,obj,"httpVersion","1.1")
+    nd_set(mut vm,obj,"trailers",trailers)
+    obj
+}
+
+priv fn nhttp_outgoing(mut vm: Vm, state: Slot, op: u64, a: Slot, cb: Slot) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    let opts = nd_obj(mut vm)
+    nd_set(mut vm,opts,"autoDestroy",SLOT_FALSE)
+    let name = if op == 4408 { "OutgoingMessage" } else if op == 4409 { "ServerResponse" } else { "ClientRequest" }
+    let obj = nhttp_instance(mut vm,state,name,"Writable",opts)
+    let map = nd_global(mut vm,"Map")
+    let headers = nd_new(mut vm,map,[])
+    let parts = nhttp_array(mut vm,[])
+    nd_set(mut vm,obj,"_headers",headers)
+    nd_set(mut vm,obj,"headersSent",SLOT_FALSE)
+    nd_set(mut vm,obj,"_parts",parts)
+    if op == 4409 {
+        let socket = nd_get(mut vm,a,"socket")
+        nd_set(mut vm,obj,"req",a)
+        nd_set(mut vm,obj,"socket",socket)
+        nd_set(mut vm,obj,"statusCode",val_num(200.0))
+        return obj
+    }
+    let initial = if op == 4408 { a } else { nd_get(mut vm,a,"headers") }
+    if ops_truthy(vm,initial) { let _ = nd_invoke(mut vm,obj,"setHeaders",[initial]) }
+    if op == 4408 || vm.has_exception { return obj }
+    let method = nd_get(mut vm,a,"method")
+    let verb = if ops_truthy(vm,method) { nd_invoke(mut vm,method,"toUpperCase",[]) } else { nd_str(mut vm,"GET") }
+    nd_set(mut vm,obj,"method",verb)
+    let path = nd_get(mut vm,a,"path")
+    if !ops_truthy(vm,path) { path = nd_str(mut vm,"/") }
+    nd_set(mut vm,obj,"path",path)
+    let host = nd_get(mut vm,a,"hostname")
+    if !ops_truthy(vm,host) { host = nd_get(mut vm,a,"host") }
+    if !ops_truthy(vm,host) { host = nd_str(mut vm,"localhost") }
+    nd_set(mut vm,obj,"host",host)
+    let protocol = nd_get(mut vm,a,"protocol")
+    nd_set(mut vm,obj,"protocol",protocol)
+    nd_set(mut vm,obj,"_opts",a)
+    let label = nd_str(mut vm,"Host")
+    let present = nd_invoke(mut vm,obj,"hasHeader",[label])
+    if !ops_truthy(vm,present) {
+        let authority = nd_text(mut vm,host)
+        let port = nd_get(mut vm,a,"port")
+        if ops_truthy(vm,port) { authority.push(":"); authority.push(nd_text(mut vm,port)) }
+        let value = nd_str(mut vm,authority)
+        let _ = nd_invoke(mut vm,obj,"setHeader",[label,value])
+    }
+    if ops_truthy(vm,cb) { nhttp_on(mut vm,obj,true,"response",cb) }
+    let signal = nd_get(mut vm,a,"signal")
+    if ops_truthy(vm,signal) && !vm.has_exception {
+        let abort = nd_closure(mut vm,"abort",4418u64,0u8,obj)
+        if nhttp_flag(mut vm,signal,"aborted") {
+            let tick = nd_internal(mut vm,"nextTick")
+            let _ = nd_call(mut vm,tick,SLOT_UNDEF,[abort])
+        } else {
+            let once = nd_obj(mut vm)
+            nd_set(mut vm,once,"once",SLOT_TRUE)
+            let event = nd_str(mut vm,"abort")
+            let _ = nd_invoke(mut vm,signal,"addEventListener",[event,abort,once])
+        }
+    }
+    obj
+}
+
+priv fn nhttp_send(mut vm: Vm, req: Slot, state: Slot, cb: Slot) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    let secure = nhttp_text(mut vm,req,"protocol") == "https:"
+    let opts = nd_get(mut vm,req,"_opts")
+    let method = nhttp_text(mut vm,req,"method")
+    let path = nhttp_text(mut vm,req,"path")
+    let line = nd_str(mut vm,"$method $path HTTP/1.1")
+    let data = nd_invoke(mut vm,req,"_encode",[line])
+    if vm.has_exception { return SLOT_UNDEF }
+    let object = nd_global(mut vm,"Object")
+    let config = nd_obj(mut vm)
+    let _ = nd_invoke(mut vm,object,"assign",[config,opts])
+    let host = nd_get(mut vm,req,"host")
+    let port = nd_get(mut vm,opts,"port")
+    if !ops_truthy(vm,port) { port = val_num(if secure { 443.0 } else { 80.0 }) }
+    let socket_path = nd_get(mut vm,opts,"socketPath")
+    nd_set(mut vm,config,"host",host)
+    nd_set(mut vm,config,"port",port)
+    nd_set(mut vm,config,"path",socket_path)
+    let pending = nd_obj(mut vm)
+    nd_set(mut vm,pending,"data",data)
+    nd_set(mut vm,pending,"cb",cb)
+    let connected = nd_closure(mut vm,"",4414u64,0u8,pending)
+    let agent = nd_get(mut vm,opts,"agent")
+    let socket = SLOT_UNDEF
+    if val_is_obj(agent) {
+        let create = nd_get(mut vm,agent,"createConnection")
+        if ops_is_callable(vm,create) { socket = nd_call(mut vm,create,agent,[config,connected]) }
+    }
+    if val_is_undef(socket) || val_is_null(socket) {
+        let transport = nd_load(mut vm,if secure { "tls" } else { "net" })
+        socket = nd_invoke(mut vm,transport,"connect",[config,connected])
+    }
+    if vm.has_exception { return SLOT_UNDEF }
+    nd_set(mut vm,pending,"socket",socket)
+    nd_set(mut vm,req,"socket",socket)
+    let fail = nd_closure(mut vm,"",4415u64,1u8,req)
+    let close = nd_closure(mut vm,"",4416u64,0u8,req)
+    let response = nd_closure(mut vm,"",4417u64,1u8,req)
+    nhttp_on(mut vm,socket,false,"error",fail)
+    nhttp_on(mut vm,socket,true,"close",close)
+    let ms = nd_get(mut vm,req,"_timeout")
+    if !ops_truthy(vm,ms) { ms = nd_get(mut vm,opts,"timeout") }
+    if ops_truthy(vm,ms) { let _ = nd_invoke(mut vm,req,"setTimeout",[ms]) }
+    nhttp_listen(mut vm,state,socket,true,response,fail,method == "HEAD")
+    let _ = nhttp_emit(mut vm,req,"socket",[socket])
+    SLOT_UNDEF
+}

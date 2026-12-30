@@ -1,0 +1,183 @@
+namespace ps
+
+priv fn np_spawn(mut vm: Vm, file: Slot, argv: Slot, opts: Slot) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    let module = nd_load(mut vm,"child_process")
+    let cls = nd_get(mut vm,module,"ChildProcess")
+    let proto = nd_get(mut vm,cls,"prototype")
+    let emitter = nd_load(mut vm,"events")
+    let child = nd_new(mut vm,emitter,[])
+    if !val_is_obj(child) || !val_is_obj(proto) { return SLOT_UNDEF }
+    vm.heap.objs[val_as_id(child).to_u64()].proto = val_as_id(proto).to_i32()
+    let all = np_array(mut vm,[file])
+    for i in 0u64..bi_core_array_len(vm,val_as_id(argv)) {
+        let arg = np_at(vm,argv,i)
+        bi_core_array_push(mut vm,val_as_id(all),arg)
+    }
+    nd_set(mut vm,child,"spawnfile",file)
+    nd_set(mut vm,child,"spawnargs",all)
+    nd_set(mut vm,child,"exitCode",SLOT_NULL)
+    nd_set(mut vm,child,"signalCode",SLOT_NULL)
+    nd_set(mut vm,child,"killed",SLOT_FALSE)
+    nd_set(mut vm,child,"_waiting",val_num(1.0))
+    let result = np_launch(mut vm,file,argv,opts,false)
+    if vm.has_exception || vm.has_fatal { return SLOT_UNDEF }
+    let bad = np_failed(mut vm,result)
+    let pid = np_at(vm,result,0u64)
+    let id = if bad { val_num(0.0) } else { np_at(vm,result,1u64) }
+    nd_set(mut vm,child,"_id",id)
+    nd_set(mut vm,child,"pid",if ops_truthy(vm,pid) { pid } else { SLOT_UNDEF })
+    let input = np_at(vm,result,2u64)
+    let out = np_at(vm,result,3u64)
+    let err = np_at(vm,result,4u64)
+    let stdout = np_pipe(mut vm,child,out,false,bad)
+    let stderr = np_pipe(mut vm,child,err,false,bad)
+    let stdin = np_pipe(mut vm,child,input,true,false)
+    nd_set(mut vm,child,"stdout",stdout)
+    nd_set(mut vm,child,"stderr",stderr)
+    nd_set(mut vm,child,"stdin",stdin)
+    let streams = np_array(mut vm,[stdin,stdout,stderr])
+    nd_set(mut vm,child,"stdio",streams)
+    let state = nd_obj(mut vm)
+    nd_set(mut vm,state,"child",child)
+    nd_set(mut vm,state,"opts",opts)
+    if bad {
+        nd_set(mut vm,state,"failure",result)
+        let failure = nd_closure(mut vm,"",2435u64,0u8,state)
+        np_tick(mut vm,failure)
+        return child
+    }
+    let exit = nd_closure(mut vm,"",2436u64,4u8,state)
+    let label = nd_str(mut vm,"ProcessWrap")
+    let _ = np_loop(mut vm,"adopt",[id,exit,label])
+    let timeout = np_number(mut vm,opts,"timeout",0.0)
+    if timeout > 0.0 {
+        let killer = nd_closure(mut vm,"",2437u64,0u8,state)
+        let timer = nd_global(mut vm,"setTimeout")
+        let deadline = nd_call(mut vm,timer,SLOT_UNDEF,[killer,val_num(timeout)])
+        nd_set(mut vm,child,"_deadline",deadline)
+    }
+    let spawn = nd_closure(mut vm,"",2438u64,0u8,state)
+    np_tick(mut vm,spawn)
+    let signal = nd_get(mut vm,opts,"signal")
+    if ops_truthy(vm,signal) {
+        let abort = nd_closure(mut vm,"",2439u64,0u8,state)
+        if np_flag(mut vm,signal,"aborted") { np_tick(mut vm,abort) } else {
+            let once = nd_obj(mut vm)
+            nd_set(mut vm,once,"once",SLOT_TRUE)
+            let event = nd_str(mut vm,"abort")
+            let _ = nd_invoke(mut vm,signal,"addEventListener",[event,abort,once])
+            nd_set(mut vm,state,"abort",abort)
+            np_listen(mut vm,child,"exit",2440u64,state)
+        }
+    }
+    child
+}
+
+priv fn np_child_event(mut vm: Vm, op: u64, args: Vec<Slot>) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    let state = nd_env(vm)
+    if op == 2441 { return nd_call(mut vm,state,SLOT_UNDEF,[bi_core_arg(args,0u64)]) }
+    let child = nd_get(mut vm,state,"child")
+    let opts = nd_get(mut vm,state,"opts")
+    if op == 2435 {
+        for pipe in ["stdout","stderr"] {
+            let s = nd_get(mut vm,child,pipe)
+            let _ = nd_invoke(mut vm,s,"push",[SLOT_NULL])
+        }
+        let failed = nd_get(mut vm,state,"failure")
+        let file = nd_get(mut vm,child,"spawnfile")
+        let error = np_io_error(mut vm,failed,"spawn",file)
+        np_emit(mut vm,child,"error",[error])
+        np_emit(mut vm,child,"close",[val_int(-1i32),SLOT_NULL])
+    } else if op == 2436 {
+        let event = bi_core_arg(args,0u64)
+        if val_is_num(event) && val_as_num(event) == 10.0 { np_exit(mut vm,child,args) }
+    } else if op == 2437 || op == 2439 {
+        let kill_signal = nd_get(mut vm,opts,"killSignal")
+        let killed = nd_invoke(mut vm,child,"kill",[kill_signal])
+        if op == 2439 && ops_truthy(vm,killed) {
+            let abort = nd_internal(mut vm,"abortError")
+            let signal = nd_get(mut vm,opts,"signal")
+            let err = nd_call(mut vm,abort,SLOT_UNDEF,[signal])
+            np_emit(mut vm,child,"error",[err])
+        }
+    } else if op == 2438 {
+        np_emit(mut vm,child,"spawn",[])
+    } else {
+        let signal = nd_get(mut vm,opts,"signal")
+        let abort = nd_get(mut vm,state,"abort")
+        let event = nd_str(mut vm,"abort")
+        let _ = nd_invoke(mut vm,signal,"removeEventListener",[event,abort])
+    }
+    SLOT_UNDEF
+}
+
+priv fn np_exit(mut vm: Vm, child: Slot, args: Vec<Slot>) needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    let deadline = nd_get(mut vm,child,"_deadline")
+    let clear = nd_global(mut vm,"clearTimeout")
+    let _ = nd_call(mut vm,clear,SLOT_UNDEF,[deadline])
+    let id = nd_get(mut vm,child,"_id")
+    nd_set(mut vm,child,"_id",val_num(0.0))
+    let _ = np_loop(mut vm,"close",[id])
+    let input = nd_get(mut vm,child,"stdin")
+    if val_is_obj(input) { let _ = nd_invoke(mut vm,input,"destroy",[]) }
+    if ops_truthy(vm,bi_core_arg(args,3u64)) {
+        let signal = nd_get(mut vm,child,"_signal")
+        if !ops_truthy(vm,signal) { signal = nd_str(mut vm,"SIGTERM") }
+        nd_set(mut vm,child,"signalCode",signal)
+    } else { nd_set(mut vm,child,"exitCode",bi_core_arg(args,1u64)) }
+    let code = nd_get(mut vm,child,"exitCode")
+    let signal = nd_get(mut vm,child,"signalCode")
+    np_emit(mut vm,child,"exit",[code,signal])
+    for field in ["stdout","stderr"] {
+        let stream = nd_get(mut vm,child,field)
+        if !val_is_obj(stream) || np_flag(mut vm,stream,"readableFlowing") { continue }
+        let readable = nd_str(mut vm,"readable")
+        let count = nd_invoke(mut vm,stream,"listenerCount",[readable])
+        if !ops_truthy(vm,count) { let _ = nd_invoke(mut vm,stream,"resume",[]) }
+    }
+    let _ = nd_invoke(mut vm,child,"_done",[])
+}
+
+priv fn np_child_method(mut vm: Vm, op: u64, child: Slot, arg: Slot) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    if op == 2407 {
+        let remaining = np_number(mut vm,child,"_waiting",0.0) - 1.0
+        nd_set(mut vm,child,"_waiting",val_num(remaining))
+        if remaining == 0.0 {
+            let code = nd_get(mut vm,child,"exitCode")
+            let signal = nd_get(mut vm,child,"signalCode")
+            np_emit(mut vm,child,"close",[code,signal])
+        }
+        return SLOT_UNDEF
+    }
+    let id = nd_get(mut vm,child,"_id")
+    if op == 2408 {
+        if !ops_truthy(vm,id) { return SLOT_FALSE }
+        let signal = if val_is_undef(arg) { nd_str(mut vm,"SIGTERM") } else { arg }
+        let n = signal
+        if !val_is_num(signal) {
+            let constants = nd_load(mut vm,"internal/constants")
+            let signals = nd_get(mut vm,constants,"signals")
+            let key = nd_text(mut vm,signal)
+            n = nd_get(mut vm,signals,key)
+            if !val_is_num(n) {
+                let error = np_error(mut vm,"TypeError","Unknown signal: $key","ERR_UNKNOWN_SIGNAL")
+                vm_throw(mut vm,error)
+                return SLOT_UNDEF
+            }
+        }
+        let kill = nd_str(mut vm,"kill")
+        let result = np_loop(mut vm,"call",[kill,id,n])
+        if np_failed(mut vm,result) { return SLOT_FALSE }
+        if ops_truthy(vm,n) {
+            nd_set(mut vm,child,"_signal",signal)
+            nd_set(mut vm,child,"killed",SLOT_TRUE)
+        }
+        return SLOT_TRUE
+    }
+    if ops_truthy(vm,id) {
+        let set_op = nd_str(mut vm,"set")
+        let key = nd_str(mut vm,"ref")
+        let _ = np_loop(mut vm,"call",[set_op,id,key,val_num(if op == 2409 { 1.0 } else { 0.0 })])
+    }
+    child
+}

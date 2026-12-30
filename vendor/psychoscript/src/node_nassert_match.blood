@@ -1,0 +1,109 @@
+namespace ps
+
+priv fn na_invalid_expected(mut vm: Vm, field: str, expected: Slot) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    na_bad_type(mut vm,field,"of type function or an instance of Error, RegExp, or Object",expected)
+}
+
+priv fn na_instance(mut vm: Vm, actual: Slot, expected: Slot) -> bool needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    let proto = nd_get(mut vm,expected,"prototype")
+    if val_is_undef(proto) { return false }
+    ops_instanceof(mut vm,actual,expected) ?? false
+}
+
+priv fn na_match_error(mut vm: Vm, a: Slot, b: Slot, msg: Slot, label: str) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    if !ops_is_callable(vm,b) {
+        if na_kind(vm,b,KIND_REGEXP) {
+            if na_test(mut vm,b,a) { return SLOT_UNDEF }
+            let message = msg
+            if val_is_nullish(message) {
+                let text = nd_text(mut vm,a)
+                let input = nd_str(mut vm,text)
+                message = na_pattern_msg(mut vm,input,b,true)
+            }
+            return na_fail(mut vm,a,b,label,message,[])
+        }
+        if !val_is_obj(b) { return na_invalid_expected(mut vm,"expected",b) }
+        return na_match_object(mut vm,a,b,msg,label)
+    }
+    if na_instance(mut vm,a,b) || vm.has_exception { return SLOT_UNDEF }
+    let error = nd_global(mut vm,"Error")
+    let check = bi_core_is_prototype_of(mut vm,error,b)
+    let message = msg
+    if ops_strict_eq(vm,b,error) || ops_truthy(vm,check) {
+        if val_is_undef(message) {
+            let expected_name = na_field(mut vm,b,"name")
+            let received = ""
+            if na_error_value(mut vm,a) {
+                let ctor = nd_get(mut vm,a,"constructor")
+                let name = if val_is_nullish(ctor) { SLOT_UNDEF } else { nd_get(mut vm,ctor,"name") }
+                received = if ops_truthy(vm,name) { nd_text(mut vm,name) } else { na_field(mut vm,a,"name") }
+            } else {
+                let options = nd_obj(mut vm)
+                nd_set(mut vm,options,"depth",val_int(-1i32))
+                received = na_inspect(mut vm,a,options)
+            }
+            let detail = if val_is_nullish(a) { SLOT_UNDEF } else { nd_get(mut vm,a,"message") }
+            let extra = if ops_truthy(vm,detail) { let s = nd_text(mut vm,detail); "\n\nError message:\n\n$s" } else { "" }
+            message = nd_str(mut vm,"The error is expected to be an instance of \"$expected_name\". Received \"$received\"$extra")
+        }
+    } else {
+        let obj = nd_obj(mut vm)
+        let result = nd_call(mut vm,b,obj,[a])
+        if result.raw == SLOT_TRUE.raw || vm.has_exception { return SLOT_UNDEF }
+        if val_is_undef(message) {
+            let name = nd_get(mut vm,b,"name")
+            let prefix = if ops_truthy(vm,name) { let s = nd_text(mut vm,name); "\"$s\" " } else { "" }
+            let received = na_inspect(mut vm,result,SLOT_UNDEF)
+            let extra = if na_error_value(mut vm,a) { let s = nd_text(mut vm,a); "\n\nCaught error:\n\n$s" } else { "" }
+            let validation = "validation function is expected to return \"true\". Received "
+            message = nd_str(mut vm,"The $prefix$validation$received$extra")
+        }
+    }
+    na_raise(mut vm,a,b,label,message,SLOT_TRUE)
+}
+
+priv fn na_match_object(mut vm: Vm, a: Slot, b: Slot, msg: Slot, label: str) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    if !val_is_obj(a) { return na_mismatch(mut vm,a,b,a,b,msg,label) }
+    let fields: Vec<str> = []
+    let keys = na_keys(mut vm,b,false)
+    for key in keys { fields.push(str_get_utf8(vm.strs,key.key)) }
+    if na_error_value(mut vm,b) { fields.push("name"); fields.push("message") }
+    else if fields.len() == 0 {
+        let bad = nd_internal(mut vm,"badValue")
+        let field = nd_str(mut vm,"error")
+        let detail = nd_str(mut vm,"may not be an empty object")
+        let err = nd_call(mut vm,bad,SLOT_UNDEF,[field,b,detail])
+        if !vm.has_exception { vm_throw(mut vm,err) }
+        return SLOT_UNDEF
+    }
+    let left = nd_obj(mut vm)
+    let right = nd_obj(mut vm)
+    let mismatch = false
+    for name in fields {
+        let x = nd_get(mut vm,a,name)
+        let y = nd_get(mut vm,b,name)
+        let id = str_intern(mut vm.strs,name)
+        let exists = bi_core_has_prop(mut vm,a,id)
+        let matched = val_is_str(x) && na_kind(vm,y,KIND_REGEXP) && na_test(mut vm,y,x)
+        if !matched && (!exists || !na_deep(mut vm,x,y,true,false,false)) {
+            if !val_is_undef(msg) { return na_fail(mut vm,a,b,label,msg,[]) }
+            mismatch = true
+        }
+        if exists { nd_set(mut vm,left,name,x) }
+        nd_set(mut vm,right,name,if matched { x } else { y })
+    }
+    if !mismatch { return SLOT_UNDEF }
+    na_mismatch(mut vm,a,b,left,right,msg,label)
+}
+
+priv fn na_mismatch(mut vm: Vm, actual: Slot, expected: Slot, left: Slot, right: Slot, msg: Slot, label: str) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    let operator = nd_str(mut vm,"deepStrictEqual")
+    let err = na_make_error(mut vm,left,right,operator,msg,SLOT_UNDEF)
+    if vm.has_exception { return SLOT_UNDEF }
+    let op = nd_str(mut vm,label)
+    nd_set(mut vm,err,"operator",op)
+    nd_set(mut vm,err,"actual",actual)
+    nd_set(mut vm,err,"expected",expected)
+    vm_throw(mut vm,err)
+    SLOT_UNDEF
+}

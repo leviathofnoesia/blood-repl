@@ -1,0 +1,226 @@
+namespace blood_repl
+
+// Each call owns its ICU formatter, iterator and backing buffers.
+priv shareable extern service Icu {
+    fn calendar(zone: u64, length: i32, @ptr locale: [u8], kind: i32, mut err: i32) -> u64 = "ucal_open"
+    fn close_calendar(cal: u64) = "ucal_close"
+    fn set_time(cal: u64, instant: f64, mut err: i32) = "ucal_setMillis"
+    fn part(cal: u64, field: i32, mut err: i32) -> i32 = "ucal_get"
+    fn transition(cal: u64, kind: i32, mut instant: f64, mut err: i32) -> i8 = "ucal_getTimeZoneTransitionDate"
+    fn zone_name(cal: u64, kind: i32, @ptr locale: [u8], @ptr mut out: [u16], cap: i32, mut err: i32) -> i32 = "ucal_getTimeZoneDisplayName"
+    fn tz(@ptr mut out: [u16], cap: i32, mut err: i32) -> i32 = "ucal_getDefaultTimeZone"
+    fn list(@ptr locale: [u8], kind: i32, style: i32, mut err: i32) -> u64 = "ulistfmt_openForType"
+    fn list_fmt(f: u64, @ptr strings: [u64], @ptr lengths: [i32], count: i32, @ptr mut out: [u16], cap: i32, mut err: i32) -> i32 = "ulistfmt_format"
+    fn drop_list(f: u64) = "ulistfmt_close"
+    fn names(@ptr locale: [u8], dialect: i32, mut err: i32) -> u64 = "uldn_open"
+    fn drop_names(f: u64) = "uldn_close"
+    fn region_name(f: u64, @ptr code: [u8], @ptr mut out: [u16], cap: i32, mut err: i32) -> i32 = "uldn_regionDisplayName"
+    fn language(f: u64, @ptr code: [u8], @ptr mut out: [u16], cap: i32, mut err: i32) -> i32 = "uldn_localeDisplayName"
+    fn script(f: u64, @ptr code: [u8], @ptr mut out: [u16], cap: i32, mut err: i32) -> i32 = "uldn_scriptDisplayName"
+    fn keyvalue(f: u64, @ptr key: [u8], @ptr code: [u8], @ptr mut out: [u16], cap: i32, mut err: i32) -> i32 = "uldn_keyValueDisplayName"
+    fn positions(mut err: i32) -> u64 = "ucfpos_open"
+    fn drop_pos(p: u64) = "ucfpos_close"
+    fn next_field(v: u64, p: u64, mut err: i32) -> i8 = "ufmtval_nextPosition"
+    fn field_id(p: u64, mut err: i32) -> i32 = "ucfpos_getField"
+    fn bounds(p: u64, mut begin: i32, mut end: i32, mut err: i32) = "ucfpos_getIndexes"
+    fn as_value(r: u64, mut err: i32) -> u64 = "unumf_resultAsValue"
+    fn nf(@ptr skeleton: [u16], len: i32, @ptr locale: [u8], mut err: i32) -> u64 = "unumf_openForSkeletonAndLocale"
+    fn result(mut err: i32) -> u64 = "unumf_openResult"
+    fn decimal(f: u64, @ptr n: [u8], len: i32, r: u64, mut err: i32) = "unumf_formatDecimal"
+    fn formatted(r: u64, @ptr mut out: [u16], cap: i32, mut err: i32) -> i32 = "unumf_resultToString"
+    fn drop_result(r: u64) = "unumf_closeResult"
+    fn drop_nf(f: u64) = "unumf_close"
+    fn plural(@ptr locale: [u8], kind: i32, mut err: i32) -> u64 = "uplrules_openForType"
+    fn select(f: u64, v: f64, @ptr mut out: [u16], cap: i32, mut err: i32) -> i32 = "uplrules_select"
+    fn drop_plural(f: u64) = "uplrules_close"
+    fn coll(@ptr locale: [u8], mut err: i32) -> u64 = "ucol_open"
+    fn attr(f: u64, key: i32, value: i32, mut err: i32) = "ucol_setAttribute"
+    fn compare(f: u64, @ptr a: [u16], an: i32, @ptr b: [u16], bn: i32) -> i32 = "ucol_strcoll"
+    fn drop_coll(f: u64) = "ucol_close"
+    fn gen(@ptr locale: [u8], mut err: i32) -> u64 = "udatpg_open"
+    fn pattern(g: u64, @ptr sk: [u16], n: i32, @ptr mut out: [u16], cap: i32, mut err: i32) -> i32 = "udatpg_getBestPattern"
+    fn drop_gen(g: u64) = "udatpg_close"
+    fn date(ts: i32, ds: i32, @ptr locale: [u8], @ptr tz: [u16], tn: i32, @ptr fmt: [u16], n: i32, mut err: i32) -> u64 = "udat_open"
+    fn date_fmt(f: u64, ms: f64, @ptr mut out: [u16], cap: i32, pos: u64, mut err: i32) -> i32 = "udat_format"
+    fn drop_date(f: u64) = "udat_close"
+    fn relative(@ptr locale: [u8], format: u64, style: i32, ctx: i32, mut err: i32) -> u64 = "ureldatefmt_open"
+    fn relative_text(f: u64, n: f64, unit: i32, @ptr mut out: [u16], cap: i32, mut err: i32) -> i32 = "ureldatefmt_format"
+    fn relative_number(f: u64, n: f64, unit: i32, @ptr mut out: [u16], cap: i32, mut err: i32) -> i32 = "ureldatefmt_formatNumeric"
+    fn drop_relative(f: u64) = "ureldatefmt_close"
+    fn heap() -> u64 = "GetProcessHeap"
+    fn alloc(h: u64, flags: u32, bytes: u64) -> u64 = "HeapAlloc"
+    fn release(h: u64, flags: u32, address: u64) -> i32 = "HeapFree"
+    fn copy_units(address: u64, @ptr units: [u16], len: u64) -> u64 = "memcpy"
+    fn breaks(kind: i32, @ptr locale: [u8], text: u64, n: i32, mut err: i32) -> u64 = "ubrk_open"
+    fn advance(it: u64) -> i32 = "ubrk_next"
+    fn rule(it: u64) -> i32 = "ubrk_getRuleStatus"
+    fn drop_breaks(it: u64) = "ubrk_close"
+}
+
+priv fn number_arg(args: Vec<ps.Value>, i: u64) -> f64 {
+    if i < args.len() && args[i] is .Number { value } { return value }
+    0.0
+}
+
+priv fn number_return(n: f64) -> ps.Return { .Value { value: .Number { value: n } } }
+
+priv fn free_text(addr: u64) needs { Icu } { let _ = Icu.release(Icu.heap(),0,addr) }
+
+priv fn international(args: Vec<ps.Value>) -> ps.Return needs { Icu } {
+    let op = arg_text(args,0)
+    let lang = arg_text(args,1)
+    if lang.len() > 200 { return fault("Invalid locale") }
+    let locale: Vec<u8> = []
+    for i in 0..lang.len() { locale.push(lang.byte(i)) }
+    locale.push(0u8)
+    let text = arg_text(args,2)
+    let a = std.sys.utf8_to_utf16_nul(text)
+    let an = a.len().to_i32()-1
+    let out = Vec.filled<u16>(4096u64,0u16)
+    let err: i32 = 0
+    let n: i32 = 0
+    if op == "number" || op == "parts" {
+        let f = Icu.nf(a,an,locale,mut err)
+        if f == 0 { return fault("Invalid number format") }
+        defer Icu.drop_nf(f)
+        let r = Icu.result(mut err)
+        if r == 0 { return fault("Cannot create number result") }
+        defer Icu.drop_result(r)
+        let value = arg_text(args,3)
+        Icu.decimal(f,value,value.len().to_i32(),r,mut err)
+        n = Icu.formatted(r,mut out,4096,mut err)
+        if op == "parts" && err <= 0 && n >= 0 && n <= 4096 {
+            let val = Icu.as_value(r,mut err)
+            let pos = Icu.positions(mut err)
+            if pos == 0 { return fault("Cannot allocate number fields") }
+            defer Icu.drop_pos(pos)
+            let items: Vec<ps.Value> = [string_value(std.utf16.utf16_to_utf8_lossy(out[0u64..n.to_u64()]))]
+            while Icu.next_field(val,pos,mut err) != 0 {
+                let start: i32 = 0
+                let end: i32 = 0
+                Icu.bounds(pos,mut start,mut end,mut err)
+                let field = Icu.field_id(pos,mut err)
+                items.push(.Number { value: field.to_f64() })
+                items.push(.Number { value: start.to_f64() })
+                items.push(.Number { value: end.to_f64() })
+            }
+            return .Value { value: .Array { items: move items } }
+        }
+    } else if op == "span" {
+        let cal = Icu.calendar(0u64,0,locale,1,mut err)
+        if cal == 0 { return fault("Invalid calendar") }
+        defer Icu.close_calendar(cal)
+        Icu.set_time(cal,number_arg(args,2),mut err)
+        let base = Icu.part(cal,15,mut err)
+        let dst = Icu.part(cal,16,mut err)
+        let start = 0.0
+        let end = 0.0
+        if Icu.transition(cal,3,mut start,mut err) == 0 { start = -8640000000000001.0 }
+        if Icu.transition(cal,0,mut end,mut err) == 0 { end = 8640000000000001.0 }
+        n = Icu.zone_name(cal,if dst == 0 { 0i32 } else { 2i32 },locale,mut out,4096,mut err)
+        if err > 0 || n < 0 || n > 4096 { return fault("Invalid time zone") }
+        let items: Vec<ps.Value> = [num((base + dst).to_f64()),num(start),num(end),string_value(std.utf16.utf16_to_utf8_lossy(out[0u64..n.to_u64()]))]
+        return array_return(move items)
+    } else if op == "zone" {
+        n = Icu.tz(mut out,4096,mut err)
+    } else if op == "list" {
+        let f = Icu.list(locale,number_arg(args,2).to_i32(),number_arg(args,3).to_i32(),mut err)
+        if f == 0 { return fault("Invalid list formatter") }
+        defer Icu.drop_list(f)
+        let count = args.len()
+        if count <= 4 { return .Value { value: string_value("") } }
+        if count > 2052 { return fault("List exceeds 2048 items") }
+        let ptrs: Vec<u64> = []
+        let lengths: Vec<i32> = []
+        for i in 4u64..count {
+            let item = std.sys.utf8_to_utf16_nul(arg_text(args,i))
+            let addr = Icu.alloc(Icu.heap(),0,item.len()*2u64)
+            if addr == 0 {
+                for ptr in ptrs { free_text(ptr) }
+                return fault("Cannot allocate list")
+            }
+            let _ = Icu.copy_units(addr,item,item.len()*2u64)
+            ptrs.push(addr)
+            lengths.push(item.len().to_i32()-1)
+        }
+        n = Icu.list_fmt(f,ptrs,lengths,ptrs.len().to_i32(),mut out,4096,mut err)
+        for ptr in ptrs { free_text(ptr) }
+    } else if op == "display" {
+        let f = Icu.names(locale,1,mut err)
+        if f == 0 { return fault("Invalid display locale") }
+        defer Icu.drop_names(f)
+        let raw = arg_text(args,3)
+        let code: Vec<u8> = []
+        for i in 0..raw.len() { code.push(raw.byte(i)) }
+        code.push(0u8)
+        if text == "language" { n = Icu.language(f,code,mut out,4096,mut err) }
+        else if text == "region" { n = Icu.region_name(f,code,mut out,4096,mut err) }
+        else if text == "script" { n = Icu.script(f,code,mut out,4096,mut err) }
+        else if text == "currency" || text == "calendar" {
+            let key: Vec<u8> = []
+            for i in 0..text.len() { key.push(text.byte(i)) }
+            key.push(0u8)
+            n = Icu.keyvalue(f,key,code,mut out,4096,mut err)
+        } else { return fault("Unsupported display type") }
+    } else if op == "plural" {
+        let f = Icu.plural(locale,if text == "ordinal" { 1 } else { 0 },mut err)
+        if f == 0 { return fault("Invalid plural rules") }
+        defer Icu.drop_plural(f)
+        n = Icu.select(f,number_arg(args,3),mut out,4096,mut err)
+    } else if op == "compare" {
+        let f = Icu.coll(locale,mut err)
+        if f == 0 { return fault("Invalid collator") }
+        defer Icu.drop_coll(f)
+        let b = std.sys.utf8_to_utf16_nul(arg_text(args,3))
+        if number_arg(args,4) == 1.0 { Icu.attr(f,7,17,mut err) }
+        let sense = arg_text(args,5)
+        if sense == "base" || sense == "case" { Icu.attr(f,5,0,mut err) }
+        if sense == "case" { Icu.attr(f,3,17,mut err) }
+        if sense == "accent" { Icu.attr(f,5,1,mut err) }
+        if err > 0 { return fault("Invalid comparison options") }
+        return number_return(Icu.compare(f,a,an,b,b.len().to_i32()-1).to_f64())
+    } else if op == "date" {
+        let tz = std.sys.utf8_to_utf16_nul(arg_text(args,3))
+        let fmt = Vec.filled<u16>(512u64,0u16)
+        let len: i32 = 0
+        if an > 0 {
+            let g = Icu.gen(locale,mut err)
+            if g == 0 { return fault("Invalid date locale") }
+            defer Icu.drop_gen(g)
+            len = Icu.pattern(g,a,an,mut fmt,512,mut err)
+            if err > 0 || len > 512 { return fault("Invalid date pattern") }
+        }
+        let ts = if an > 0 { -2i32 } else { number_arg(args,5).to_i32() }
+        let ds = if an > 0 { -2i32 } else { number_arg(args,6).to_i32() }
+        let f = Icu.date(ts,ds,locale,tz,tz.len().to_i32()-1,fmt,len,mut err)
+        if f == 0 { return fault("Invalid date format") }
+        defer Icu.drop_date(f)
+        n = Icu.date_fmt(f,number_arg(args,4),mut out,4096,0,mut err)
+    } else if op == "relative" {
+        let f = Icu.relative(locale,0,number_arg(args,5).to_i32(),256,mut err)
+        if f == 0 { return fault("Invalid relative date format") }
+        defer Icu.drop_relative(f)
+        let unit = number_arg(args,4).to_i32()
+        if text == "auto" { n = Icu.relative_text(f,number_arg(args,3),unit,mut out,4096,mut err) }
+        else { n = Icu.relative_number(f,number_arg(args,3),unit,mut out,4096,mut err) }
+    } else if op == "segments" {
+        if an > 65536 { return fault("Segmentation input exceeds 64 Ki UTF-16 units") }
+        // The break iterator retains the text beyond the FFI call.
+        let addr = Icu.alloc(Icu.heap(),0,a.len()*2u64)
+        if addr == 0 { return fault("Cannot retain segment text") }
+        defer free_text(addr)
+        let _ = Icu.copy_units(addr,a,a.len()*2u64)
+        let it = Icu.breaks(number_arg(args,3).to_i32(),locale,addr,an,mut err)
+        if it == 0 || err > 0 { return fault("Invalid segmenter") }
+        defer Icu.drop_breaks(it)
+        let items: Vec<ps.Value> = []
+        loop {
+            let end = Icu.advance(it)
+            if end < 0 { break }
+            items.push(.Number { value: if Icu.rule(it) >= 100 { -end.to_f64() } else { end.to_f64() } })
+        }
+        return .Value { value: .Array { items: move items } }
+    } else { return fault("Unknown locale operation") }
+    if err > 0 || n < 0 || n > 4096 { return fault("International formatting failed") }
+    .Value { value: string_value(std.utf16.utf16_to_utf8_lossy(out[0u64..n.to_u64()])) }
+}

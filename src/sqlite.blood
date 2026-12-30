@@ -1,0 +1,380 @@
+namespace blood_repl
+
+// winsqlite3 is an inbox Windows DLL. Guest code receives only validated IDs;
+// native pointers stay in this host-owned registry.
+priv shareable extern service SQLite {
+    fn open_v2(@ptr filename: [u8], mut database: u64, flags: i32, vfs: u64) -> i32 = "sqlite3_open_v2"
+    fn backup_init(dest: u64, @ptr target: [u8], source: u64, @ptr schema: [u8]) -> u64 = "sqlite3_backup_init"
+    fn backup_step(handle: u64, pages: i32) -> i32 = "sqlite3_backup_step"
+    fn backup_pagecount(handle: u64) -> i32 = "sqlite3_backup_pagecount"
+    fn backup_finish(handle: u64) -> i32 = "sqlite3_backup_finish"
+    fn close(database: u64) -> i32 = "sqlite3_close"
+    fn exec(database: u64, @ptr sql: [u8], callback: u64, context: u64, mut error: u64) -> i32 = "sqlite3_exec"
+    fn prepare(database: u64, @ptr sql: [u8], bytes: i32, mut statement: u64, tail: u64) -> i32 = "sqlite3_prepare_v2"
+    fn step(statement: u64) -> i32 = "sqlite3_step"
+    fn reset(statement: u64) -> i32 = "sqlite3_reset"
+    fn finalize(statement: u64) -> i32 = "sqlite3_finalize"
+    fn clear_bindings(statement: u64) -> i32 = "sqlite3_clear_bindings"
+    fn busy_timeout(database: u64, milliseconds: i32) -> i32 = "sqlite3_busy_timeout"
+    fn errmsg(database: u64) -> u64 = "sqlite3_errmsg"
+    fn free(pointer: u64) = "sqlite3_free"
+    fn changes(database: u64) -> i32 = "sqlite3_changes"
+    fn last_insert_rowid(database: u64) -> i64 = "sqlite3_last_insert_rowid"
+    fn bind_parameter_count(statement: u64) -> i32 = "sqlite3_bind_parameter_count"
+    fn bind_parameter_index(statement: u64, @ptr name: [u8]) -> i32 = "sqlite3_bind_parameter_index"
+    fn bind_null(statement: u64, index: i32) -> i32 = "sqlite3_bind_null"
+    fn bind_int64(statement: u64, index: i32, value: i64) -> i32 = "sqlite3_bind_int64"
+    fn bind_double(statement: u64, index: i32, value: f64) -> i32 = "sqlite3_bind_double"
+    fn bind_text(statement: u64, index: i32, @ptr text: [u8], bytes: i32, destructor: u64) -> i32 = "sqlite3_bind_text"
+    fn bind_blob(statement: u64, index: i32, @ptr data: [u8], bytes: i32, destructor: u64) -> i32 = "sqlite3_bind_blob"
+    fn column_count(statement: u64) -> i32 = "sqlite3_column_count"
+    fn column_name(statement: u64, index: i32) -> u64 = "sqlite3_column_name"
+    fn column_decltype(statement: u64, index: i32) -> u64 = "sqlite3_column_decltype"
+    fn column_database_name(statement: u64, index: i32) -> u64 = "sqlite3_column_database_name"
+    fn column_table_name(statement: u64, index: i32) -> u64 = "sqlite3_column_table_name"
+    fn column_origin_name(statement: u64, index: i32) -> u64 = "sqlite3_column_origin_name"
+    fn column_type(statement: u64, index: i32) -> i32 = "sqlite3_column_type"
+    fn column_int64(statement: u64, index: i32) -> i64 = "sqlite3_column_int64"
+    fn column_double(statement: u64, index: i32) -> f64 = "sqlite3_column_double"
+    fn column_text(statement: u64, index: i32) -> u64 = "sqlite3_column_text"
+    fn column_blob(statement: u64, index: i32) -> u64 = "sqlite3_column_blob"
+    fn column_bytes(statement: u64, index: i32) -> i32 = "sqlite3_column_bytes"
+    fn expanded_sql(statement: u64) -> u64 = "sqlite3_expanded_sql"
+}
+
+priv const SQLITE_OK: i32 = 0
+priv const SQLITE_ROW: i32 = 100
+priv const SQLITE_DONE: i32 = 101
+priv const SQLITE_OPEN_READONLY: i32 = 1
+priv const SQLITE_OPEN_READWRITE: i32 = 2
+priv const SQLITE_OPEN_CREATE: i32 = 4
+priv const SQLITE_OPEN_MEMORY: i32 = 128
+priv const SQLITE_TRANSIENT: u64 = 0xffffffffffffffffu64
+
+@derive(Copy)
+priv struct SqliteDatabase { pointer: u64 }
+@derive(Copy)
+priv struct SqliteStatement { database: u64, pointer: u64 }
+priv struct SqliteState {
+    next: u64
+    databases: Map<u64, SqliteDatabase>
+    statements: Map<u64, SqliteStatement>
+}
+
+priv service blood_repl.SqliteStore {
+    fn request(args: Vec<ps.Value>, grants: Grants) -> ps.Return
+    fn reset()
+}
+
+priv fn sqlite_db(state: SqliteState, id: u64) -> Option<SqliteDatabase> {
+    state.databases.lookup(id)
+}
+
+priv fn sqlite_stmt(state: SqliteState, id: u64) -> Option<SqliteStatement> {
+    state.statements.lookup(id)
+}
+
+priv fn sqlite_cstr(text: str) -> Vec<u8> {
+    let out: Vec<u8> = []
+    for i in 0u64..text.len() { out.push(text.byte(i)) }
+    out.push(0u8)
+    out
+}
+
+priv fn sqlite_error(database: u64) -> str needs { std.Unsafe, Win, SQLite } {
+    let pointer = if database == 0u64 { 0u64 } else { SQLite.errmsg(database) }
+    if pointer == 0u64 { "SQLite operation failed" } else { c_text(pointer) }
+}
+
+priv fn sqlite_string(pointer: u64) -> ps.Value needs { std.Unsafe, Win } {
+    if pointer == 0u64 { return .Null }
+    .Str { value: c_text(pointer), utf16: [] }
+}
+
+// SQL that can open or redirect file-backed databases is blocked unless the
+// session explicitly has --allow-write. Extension loading is always blocked.
+priv fn sqlite_restricted_sql(sql: str, allow_file: bool) -> bool {
+    let bytes: Vec<u8> = []
+    for b in std.bytes.of_str(sql) {
+        bytes.push(if b >= 97u8 && b <= 122u8 { b - 32u8 } else { b })
+    }
+    let upper = std.text.from_utf8_lossy(bytes)
+    if upper.contains("LOAD_EXTENSION") { return true }
+    if allow_file { return false }
+    upper.contains("ATTACH") || upper.contains("DETACH") || upper.contains("VACUUM")
+}
+
+priv fn sqlite_value(statement: u64, index: i32) -> ps.Value needs { std.Unsafe, Win, SQLite } {
+    let kind = SQLite.column_type(statement,index)
+    if kind == 1 { return .Number { value: SQLite.column_int64(statement,index).to_f64() } }
+    if kind == 2 { return .Number { value: SQLite.column_double(statement,index) } }
+    if kind == 3 {
+        let pointer = SQLite.column_text(statement,index)
+        let bytes = SQLite.column_bytes(statement,index)
+        if pointer == 0u64 || bytes <= 0 { return .Str { value: "", utf16: [] } }
+        return .Str { value: text_at(pointer,bytes.to_u64()), utf16: [] }
+    }
+    if kind == 4 {
+        let pointer = SQLite.column_blob(statement,index)
+        let bytes = SQLite.column_bytes(statement,index)
+        let data = Vec.filled<u8>(if bytes > 0 { bytes.to_u64() } else { 0u64 },0u8)
+        if pointer != 0u64 && bytes > 0 { let _ = Win.copy_out(mut data,pointer,bytes.to_u64()) }
+        return .Bytes { data: move data }
+    }
+    .Null
+}
+
+priv fn sqlite_row(statement: u64) -> ps.Value needs { std.Unsafe, Win, SQLite } {
+    let count = SQLite.column_count(statement)
+    let items: Vec<ps.Value> = []
+    for i in 0i32..count { items.push(sqlite_value(statement,i)) }
+    .Array { items: move items }
+}
+
+priv fn sqlite_types(statement: u64) -> ps.Value needs { SQLite } {
+    let count = SQLite.column_count(statement)
+    let items: Vec<ps.Value> = []
+    for i in 0i32..count { items.push(.Number { value: SQLite.column_type(statement,i).to_f64() }) }
+    .Array { items: move items }
+}
+
+priv fn sqlite_columns(statement: u64) -> ps.Value needs { std.Unsafe, Win, SQLite } {
+    let count = SQLite.column_count(statement)
+    let items: Vec<ps.Value> = []
+    for i in 0i32..count {
+        items.push(ps.Value.Object {
+            keys: ["name","column","table","database","type"],
+            values: [
+                sqlite_string(SQLite.column_name(statement,i)),
+                sqlite_string(SQLite.column_origin_name(statement,i)),
+                sqlite_string(SQLite.column_table_name(statement,i)),
+                sqlite_string(SQLite.column_database_name(statement,i)),
+                sqlite_string(SQLite.column_decltype(statement,i)),
+            ],
+        })
+    }
+    .Array { items: move items }
+}
+
+priv fn sqlite_bind_one(statement: u64, index: i32, input: ps.Value) -> i32 needs { SQLite } {
+    match input {
+        ps.Value.Labeled { value, .. } => sqlite_bind_one(statement,index,value),
+        ps.Value.Null | ps.Value.Undefined | ps.Value.Hole => SQLite.bind_null(statement,index),
+        ps.Value.Bool { value } => SQLite.bind_int64(statement,index,if value { 1i64 } else { 0i64 }),
+        ps.Value.Number { value } => {
+            if value == value && value.trunc() == value && value >= -9223372036854775808.0 && value < 9223372036854775808.0 {
+                SQLite.bind_int64(statement,index,value.to_i64())
+            } else { SQLite.bind_double(statement,index,value) }
+        },
+        ps.Value.Str { value, .. } => {
+            let text = sqlite_cstr(value)
+            SQLite.bind_text(statement,index,text,(text.len()-1u64).to_i32(),SQLITE_TRANSIENT)
+        },
+        ps.Value.Bytes { data } => SQLite.bind_blob(statement,index,data,data.len().to_i32(),SQLITE_TRANSIENT),
+        _ => -1i32,
+    }
+}
+
+priv fn sqlite_named_index(statement: u64, key: str, bare: bool) -> i32 needs { SQLite } {
+    let raw = sqlite_cstr(key)
+    let index = SQLite.bind_parameter_index(statement,raw)
+    if index != 0 || !bare { return index }
+    for prefix in [":","@","$"] {
+        let named = sqlite_cstr("$prefix$key")
+        let found = SQLite.bind_parameter_index(statement,named)
+        if found != 0 { return found }
+    }
+    0i32
+}
+
+priv fn sqlite_bind(statement: u64, value: ps.Value, bare: bool, unknown: bool) -> ps.Return needs { SQLite } {
+    if statement == 0u64 { return fault("SQLite statement is closed") }
+    let _ = SQLite.clear_bindings(statement)
+    match value {
+        ps.Value.Array { items } => {
+            let count = SQLite.bind_parameter_count(statement)
+            if items.len().to_i64() > count.to_i64() { return fault("Too many SQL parameters") }
+            for i in 0u64..items.len() {
+                if sqlite_bind_one(statement,(i + 1u64).to_i32(),items[i].clone()) != SQLITE_OK { return fault("SQLite parameter binding failed") }
+            }
+        },
+        ps.Value.Object { keys, values } => {
+            for i in 0u64..keys.len() {
+                let index = sqlite_named_index(statement,keys[i],bare)
+                if index == 0 {
+                    if unknown { continue }
+                    return fault("Unknown named SQL parameter")
+                }
+                if sqlite_bind_one(statement,index,values[i].clone()) != SQLITE_OK { return fault("SQLite parameter binding failed") }
+            }
+        },
+        other => {
+            if SQLite.bind_parameter_count(statement) == 0 { return .Value { value: .Undefined } }
+            if sqlite_bind_one(statement,1i32,other) != SQLITE_OK { return fault("SQLite parameter binding failed") }
+        },
+    }
+    .Value { value: .Undefined }
+}
+
+priv fn sqlite_step(database: u64, statement: u64) -> ps.Return needs { std.Unsafe, Win, SQLite } {
+    if database == 0u64 || statement == 0u64 { return fault("SQLite statement is closed") }
+    let status = SQLite.step(statement)
+    if status != SQLITE_ROW && status != SQLITE_DONE { return fault(sqlite_error(database)) }
+    let row = if status == SQLITE_ROW { sqlite_row(statement) } else { ps.Value.Null }
+    let types = if status == SQLITE_ROW { sqlite_types(statement) } else { ps.Value.Null }
+    .Value { value: .Object {
+        keys: ["status","row","types","changes","lastInsertRowid"],
+        values: [
+            .Number { value: status.to_f64() }, row, types,
+            .Number { value: SQLite.changes(database).to_f64() },
+            .Number { value: SQLite.last_insert_rowid(database).to_f64() },
+        ],
+    } }
+}
+
+priv fn sqlite_request(mut state: SqliteState, args: Vec<ps.Value>, grants: Grants) -> ps.Return needs { std.Unsafe, Win, SQLite } {
+    let op = arg_text(args,0u64)
+    if op == "open" {
+        let name = arg_text(args,1u64)
+        let memory = name == "" || name == ":memory:"
+        if !memory && !grants.write { return fault("Opening SQLite files requires --allow-write") }
+        let path = sqlite_cstr(if memory { ":memory:" } else { name })
+        let database: u64 = 0u64
+        let flags = if memory { SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE | SQLITE_OPEN_MEMORY } else {
+            if number_arg(args,2u64) == 1.0 { SQLITE_OPEN_READONLY } else { SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE }
+        }
+        let status = SQLite.open_v2(path,mut database,flags,0u64)
+        if status != SQLITE_OK || database == 0u64 {
+            let message = sqlite_error(database)
+            if database != 0u64 { let _ = SQLite.close(database) }
+            return fault(message)
+        }
+        let timeout = number_arg(args,3u64).to_i32()
+        if timeout > 0 && SQLite.busy_timeout(database,timeout) != SQLITE_OK {
+            let _ = SQLite.close(database)
+            return fault("Cannot configure SQLite busy timeout")
+        }
+        state.next += 1u64
+        if state.next == 0u64 { state.next = 1u64 }
+        let id = state.next
+        state.databases.insert(id,SqliteDatabase { pointer: database })
+        return number_return(id.to_f64())
+    }
+    let database_id = number_arg(args,1u64).to_u64()
+    if op == "close" {
+        let .Some(database) = sqlite_db(state,database_id) else { return fault("Unknown SQLite database") }
+        let drop: Vec<u64> = []
+        for id in state.statements.keys() {
+            if state.statements.lookup(id) is .Some(statement) && statement.database == database_id {
+                let _ = SQLite.finalize(statement.pointer)
+                drop.push(id)
+            }
+        }
+        for id in drop { let _ = state.statements.remove(id) }
+        let status = SQLite.close(database.pointer)
+        if status != SQLITE_OK { return fault(sqlite_error(database.pointer)) }
+        let _ = state.databases.remove(database_id)
+        return .Value { value: .Undefined }
+    }
+    let .Some(database) = sqlite_db(state,database_id) else { return fault("Unknown SQLite database") }
+    if op == "backup" {
+        if !grants.write { return fault("SQLite backup requires --allow-write") }
+        let name = arg_text(args,2)
+        let schema = arg_text(args,3)
+        if name == "" || name.contains("\x00") || schema.contains("\x00") { return fault("Invalid SQLite backup path or schema") }
+        let dest = 0u64
+        let status = SQLite.open_v2(sqlite_cstr(name),mut dest,SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE,0u64)
+        if status != SQLITE_OK || dest == 0 {
+            let message = sqlite_error(dest)
+            if dest != 0 { let _ = SQLite.close(dest) }
+            return fault(message)
+        }
+        let handle = SQLite.backup_init(dest,sqlite_cstr("main"),database.pointer,sqlite_cstr(schema))
+        if handle == 0 {
+            let message = sqlite_error(dest)
+            let _ = SQLite.close(dest)
+            return fault(message)
+        }
+        let step = SQLite.backup_step(handle,-1i32)
+        let pages = SQLite.backup_pagecount(handle)
+        let finish = SQLite.backup_finish(handle)
+        let result = if step == SQLITE_DONE && finish == SQLITE_OK { number_return(pages.to_f64()) } else { fault(sqlite_error(dest)) }
+        let _ = SQLite.close(dest)
+        return result
+    }
+    if op == "exec" {
+        let sql = arg_text(args,2u64)
+        if sqlite_restricted_sql(sql,grants.write) { return fault("SQLite file operations are disabled") }
+        let text = sqlite_cstr(sql)
+        let error: u64 = 0u64
+        let status = SQLite.exec(database.pointer,text,0u64,0u64,mut error)
+        if status != SQLITE_OK {
+            let message = if error == 0u64 { sqlite_error(database.pointer) } else { c_text(error) }
+            if error != 0u64 { SQLite.free(error) }
+            return fault(message)
+        }
+        return .Value { value: .Undefined }
+    }
+    if op == "prepare" {
+        let sql = arg_text(args,2u64)
+        if sqlite_restricted_sql(sql,grants.write) { return fault("SQLite file operations are disabled") }
+        let text = sqlite_cstr(sql)
+        let statement: u64 = 0u64
+        let status = SQLite.prepare(database.pointer,text,-1i32,mut statement,0u64)
+        if status != SQLITE_OK || statement == 0u64 { return fault(sqlite_error(database.pointer)) }
+        state.next += 1u64
+        if state.next == 0u64 { state.next = 1u64 }
+        let id = state.next
+        state.statements.insert(id,SqliteStatement { database: database_id, pointer: statement })
+        return number_return(id.to_f64())
+    }
+    let statement_id = number_arg(args,2u64).to_u64()
+    let .Some(statement) = sqlite_stmt(state,statement_id) else { return fault("Unknown SQLite statement") }
+    if statement.database != database_id { return fault("SQLite statement belongs to another database") }
+    if op == "bind" { return sqlite_bind(statement.pointer,args[3u64].clone(),number_arg(args,4u64) != 0.0,number_arg(args,5u64) != 0.0) }
+    if op == "step" { return sqlite_step(database.pointer,statement.pointer) }
+    if op == "reset" {
+        let status = SQLite.reset(statement.pointer)
+        return if status == SQLITE_OK { .Value { value: .Undefined } } else { fault(sqlite_error(database.pointer)) }
+    }
+    if op == "finalize" {
+        let status = SQLite.finalize(statement.pointer)
+        if status != SQLITE_OK { return fault(sqlite_error(database.pointer)) }
+        let _ = state.statements.remove(statement_id)
+        return .Value { value: .Undefined }
+    }
+    if op == "columns" { return .Value { value: sqlite_columns(statement.pointer) } }
+    if op == "expanded" {
+        let pointer = SQLite.expanded_sql(statement.pointer)
+        if pointer == 0u64 { return fault(sqlite_error(database.pointer)) }
+        let text = c_text(pointer)
+        SQLite.free(pointer)
+        return .Value { value: .Str { value: text, utf16: [] } }
+    }
+    fault("Unknown SQLite host operation")
+}
+
+priv fn sqlite_drop(mut state: SqliteState) needs { SQLite } {
+    for statement in state.statements.values() { let _ = SQLite.finalize(statement.pointer) }
+    for database in state.databases.values() { let _ = SQLite.close(database.pointer) }
+    state.statements = Map.new<u64, SqliteStatement>()
+    state.databases = Map.new<u64, SqliteDatabase>()
+}
+
+priv layer SqliteStoreLayer(): SqliteStore needs { std.Unsafe, Win, SQLite } {
+    let state: std.sync.Shared<std.sync.Mutex<SqliteState>> = std.sync.Shared.new_mutex<SqliteState>(SqliteState {
+        next: 0u64, databases: Map.new<u64, SqliteDatabase>(), statements: Map.new<u64, SqliteStatement>()
+    })
+    fn request(args: Vec<ps.Value>, grants: Grants) -> ps.Return {
+        std.sync.Shared.with_mutex<SqliteState,ps.Return>(state, |mut value: SqliteState| -> ps.Return {
+            sqlite_request(mut value,args,grants)
+        })
+    }
+    fn reset() {
+        std.sync.Shared.with_mutex<SqliteState,()>(state, |mut value: SqliteState| { sqlite_drop(mut value) })
+    }
+}
+
+priv fn sqlite_host(args: Vec<ps.Value>, grants: Grants) -> ps.Return needs { SqliteStore } {
+    SqliteStore.request(args,grants)
+}

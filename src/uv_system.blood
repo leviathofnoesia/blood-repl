@@ -1,0 +1,622 @@
+namespace blood_repl
+
+// libuv process, machine and environment information, dynamic libraries and WTF-8 text.
+
+@export("uv_hrtime") pub fn uv_hrtime() -> u64 { provide { std.Unsafe } { provide { Win, Uv, Sock } {
+now_ns()
+} } }
+@export("uv_sleep") pub fn uv_sleep(ms: u32) { provide { std.Unsafe } { provide { Win, Uv, Sock } {
+Win.sleep(ms)
+} } }
+@export("uv_clock_gettime") pub fn uv_clock_gettime(which: i32, out: u64) -> i32 { provide { std.Unsafe } { provide { Win, Uv, Sock } {
+if out == 0 { return -4074 }
+if which == 0 { let n = now_ns()
+store64(out,n / 1000000000u64)
+store32(out + 8u64,(n % 1000000000u64).to_u32())
+return 0 }
+if which != 1 { return -4071 }
+let t: i64 = 0i64
+Win.system_time(mut t)
+let n = t - EPOCH
+storel(out,n / 10000000i64)
+storei(out + 8u64,(n % 10000000i64 * 100i64).to_i32())
+0i32
+} } }
+@export("uv_gettimeofday") pub fn uv_gettimeofday(out: u64) -> i32 { provide { std.Unsafe } { provide { Win, Uv, Sock } {
+if out == 0 { return -4071 }
+let t: i64 = 0i64
+Win.system_time(mut t)
+let n = t - EPOCH
+storel(out,n / 10000000i64)
+storei(out + 8u64,(n % 10000000i64 / 10i64).to_i32())
+0i32
+} } }
+@export("uv_uptime") pub fn uv_uptime(out: u64) -> i32 { provide { std.Unsafe } { provide { Win, Uv, Sock } {
+storef(out,Win.ticks().to_f64() / 1000.0)
+0i32
+} } }
+@export("uv_loadavg") pub fn uv_loadavg(out: u64) { provide { std.Unsafe } { provide { Win, Uv, Sock } {
+for i in 0u64..3u64 { storef(out + i * 8u64,0.0) }
+} } }
+@export("uv_setup_args") pub fn uv_setup_args(_count: i32, args: u64) -> u64 { provide { std.Unsafe } { provide { Win, Uv, Sock } {
+args
+} } }
+@export("uv_get_osfhandle") pub fn uv_get_osfhandle(fd: i32) -> u64 { provide { std.Unsafe } { provide { Win, Uv, Sock } {
+let file = file_of(fd)
+if file == 0 { 0xffffffffffffffffu64 } else { file }
+} } }
+@export("uv_open_osfhandle") pub fn uv_open_osfhandle(file: u64) -> i32 { provide { std.Unsafe } { provide { Win, Uv, Sock } {
+quiet_crt()
+Win.open_fd(file,0i32)
+} } }
+// Results that callers must free come from the process heap, which every C runtime's free uses.
+@export("uv_replace_allocator") pub fn uv_replace_allocator(a: u64, b: u64, c: u64, d: u64) -> i32 { provide { std.Unsafe } { provide { Win, Uv, Sock } {
+if a == 0 || b == 0 || c == 0 || d == 0 { -4071i32 } else { 0i32 }
+} } }
+
+/// Calls a Windows text function with a large buffer and returns its answer.
+priv fn exe_path() -> str needs { std.Unsafe, Win } { let p = alloc(65536u64)
+let _ = Win.module_name(0u64,p,32767u32)
+let s = wide_text(p)
+free_mem(p)
+s }
+priv fn current_dir() -> str needs { std.Unsafe, Win } {
+    let p = alloc(65536u64)
+    let _ = Win.current_dir(32767u32,p)
+    let s = wide_text(p)
+    free_mem(p)
+    if s.len() > 3 && s.ends_with("\\") { s[0u64..(s.len() - 1u64)].clone() } else { s }
+}
+@export("uv_exepath") pub fn uv_exepath(out: u64, size: u64) -> i32 { provide { std.Unsafe } { provide { Win, Uv, Sock } {
+if out == 0 || size == 0 || load64(size) == 0 { return -4071 }
+let s = exe_path()
+let cap = load64(size)
+text_into(s,out,cap)
+store64(size,if s.len() < cap { s.len() } else { cap - 1u64 })
+0i32
+} } }
+@export("uv_cwd") pub fn uv_cwd(out: u64, size: u64) -> i32 { provide { std.Unsafe } { provide { Win, Uv, Sock } {
+sized_text(current_dir(),out,size)
+} } }
+@export("uv_chdir") pub fn uv_chdir(path: u64) -> i32 { provide { std.Unsafe } { provide { Win, Uv, Sock } {
+if path == 0 { return -4071 }
+let w = to_wide(path,c_len(path))
+let ok = Win.set_dir(w.0) != 0
+free_mem(w.0)
+if !ok { return last_status() }
+let dir = current_dir()
+if dir.len() > 1 && dir.byte(1) == ':' { let name = wide_of("=${std.text.upper(dir[0u64..1u64])}:")
+let value = wide_of(dir)
+let _ = Win.set_env(name,value)
+free_mem(name)
+free_mem(value) }
+0i32
+} } }
+@export("uv_get_process_title") pub fn uv_get_process_title(out: u64, size: u64) -> i32 { provide { std.Unsafe } { provide { Win, Uv, Sock } {
+if out == 0 || size == 0 { return -4071 }
+let g = process_state()
+let title = ""
+if load64(g + G_TITLE) != 0 { title = c_text(load64(g + G_TITLE)) } else { let p = alloc(16384u64)
+let _ = Win.console_title(p,8191u32)
+title = wide_text(p)
+free_mem(p) }
+if title.len() >= size { return -4060 }
+text_into(title,out,size)
+0i32
+} } }
+@export("uv_set_process_title") pub fn uv_set_process_title(text: u64) -> i32 { provide { std.Unsafe } { provide { Win, Uv, Sock } {
+let g = process_state()
+let w = to_wide(text,c_len(text))
+let ok = Win.set_console_title(w.0) != 0
+free_mem(w.0)
+if !ok { return last_status() }
+free_mem(load64(g + G_TITLE))
+store64(g + G_TITLE,c_copy(std.bytes.of_str(c_text(text))))
+0i32
+} } }
+
+priv fn memory_status(at: u64) -> u64 needs { std.Unsafe, Win } { let p = alloc(64u64)
+store32(p,64u32)
+let _ = Win.memory_status(p)
+let n = load64(p + at)
+free_mem(p)
+n }
+@export("uv_get_free_memory") pub fn uv_get_free_memory() -> u64 { provide { std.Unsafe } { provide { Win, Uv, Sock } {
+memory_status(16u64)
+} } }
+@export("uv_get_available_memory") pub fn uv_get_available_memory() -> u64 { provide { std.Unsafe } { provide { Win, Uv, Sock } {
+memory_status(16u64)
+} } }
+@export("uv_get_total_memory") pub fn uv_get_total_memory() -> u64 { provide { std.Unsafe } { provide { Win, Uv, Sock } {
+memory_status(8u64)
+} } }
+@export("uv_get_constrained_memory") pub fn uv_get_constrained_memory() -> u64 { provide { std.Unsafe } { provide { Win, Uv, Sock } {
+0u64
+} } }
+@export("uv_resident_set_memory") pub fn uv_resident_set_memory(out: u64) -> i32 { provide { std.Unsafe } { provide { Win, Uv, Sock } {
+let p = alloc(72u64)
+store32(p,72u32)
+let ok = Win.process_memory(Win.process(),p,72u32) != 0
+store64(out,load64(p + 16u64))
+free_mem(p)
+if ok { 0i32 } else { last_status() }
+} } }
+priv fn usage(out: u64, thread: bool) -> i32 needs { std.Unsafe, Win } {
+    let p = alloc(160u64)
+    let ok = if thread { Win.thread_times(Win.thread(),p,p + 8u64,p + 16u64,p + 24u64) } else { Win.process_times(Win.process(),p,p + 8u64,p + 16u64,p + 24u64) }
+    if ok == 0 { let status = last_status()
+free_mem(p)
+return status }
+    for i in 0u64..16u64 { store64(out + i * 8u64,0u64) }
+    for i in 0u64..2u64 {
+        let t = load64(p + 24u64 - i * 8u64)
+        storei(out + i * 8u64,(t / 10000000u64).to_i32())
+        storei(out + i * 8u64 + 4u64,(t % 10000000u64 / 10u64).to_i32())
+    }
+    if !thread {
+        store32(p + 32u64,72u32)
+        let _ = Win.process_memory(Win.process(),p + 32u64,72u32)
+        store64(out + 16u64,load64(p + 40u64) / 1024u64)
+        store64(out + 56u64,load32(p + 36u64).to_u64())
+        let _ = Win.process_io(Win.process(),p + 104u64)
+        store64(out + 72u64,load64(p + 104u64))
+        store64(out + 80u64,load64(p + 112u64))
+    }
+    free_mem(p)
+    0
+}
+@export("uv_getrusage") pub fn uv_getrusage(out: u64) -> i32 { provide { std.Unsafe } { provide { Win, Uv, Sock } {
+usage(out,false)
+} } }
+@export("uv_getrusage_thread") pub fn uv_getrusage_thread(out: u64) -> i32 { provide { std.Unsafe } { provide { Win, Uv, Sock } {
+usage(out,true)
+} } }
+
+@export("uv_os_getpid") pub fn uv_os_getpid() -> i32 { provide { std.Unsafe } { provide { Win, Uv, Sock } {
+Win.process_id().to_i32()
+} } }
+@export("uv_os_getppid") pub fn uv_os_getppid() -> i32 { provide { std.Unsafe } { provide { Win, Uv, Sock } {
+let p = alloc(48u64)
+let ok = Win.query_process(Win.process(),0i32,p,48u32,0u64) == 0
+let n = load32(p + 40u64)
+free_mem(p)
+if ok { n.to_i32() } else { -1i32 }
+} } }
+priv fn home_dir() -> str needs { std.Unsafe, Win } {
+    let s = env_value("USERPROFILE")
+    if s.len() > 0 { return s }
+    let token: u64 = 0u64
+    if Win.open_token(Win.process(),8u32,mut token) == 0 { return "" }
+    let p = alloc(65536u64)
+    let n: u32 = 32767u32
+    let _ = Win.profile_dir(token,p,mut n)
+    let _ = Win.close_handle(token)
+    let out = wide_text(p)
+    free_mem(p)
+    out
+}
+@export("uv_os_homedir") pub fn uv_os_homedir(out: u64, size: u64) -> i32 { provide { std.Unsafe } { provide { Win, Uv, Sock } {
+let s = home_dir()
+if s.len() == 0 { -4058i32 } else { sized_text(s,out,size) }
+} } }
+@export("uv_os_tmpdir") pub fn uv_os_tmpdir(out: u64, size: u64) -> i32 { provide { std.Unsafe } { provide { Win, Uv, Sock } {
+let p = alloc(65536u64)
+let n = Win.temp_dir(32767u32,p)
+let s = wide_text(p)
+free_mem(p)
+if n == 0 { return last_status() }
+if s.len() > 3 && s.ends_with("\\") { s = s[0u64..(s.len() - 1u64)].clone() }
+sized_text(s,out,size)
+} } }
+priv fn user_name() -> str needs { std.Unsafe, Win } { let p = alloc(1024u64)
+let n: u32 = 500u32
+let _ = Win.user_name(p,mut n)
+let s = wide_text(p)
+free_mem(p)
+s }
+@export("uv_os_get_passwd") pub fn uv_os_get_passwd(out: u64) -> i32 { provide { std.Unsafe } { provide { Win, Uv, Sock } {
+if out == 0 { return -4071 }
+let home = home_dir()
+let user = user_name()
+if user.len() == 0 { return last_status() }
+store64(out,c_copy(std.bytes.of_str(user)))
+store32(out + 8u64,0xffffffffu32)
+store32(out + 12u64,0xffffffffu32)
+store64(out + 16u64,0u64)
+store64(out + 24u64,c_copy(std.bytes.of_str(home)))
+0i32
+} } }
+@export("uv_os_free_passwd") pub fn uv_os_free_passwd(out: u64) { provide { std.Unsafe } { provide { Win, Uv, Sock } {
+if out == 0 { return }
+free_mem(load64(out))
+free_mem(load64(out + 24u64))
+store64(out,0u64)
+store64(out + 24u64,0u64)
+} } }
+@export("uv_os_get_passwd2") pub fn uv_os_get_passwd2(_out: u64, _uid: u8) -> i32 { provide { std.Unsafe } { provide { Win, Uv, Sock } {
+-4049i32
+} } }
+@export("uv_os_get_group") pub fn uv_os_get_group(_out: u64, _gid: u8) -> i32 { provide { std.Unsafe } { provide { Win, Uv, Sock } {
+-4049i32
+} } }
+@export("uv_os_free_group") pub fn uv_os_free_group(_out: u64) { provide { std.Unsafe } { provide { Win, Uv, Sock } {
+return
+} } }
+priv fn priority_process(pid: i32, access: u32) -> u64 needs { Win } { if pid == 0 { Win.process() } else { Win.open_process(access,0i32,pid.to_u32()) } }
+@export("uv_os_getpriority") pub fn uv_os_getpriority(pid: i32, out: u64) -> i32 { provide { std.Unsafe } { provide { Win, Uv, Sock } {
+if out == 0 { return -4071 }
+let p = priority_process(pid,0x1000u32)
+if p == 0 { return if Win.last_error() == 87 { -4040i32 } else { last_status() } }
+let c = Win.priority_class(p)
+let status = if c == 0 { last_status() } else { 0i32 }
+storei(out,if c == 0x100 { -20i32 } else if c == 0x80 { -14i32 } else if c == 0x8000 { -7i32 } else if c == 0x4000 { 10i32 } else if c == 0x40 { 19i32 } else { 0i32 })
+if pid != 0 { let _ = Win.close_handle(p) }
+status
+} } }
+@export("uv_os_setpriority") pub fn uv_os_setpriority(pid: i32, value: i32) -> i32 { provide { std.Unsafe } { provide { Win, Uv, Sock } {
+if value < -20 || value > 19 { return -4071 }
+let c = if value < -14 { 0x100u32 } else if value < -7 { 0x80u32 } else if value < 0 { 0x8000u32 } else if value < 10 { 0x20u32 } else if value < 19 { 0x4000u32 } else { 0x40u32 }
+let p = priority_process(pid,0x1200u32)
+if p == 0 { return if Win.last_error() == 87 { -4040i32 } else { last_status() } }
+let status = if Win.set_priority_class(p,c) == 0 { last_status() } else { 0i32 }
+if pid != 0 { let _ = Win.close_handle(p) }
+status
+} } }
+
+@export("uv_os_getenv") pub fn uv_os_getenv(name: u64, out: u64, size: u64) -> i32 { provide { std.Unsafe } { provide { Win, Uv, Sock } {
+if name == 0 || out == 0 || size == 0 || load64(size) == 0 { return -4071 }
+let w = to_wide(name,c_len(name))
+Win.set_error(0u32)
+let n = Win.get_env(w.0,0u64,0u32)
+let code = Win.last_error()
+free_mem(w.0)
+if n == 0 && code != 0 { return sys_error(code) }
+sized_text(env_value(c_text(name)),out,size)
+} } }
+@export("uv_os_setenv") pub fn uv_os_setenv(name: u64, value: u64) -> i32 { provide { std.Unsafe } { provide { Win, Uv, Sock } {
+if name == 0 || value == 0 { return -4071 }
+let a = to_wide(name,c_len(name))
+let b = to_wide(value,c_len(value))
+let ok = Win.set_env(a.0,b.0) != 0
+free_mem(a.0)
+free_mem(b.0)
+if ok { 0i32 } else { last_status() }
+} } }
+@export("uv_os_unsetenv") pub fn uv_os_unsetenv(name: u64) -> i32 { provide { std.Unsafe } { provide { Win, Uv, Sock } {
+if name == 0 { return -4071 }
+let a = to_wide(name,c_len(name))
+let ok = Win.set_env(a.0,0u64) != 0
+free_mem(a.0)
+if ok { 0i32 } else { last_status() }
+} } }
+@export("uv_os_environ") pub fn uv_os_environ(out: u64, count: u64) -> i32 { provide { std.Unsafe } { provide { Win, Uv, Sock } {
+let block = Win.env_strings()
+if block == 0 { return last_status() }
+let n = 0u64
+let at = block
+while load16(at) != 0 { n += 1u64
+at += wide_len(at) * 2u64 + 2u64 }
+let list = alloc(n * 16u64 + 1u64)
+let i = 0u64
+at = block
+while load16(at) != 0 { let size = wide_len(at)
+let text = from_wide(at,size)
+// Drive entries such as "=C:" keep their first equals sign in the name.
+let cut = 1u64
+while cut < text.1 && load8(text.0 + cut) != 61 { cut += 1u64 }
+store8(text.0 + cut,0u8)
+store64(list + i * 16u64,text.0)
+store64(list + i * 16u64 + 8u64,if cut < text.1 { text.0 + cut + 1u64 } else { text.0 + cut })
+i += 1u64
+at += size * 2u64 + 2u64 }
+let _ = Win.free_env(block)
+store64(out,list)
+storei(count,i.to_i32())
+0i32
+} } }
+@export("uv_os_free_environ") pub fn uv_os_free_environ(list: u64, count: i32) { provide { std.Unsafe } { provide { Win, Uv, Sock } {
+for i in 0u64..count.to_u64() { free_mem(load64(list + i * 16u64)) }
+free_mem(list)
+} } }
+@export("uv_os_gethostname") pub fn uv_os_gethostname(out: u64, size: u64) -> i32 { provide { std.Unsafe } { provide { Win, Uv, Sock } {
+start_sockets()
+let p = alloc(1024u64)
+let ok = Sock.host_name(p,500i32) == 0
+let s = wide_text(p)
+free_mem(p)
+if ok { sized_text(s,out,size) } else { sock_status() }
+} } }
+
+/// Reads a registry string or number under HKEY_LOCAL_MACHINE.
+priv fn machine_value(key: str, name: str) -> (str, u32) needs { std.Unsafe, Win } {
+    let k = wide_of(key)
+    let v = wide_of(name)
+    let p = alloc(2048u64)
+    let size: u32 = 2040u32
+    let ok = Win.registry(0x80000002u64,k,v,0xffffu32,0u64,p,mut size) == 0
+    let out = if ok { (wide_text(p),load32(p)) } else { ("",0u32) }
+    free_mem(k)
+    free_mem(v)
+    free_mem(p)
+    out
+}
+@export("uv_os_uname") pub fn uv_os_uname(out: u64) -> i32 { provide { std.Unsafe } { provide { Win, Uv, Sock } {
+if out == 0 { return -4071 }
+let p = alloc(284u64)
+store32(p,284u32)
+let _ = Win.version(p)
+let build = load32(p + 12u64)
+let release = "${load32(p + 4u64)}.${load32(p + 8u64)}.$build"
+let name = machine_value("SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion","ProductName").0
+if build >= 22000 && name.starts_with("Windows 10") { name = "Windows 11${name[10u64..name.len()]}" }
+let pack = wide_text(p + 20u64)
+if pack.len() > 0 { name = "$name $pack" }
+free_mem(p)
+text_into("Windows_NT",out,256u64)
+text_into(release,out + 256u64,256u64)
+text_into(name,out + 512u64,256u64)
+text_into("x86_64",out + 768u64,256u64)
+0i32
+} } }
+priv fn cpu_count() -> u32 needs { Win } { Win.cpu_count(0xffffu16) }
+@export("uv_available_parallelism") pub fn uv_available_parallelism() -> u32 { provide { std.Unsafe } { provide { Win, Uv, Sock } {
+let mine: u64 = 0u64
+let system: u64 = 0u64
+if Win.process_affinity(Win.process(),mut mine,mut system) == 0 || mine == 0 { return cpu_count() }
+let n = 0u32
+for i in 0u64..64u64 { if ((mine >> i) & 1u64) != 0 { n += 1u32 } }
+if n == 0 { 1u32 } else { n }
+} } }
+@export("uv_cpu_info") pub fn uv_cpu_info(out: u64, count: u64) -> i32 { provide { std.Unsafe } { provide { Win, Uv, Sock } {
+let n = cpu_count().to_u64()
+let p = alloc(n * 48u64)
+let status = Win.system_info(8i32,p,(n * 48u64).to_u32(),0u64)
+if status != 0 { free_mem(p)
+return sys_error(Win.dos_error(status)) }
+let list = alloc(n * 56u64)
+for i in 0u64..n { let key = "HARDWARE\\DESCRIPTION\\System\\CentralProcessor\\$i"
+let one = list + i * 56u64
+store64(one,c_copy(std.bytes.of_str(machine_value(key,"ProcessorNameString").0)))
+store32(one + 8u64,machine_value(key,"~MHz").1)
+let t = p + i * 48u64
+store64(one + 16u64,load64(t + 16u64) / 10000u64)
+store64(one + 32u64,(load64(t + 8u64) - load64(t)) / 10000u64)
+store64(one + 40u64,load64(t) / 10000u64)
+store64(one + 48u64,load64(t + 32u64) / 10000u64) }
+free_mem(p)
+store64(out,list)
+storei(count,n.to_i32())
+0i32
+} } }
+@export("uv_free_cpu_info") pub fn uv_free_cpu_info(list: u64, count: i32) { provide { std.Unsafe } { provide { Win, Uv, Sock } {
+for i in 0u64..count.to_u64() { free_mem(load64(list + i * 56u64)) }
+free_mem(list)
+} } }
+
+@export("uv_interface_addresses") pub fn uv_interface_addresses(out: u64, count: u64) -> i32 { provide { std.Unsafe } { provide { Win, Uv, Sock } {
+interfaces(out,count)
+} } }
+priv fn interfaces(out: u64, count: u64) -> i32 needs { std.Unsafe, Win } {
+    store64(out,0u64)
+    storei(count,0i32)
+    let size: u32 = 32768u32
+    let p = alloc(size.to_u64())
+    // Skip anycast, multicast and DNS data.
+    let code = Win.adapters(0u32,0xeu32,0u64,p,mut size)
+    if code == 111 { free_mem(p)
+p = alloc(size.to_u64())
+code = Win.adapters(0u32,0xeu32,0u64,p,mut size) }
+    if code == 232 { free_mem(p)
+return 0 }
+    if code != 0 { free_mem(p)
+return sys_error(code) }
+    let n = 0u64
+    let a = p
+    while a != 0 { if load32(a + 104u64) == 1 { let u = load64(a + 24u64)
+while u != 0 { n += 1u64
+u = load64(u + 8u64) } }
+a = load64(a + 8u64) }
+    let list = alloc(n * 80u64 + 1u64)
+    let i = 0u64
+    a = p
+    while a != 0 {
+        let u = if load32(a + 104u64) == 1 { load64(a + 24u64) } else { 0u64 }
+        while u != 0 {
+            let one = list + i * 80u64
+            let name = load64(u + 16u64)
+            store64(one,from_wide(load64(a + 72u64),wide_len(load64(a + 72u64))).0)
+            if load32(a + 88u64) == 6 { let _ = Win.copy(one + 8u64,a + 80u64,6u64) }
+            storei(one + 16u64,if load32(a + 100u64) == 24 { 1i32 } else { 0i32 })
+            let family = family_of(name)
+            let _ = Win.copy(one + 20u64,name,name_size(family).to_u64())
+            store16(one + 48u64,family.to_u16())
+            let bits = load8(u + 56u64).to_u64()
+            let at = one + 48u64 + if family == 23 { 8u64 } else { 4u64 }
+            for b in 0u64..(if family == 23 { 16u64 } else { 4u64 }) {
+                let left = if bits > b * 8u64 { bits - b * 8u64 } else { 0u64 }
+                store8(at + b,if left >= 8 { 255u8 } else { ((0xff00u64 >> left) & 255u64).to_u8() })
+            }
+            i += 1u64
+            u = load64(u + 8u64)
+        }
+        a = load64(a + 8u64)
+    }
+    free_mem(p)
+    store64(out,list)
+    storei(count,n.to_i32())
+    0
+}
+@export("uv_free_interface_addresses") pub fn uv_free_interface_addresses(list: u64, count: i32) { provide { std.Unsafe } { provide { Win, Uv, Sock } {
+for i in 0u64..count.to_u64() { free_mem(load64(list + i * 80u64)) }
+free_mem(list)
+} } }
+@export("uv_if_indextoname") pub fn uv_if_indextoname(index: u32, out: u64, size: u64) -> i32 { provide { std.Unsafe } { provide { Win, Uv, Sock } {
+if out == 0 || size == 0 || load64(size) == 0 { return -4071 }
+let p = alloc(1024u64)
+let code = Win.index_luid(index,p)
+if code == 0 { code = Win.luid_name(p,p + 8u64,500u64) }
+let s = wide_text(p + 8u64)
+free_mem(p)
+if code != 0 { return if code == 2 || code == 87 { -4058i32 } else { sys_error(code) } }
+sized_text(s,out,size)
+} } }
+@export("uv_if_indextoiid") pub fn uv_if_indextoiid(index: u32, out: u64, size: u64) -> i32 { provide { std.Unsafe } { provide { Win, Uv, Sock } {
+sized_text("$index",out,size)
+} } }
+
+// uv_lib_t: module 0, error text 8.
+@export("uv_dlopen") pub fn uv_dlopen(name: u64, lib: u64) -> i32 { provide { std.Unsafe } { provide { Win, Uv, Sock } {
+store64(lib,0u64)
+store64(lib + 8u64,0u64)
+let w = to_wide(name,c_len(name))
+let m = Win.load_library(w.0,0u64,8u32)
+free_mem(w.0)
+store64(lib,m)
+if m != 0 { return 0 }
+library_error(lib,c_text(name))
+-1i32
+} } }
+priv fn library_error(lib: u64, name: str) needs { std.Unsafe, Win } {
+    let code = Win.last_error()
+    let p = alloc(8192u64)
+    let n = Win.format_message(0x1200u32,0u64,code,0x409u32,p,4000u32,0u64)
+    let text = if n > 0 { wide_text(p) } else { "error: $code" }
+    free_mem(p)
+    if code == 193 { text = "$name is not a valid Win32 application.\r\n" }
+    free_mem(load64(lib + 8u64))
+    store64(lib + 8u64,c_copy(std.bytes.of_str(text)))
+}
+@export("uv_dlclose") pub fn uv_dlclose(lib: u64) { provide { std.Unsafe } { provide { Win, Uv, Sock } {
+free_mem(load64(lib + 8u64))
+store64(lib + 8u64,0u64)
+if load64(lib) != 0 { let _ = Win.free_library(load64(lib))
+store64(lib,0u64) }
+} } }
+@export("uv_dlsym") pub fn uv_dlsym(lib: u64, name: u64, out: u64) -> i32 { provide { std.Unsafe } { provide { Win, Uv, Sock } {
+let p = Win.proc_at(load64(lib),name)
+store64(out,p)
+if p != 0 { return 0 }
+library_error(lib,"")
+-1i32
+} } }
+@export("uv_dlerror") pub fn uv_dlerror(lib: u64) -> u64 { provide { std.Unsafe } { provide { Win, Uv, Sock } {
+if load64(lib + 8u64) != 0 { load64(lib + 8u64) } else { forever("no error") }
+} } }
+
+/// Writes handle lines to standard error. A caller's C FILE belongs to another runtime.
+priv fn print_handles(l: u64, only_active: bool) needs { std.Unsafe, Win } {
+    let loop_at = if l == 0 { main_loop() } else { l }
+    let out = ""
+    for h in handle_list(loop_at,0u32) {
+        if only_active && !has(h,ACTIVE) { continue }
+        out.push("[${if has(h,REF) { "R" } else { "-" }}${if has(h,ACTIVE) { "A" } else { "-" }}-] ${type_name(loadi(h + U_TYPE))}\n")
+    }
+    let p = c_copy(std.bytes.of_str(out))
+    let done: u32 = 0u32
+    let _ = Win.write_file(Win.std_handle(0xfffffff4u32),p,out.len().to_u32(),mut done,0u64)
+    free_mem(p)
+}
+@export("uv_print_all_handles") pub fn uv_print_all_handles(l: u64, _file: u64) { provide { std.Unsafe } { provide { Win, Uv, Sock } {
+print_handles(l,false)
+} } }
+@export("uv_print_active_handles") pub fn uv_print_active_handles(l: u64, _file: u64) { provide { std.Unsafe } { provide { Win, Uv, Sock } {
+print_handles(l,true)
+} } }
+@export("uv_buf_init") pub fn uv_buf_init(base: u64, size: u32) -> Buf { provide { std.Unsafe } { provide { Win, Uv, Sock } {
+Buf { size: size.to_u64(), base: base }
+} } }
+
+// WTF-8 keeps lone surrogates as three-byte sequences.
+/// Reads one code point from UTF-16 and moves the position.
+priv fn next_wide(p: u64, size: u64, mut at: u64) -> u32 needs { std.Unsafe } {
+    let c = load16(p + at * 2u64).to_u32()
+    at += 1u64
+    if c >= 0xd800 && c < 0xdc00 && at < size {
+        let low = load16(p + at * 2u64).to_u32()
+        if low >= 0xdc00 && low < 0xe000 { at += 1u64
+return 0x10000u32 + ((c - 0xd800u32) << 10u32) + (low - 0xdc00u32) }
+    }
+    c
+}
+priv fn wide_size(p: u64, size: i64) -> u64 needs { std.Unsafe } { if size < 0 { wide_len(p) } else { size.to_u64() } }
+priv fn wtf8_size(p: u64, size: u64) -> u64 needs { std.Unsafe } {
+    let at = 0u64
+    let n = 0u64
+    while at < size { let c = next_wide(p,size,mut at)
+n += if c < 0x80 { 1u64 } else if c < 0x800 { 2u64 } else if c < 0x10000 { 3u64 } else { 4u64 } }
+    n
+}
+@export("uv_utf16_length_as_wtf8") pub fn uv_utf16_length_as_wtf8(p: u64, size: i64) -> u64 { provide { std.Unsafe } { provide { Win, Uv, Sock } {
+wtf8_size(p,wide_size(p,size))
+} } }
+@export("uv_utf16_to_wtf8") pub fn uv_utf16_to_wtf8(p: u64, units: i64, out: u64, out_size: u64) -> i32 { provide { std.Unsafe } { provide { Win, Uv, Sock } {
+if p == 0 || out == 0 { return -4071 }
+let size = wide_size(p,units)
+let need = wtf8_size(p,size)
+let to = load64(out)
+if to == 0 { to = alloc(need + 1u64)
+if to == 0 { return -4057 }
+store64(out,to)
+if out_size != 0 { store64(out_size,need) } } else { if out_size == 0 { return -4071 }
+if load64(out_size) < need { store64(out_size,need)
+return -4060 }
+store64(out_size,need) }
+let at = 0u64
+while at < size { let c = next_wide(p,size,mut at)
+to += put_wtf8(to,c) }
+store8(to,0u8)
+0i32
+} } }
+priv fn put_wtf8(p: u64, c: u32) -> u64 needs { std.Unsafe } {
+    if c < 0x80 { store8(p,c.to_u8())
+return 1 }
+    if c < 0x800 { store8(p,(0xc0u32 | (c >> 6u32)).to_u8())
+store8(p + 1u64,(0x80u32 | (c & 63u32)).to_u8())
+return 2 }
+    if c < 0x10000 { store8(p,(0xe0u32 | (c >> 12u32)).to_u8())
+store8(p + 1u64,(0x80u32 | ((c >> 6u32) & 63u32)).to_u8())
+store8(p + 2u64,(0x80u32 | (c & 63u32)).to_u8())
+return 3 }
+    store8(p,(0xf0u32 | (c >> 18u32)).to_u8())
+    store8(p + 1u64,(0x80u32 | ((c >> 12u32) & 63u32)).to_u8())
+    store8(p + 2u64,(0x80u32 | ((c >> 6u32) & 63u32)).to_u8())
+    store8(p + 3u64,(0x80u32 | (c & 63u32)).to_u8())
+    4
+}
+/// Reads one code point and moves the position, or returns 0xffffffff for bad input.
+priv fn next_wtf8(p: u64, mut at: u64) -> u32 needs { std.Unsafe } {
+    let a = load8(p + at).to_u32()
+    at += 1u64
+    if a < 0x80 { return a }
+    let more = if a >= 0xc2 && a < 0xe0 { 1u32 } else if a >= 0xe0 && a < 0xf0 { 2u32 } else if a >= 0xf0 && a < 0xf5 { 3u32 } else { return 0xffffffff }
+    let c = a & (if more == 1 { 31u32 } else if more == 2 { 15u32 } else { 7u32 })
+    for _i in 0u32..more {
+        let b = load8(p + at).to_u32()
+        if (b & 0xc0u32) != 0x80 { return 0xffffffff }
+        at += 1u64
+        c = (c << 6u32) | (b & 63u32)
+    }
+    if (more == 2 && c < 0x800) || (more == 3 && (c < 0x10000 || c > 0x10ffff)) { return 0xffffffff }
+    c
+}
+// The length includes the terminator, as libuv documents.
+@export("uv_wtf8_length_as_utf16") pub fn uv_wtf8_length_as_utf16(p: u64) -> i64 { provide { std.Unsafe } { provide { Win, Uv, Sock } {
+let at = 0u64
+let n = 0i64
+loop { let c = next_wtf8(p,mut at)
+if c == 0xffffffff { return -1 }
+n += if c >= 0x10000 { 2i64 } else { 1i64 }
+if c == 0 { return n } }
+n
+} } }
+@export("uv_wtf8_to_utf16") pub fn uv_wtf8_to_utf16(p: u64, out: u64, _size: u64) { provide { std.Unsafe } { provide { Win, Uv, Sock } {
+let at = 0u64
+let to = out
+loop { let c = next_wtf8(p,mut at)
+if c == 0xffffffff { return }
+if c >= 0x10000 { store16(to,(0xd800u32 + ((c - 0x10000u32) >> 10u32)).to_u16())
+store16(to + 2u64,(0xdc00u32 + ((c - 0x10000u32) & 1023u32)).to_u16())
+to += 4u64 } else { store16(to,c.to_u16())
+to += 2u64 }
+if c == 0 { return } }
+} } }

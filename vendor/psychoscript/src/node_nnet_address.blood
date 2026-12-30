@@ -1,0 +1,236 @@
+namespace ps
+
+priv fn nn_plain_class(mut vm: Vm, out: Slot, name: str, op: u64, length: u8) -> Slot {
+    let ctor = nd_ctor(mut vm,name,op,length)
+    let proto = nd_obj(mut vm)
+    nd_hide(mut vm,ctor,"prototype",proto)
+    nd_hide(mut vm,proto,"constructor",ctor)
+    nd_set(mut vm,out,name,ctor)
+    proto
+}
+
+priv fn nn_decimal(text: str) -> Option<u64> {
+    if text.len() == 0 { return .None }
+    let n = 0u64
+    for byte in std.bytes.of_str(text) {
+        if byte < 48 || byte > 57 { return .None }
+        n = n * 10u64 + (byte - 48u8).to_u64()
+        if n > 4294967295u64 { return .None }
+    }
+    .Some(n)
+}
+
+priv fn nn_hex(text: str) -> Option<u64> {
+    if text.len() == 0 || text.len() > 4 { return .None }
+    let n = 0u64
+    for byte in std.bytes.of_str(text) {
+        let digit = if byte >= 48 && byte <= 57 { byte - 48u8 }
+            else if byte >= 65 && byte <= 70 { byte - 55u8 }
+            else if byte >= 97 && byte <= 102 { byte - 87u8 }
+            else { return .None }
+        n = n * 16u64 + digit.to_u64()
+    }
+    .Some(n)
+}
+
+priv fn nn_ipv4_words(text: str) -> Vec<u64> {
+    let fields = text.split(".")
+    if fields.len() != 4 { return [] }
+    let out: Vec<u64> = []
+    for field in fields {
+        let .Some(value) = nn_decimal(field) else { return [] }
+        if value > 255u64 { return [] }
+        out.push(value)
+    }
+    out
+}
+
+// IPv4 addresses use four octets. IPv6 uses eight 16-bit words. Keeping the
+// representation integer-only makes CIDR and range checks deterministic and
+// avoids relying on a host resolver for validation.
+priv fn nn_ip_field(text: str) -> Vec<u64> {
+    if text.contains(".") {
+        let octets = nn_ipv4_words(text)
+        if octets.len() != 4 { return [] }
+        return [octets[0u64] * 256u64 + octets[1u64], octets[2u64] * 256u64 + octets[3u64]]
+    }
+    let .Some(value) = nn_hex(text) else { return [] }
+    [value]
+}
+
+priv fn nn_ip_parts(text: str) -> Vec<u64> {
+    let value = text.clone()
+    if value.len() >= 2u64 && value.byte(0u64) == 91u8 && value.byte(value.len()-1u64) == 93u8 {
+        return nn_ip_parts(value[1u64..value.len()-1u64].clone())
+    }
+    if value.contains(".") && !value.contains(":") {
+        let octets = nn_ipv4_words(value)
+        if octets.len() != 4 { return [] }
+        return [4u64,octets[0u64],octets[1u64],octets[2u64],octets[3u64]]
+    }
+    if !value.contains(":") { return [] }
+    let double = std.bytes.find(value,0u64,value.len(),"::")
+    let words: Vec<u64> = [6u64]
+    if double == value.len() {
+        let fields = value.split(":")
+        for index in 0u64..fields.len() {
+            let field = nn_ip_field(fields[index])
+            if field.len() == 0 || (field.len() == 2 && index + 1u64 != fields.len()) { return [] }
+            for word in field { words.push(word) }
+        }
+        if words.len() != 9 { return [] }
+        return words
+    }
+    if std.bytes.find(value,double + 2u64,value.len(),"::") != value.len() { return [] }
+    let left_text = value[0u64..double].clone()
+    let right_text = value[double + 2u64..value.len()].clone()
+    let left: Vec<str> = if left_text.len() == 0 { [] } else { left_text.split(":") }
+    let right: Vec<str> = if right_text.len() == 0 { [] } else { right_text.split(":") }
+    let parsed_left: Vec<u64> = []
+    for index in 0u64..left.len() {
+        let field = nn_ip_field(left[index])
+        if field.len() == 0 || (field.len() == 2 && index + 1u64 != left.len()) { return [] }
+        for word in field { parsed_left.push(word) }
+    }
+    let parsed_right: Vec<u64> = []
+    for index in 0u64..right.len() {
+        let field = nn_ip_field(right[index])
+        if field.len() == 0 || (field.len() == 2 && index + 1u64 != right.len()) { return [] }
+        for word in field { parsed_right.push(word) }
+    }
+    if parsed_left.len() + parsed_right.len() >= 8u64 { return [] }
+    for word in parsed_left { words.push(word) }
+    for _ in 0u64..(8u64 - parsed_left.len() - parsed_right.len()) { words.push(0u64) }
+    for word in parsed_right { words.push(word) }
+    if words.len() != 9 { return [] }
+    words
+}
+
+priv fn nn_ip_compare(a: Vec<u64>, b: Vec<u64>) -> i32 {
+    if a.len() == 0 || b.len() == 0 || a[0u64] != b[0u64] { return 0i32 }
+    let n = if a.len() < b.len() { a.len() } else { b.len() }
+    for i in 1u64..n {
+        if a[i] < b[i] { return -1i32 }
+        if a[i] > b[i] { return 1i32 }
+    }
+    0i32
+}
+
+priv fn nn_ip_subnet(a: Vec<u64>, network: Vec<u64>, prefix: u64) -> bool {
+    if a.len() == 0 || network.len() != a.len() || a[0u64] != network[0u64] { return false }
+    let bits = if a[0u64] == 4u64 { 8u64 } else { 16u64 }
+    let left = prefix
+    for i in 1u64..a.len() {
+        if left == 0u64 { break }
+        let take = if left < bits { left } else { bits }
+        if take == bits {
+            if a[i] != network[i] { return false }
+        } else {
+            let mask = ((1u64 << take) - 1u64) << (bits - take)
+            if (a[i] & mask) != (network[i] & mask) { return false }
+        }
+        left -= take
+    }
+    true
+}
+
+priv fn nn_words(mut vm: Vm, values: Vec<u64>) -> Slot {
+    let out: Vec<Slot> = []
+    for value in values { out.push(val_num(value.to_f64())) }
+    nn_list(mut vm,move out)
+}
+
+priv fn nn_words_read(mut vm: Vm, value: Slot) -> Vec<u64> needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    let out: Vec<u64> = []
+    let values = bi_core_array_like(mut vm,value) ?? []
+    for item in values {
+        if val_is_num(item) { out.push(val_as_num(item).to_u64()) }
+    }
+    out
+}
+
+priv fn nn_address_object(mut vm: Vm, name: str, options: Slot) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    let net = nd_load(mut vm,"net")
+    let ctor = nd_get(mut vm,net,name)
+    let proto = nd_get(mut vm,ctor,"prototype")
+    let out = nd_obj(mut vm)
+    let _ = bi_core_set_proto_of(mut vm,[out,proto])
+    out
+}
+
+priv fn nn_socket_address_new(mut vm: Vm, options: Slot) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    let opts = if val_is_obj(options) && !ops_is_callable(vm,options) { options } else { nd_obj(mut vm) }
+    let address = nd_get(mut vm,opts,"address")
+    if !val_is_str(address) { address = nd_str(mut vm,"127.0.0.1") }
+    let text = nd_text(mut vm,address)
+    let parts = nn_ip_parts(text)
+    if parts.len() == 0 { return nn_throw(mut vm,"ERR_INVALID_ARG_VALUE","Invalid socket address") }
+    let family = nd_get(mut vm,opts,"family")
+    let family_text = if val_is_str(family) { nd_text(mut vm,family) } else { if parts[0u64] == 4u64 { "ipv4" } else { "ipv6" } }
+    let low = if family_text == "IPv4" || family_text == "ipv4" { "ipv4" } else if family_text == "IPv6" || family_text == "ipv6" { "ipv6" } else { "" }
+    if low == "" || (low == "ipv4" && parts[0u64] != 4u64) || (low == "ipv6" && parts[0u64] != 6u64) {
+        return nn_throw(mut vm,"ERR_INVALID_ARG_VALUE","Invalid socket address family")
+    }
+    let port = nd_get(mut vm,opts,"port")
+    if val_is_undef(port) { port = val_num(0.0) }
+    let number = ops_to_number(mut vm,port) ?? -1.0
+    if !std.f64.is_finite(number) || number.floor() != number || number < 0.0 || number > 65535.0 {
+        return nn_throw(mut vm,"ERR_OUT_OF_RANGE","Port must be an integer between 0 and 65535")
+    }
+    let flow = nd_get(mut vm,opts,"flowlabel")
+    if val_is_undef(flow) { flow = val_num(0.0) }
+    let flow_number = ops_to_number(mut vm,flow) ?? -1.0
+    if !std.f64.is_finite(flow_number) || flow_number.floor() != flow_number || flow_number < 0.0 || flow_number > 1048575.0 {
+        return nn_throw(mut vm,"ERR_OUT_OF_RANGE","flowlabel must be an integer between 0 and 1048575")
+    }
+    let out = nn_address_object(mut vm,"SocketAddress",opts)
+    nd_set(mut vm,out,"address",nd_str(mut vm,text))
+    nd_set(mut vm,out,"family",nd_str(mut vm,low))
+    nd_set(mut vm,out,"port",val_num(number))
+    nd_set(mut vm,out,"flowlabel",val_num(flow_number))
+    out
+}
+
+priv fn nn_socket_address_parse(mut vm: Vm, value: Slot) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    if !val_is_str(value) { return SLOT_UNDEF }
+    let text = nd_text(mut vm,value)
+    let family = ""
+    if text.starts_with("IPv4 ") { family = "ipv4"; text = text[5u64..text.len()].clone() }
+    else if text.starts_with("IPv6 ") { family = "ipv6"; text = text[5u64..text.len()].clone() }
+    let address = text
+    let port = 0.0f64
+    if address.starts_with("[") {
+        let close = std.bytes.find(address,0u64,address.len(),"]")
+        if close == address.len() { return SLOT_UNDEF }
+        let host = address[1u64..close].clone()
+        if close + 1u64 < address.len() {
+            if address.byte(close+1u64) != 58u8 { return SLOT_UNDEF }
+            let .Some(number) = nn_decimal(address[close+2u64..address.len()]) else { return SLOT_UNDEF }
+            port = number.to_f64()
+        }
+        let opts = nd_obj(mut vm)
+        nd_set(mut vm,opts,"address",nd_str(mut vm,host))
+        nd_set(mut vm,opts,"port",val_num(port))
+        if family.len() > 0 { nd_set(mut vm,opts,"family",nd_str(mut vm,family)) }
+        let out = nn_socket_address_new(mut vm,opts)
+        if vm.has_exception { let _ = nn_exception(mut vm); return SLOT_UNDEF }
+        return out
+    }
+    let colon = std.bytes.find(address,0u64,address.len(),":")
+    if colon != address.len() && !address.contains("::") {
+        let split = colon
+        let tail = address[split+1u64..address.len()].clone()
+        if nn_decimal(tail) is .Some(number) {
+            port = number.to_f64()
+            address = address[0u64..split].clone()
+        }
+    }
+    let opts = nd_obj(mut vm)
+    nd_set(mut vm,opts,"address",nd_str(mut vm,address))
+    nd_set(mut vm,opts,"port",val_num(port))
+    if family.len() > 0 { nd_set(mut vm,opts,"family",nd_str(mut vm,family)) }
+    let out = nn_socket_address_new(mut vm,opts)
+    if vm.has_exception { let _ = nn_exception(mut vm); return SLOT_UNDEF }
+    out
+}
+

@@ -1,0 +1,198 @@
+namespace ps
+
+priv fn nf_failed(mut vm: Vm, reason: str) -> Slot {
+    let error = vm_make_error(mut vm,"Error",reason)
+    nf_reject(mut vm,"fetch failed",error)
+}
+
+priv fn nf_answer(mut vm: Vm, body: Slot, status: f64, text: str, url: Slot, redirected: bool, headers: Slot, callback: Slot) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    let fields = nf_record(mut vm,"status",val_num(status))
+    nf_string(mut vm,fields,"statusText",text)
+    nf_string(mut vm,fields,"type","basic")
+    nd_set(mut vm,fields,"url",url)
+    nd_set(mut vm,fields,"redirected",val_bool(redirected))
+    if val_is_obj(callback) { return nd_call(mut vm,callback,SLOT_UNDEF,[body,fields,headers]) }
+    nd_set(mut vm,fields,"ok",val_bool(status >= 200.0 && status < 300.0))
+    nd_set(mut vm,fields,"headers",headers)
+    nf_instance(mut vm,true,fields,body)
+}
+
+priv fn nf_data(mut vm: Vm, href: Slot) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    let raw = nd_text(mut vm,href)
+    let comma = bi_web_find_byte(raw,44u8,5u64)
+    let hash = bi_web_find_byte(raw,35u8,5u64)
+    let end = if hash < 0 { raw.len() } else { hash.to_u64() }
+    if comma < 0 || comma.to_u64() >= end { vm_throw_type(mut vm,"fetch failed"); return SLOT_UNDEF }
+    let mime = std.text.trim(raw[5u64..comma.to_u64()].clone())
+    let query = nd_load(mut vm,"querystring")
+    let encoded = nd_str(mut vm,raw[(comma.to_u64()+1u64)..end].clone())
+    let data = nd_invoke(mut vm,query,"unescapeBuffer",[encoded])
+    let semi = bi_web_find_last(mime,59u8)
+    if semi >= 0 && bi_web_lower_ascii(std.text.trim(mime[(semi.to_u64()+1u64)..mime.len()].clone())) == "base64" {
+        mime = mime[0u64..semi.to_u64()].clone()
+        let latin1 = nd_str(mut vm,"latin1")
+        let b64 = nd_str(mut vm,"base64")
+        let plain = nd_invoke(mut vm,data,"toString",[latin1])
+        data = nf_buffer(mut vm,"from",[plain,b64])
+    }
+    if mime.len() == 0 { mime = "text/plain;charset=US-ASCII" }
+    else if mime.starts_with(";") { mime = "text/plain$mime" }
+    let init = nd_obj(mut vm)
+    nf_string(mut vm,init,"content-type",mime)
+    let headers = nf_new(mut vm,"Headers",[init])
+    let body = nf_record(mut vm,"data",data)
+    nf_answer(mut vm,body,200.0,"OK",href,false,headers,SLOT_UNDEF)
+}
+
+priv fn nf_fetch(mut vm: Vm, input: Slot, init: Slot) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    let req = nf_new(mut vm,"Request",[input,init])
+    let signal = nd_get(mut vm,req,"signal")
+    let _ = nd_invoke(mut vm,signal,"throwIfAborted",[])
+    if vm.has_exception || vm.has_fatal { return SLOT_UNDEF }
+    let href = nd_get(mut vm,req,"url")
+    let url = nf_new(mut vm,"URL",[href])
+    let protocol = nf_text(mut vm,url,"protocol")
+    if protocol == "data:" { return nf_data(mut vm,href) }
+    if protocol == "blob:" {
+        let buffer = nd_load(mut vm,"buffer")
+        let blob = nd_invoke(mut vm,buffer,"resolveObjectURL",[href])
+        if !val_is_obj(blob) { vm_throw_type(mut vm,"fetch failed"); return SLOT_UNDEF }
+        let data = nf_bytes(mut vm,blob)
+        let body = nf_record(mut vm,"data",data)
+        let raw_type = nd_get(mut vm,blob,"type")
+        let fields = nf_record(mut vm,"content-type",raw_type)
+        let size = nf_text(mut vm,blob,"size")
+        nf_string(mut vm,fields,"content-length",size)
+        let headers = nf_new(mut vm,"Headers",[fields])
+        return nf_answer(mut vm,body,200.0,"OK",href,false,headers,SLOT_UNDEF)
+    }
+    if protocol != "http:" && protocol != "https:" { return nf_failed(mut vm,"unknown scheme") }
+    let net = nd_internal(mut vm,"canNet")
+    if !ops_truthy(vm,net) { vm_throw_type(mut vm,"HTTP requires --allow-net"); return SLOT_UNDEF }
+    let body = nf_consume(mut vm,req)
+    let promise = nf_async(mut vm,body)
+    nf_then(mut vm,promise,3828u64,req)
+}
+
+priv fn nf_request_head(mut vm: Vm, headers: Slot) -> str {
+    let .Some(entries) = bi_web_headers_entries(mut vm,headers,"forEach") else { return "" }
+    let head = ""
+    let order = bi_web_headers_order(entries)
+    for index in order {
+        let pair = entries[index.to_u64()]
+        if pair.key == "host" || pair.key == "content-length" || pair.key == "transfer-encoding" || pair.key == "connection" { continue }
+        head.push(pair.key)
+        head.push(": ")
+        head.push(pair.val)
+        head.push("\r\n")
+    }
+    if !bi_web_headers_has_name(entries,"user-agent") { head.push("user-agent: node\r\n") }
+    if !bi_web_headers_has_name(entries,"accept") { head.push("accept: */*\r\n") }
+    head
+}
+
+priv fn nf_reply_head(mut vm: Vm, raw: str) -> (f64,str,Slot) needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    let headers = nf_new(mut vm,"Headers",[])
+    let lines = bi_web_split(raw,10u8)
+    let first = bi_web_header_trim(lines[0u64])
+    let start = bi_web_find_byte(first,32u8,0u64)
+    if start < 0 { vm_throw_type(mut vm,"fetch failed"); return (0.0,"",headers) }
+    let at = start.to_u64()+1u64
+    let split = bi_web_find_byte(first,32u8,at)
+    let end = if split < 0 { first.len() } else { split.to_u64() }
+    let raw_code = nd_str(mut vm,first[at..end].clone())
+    let code = ops_to_number(mut vm,raw_code) ?? 0.0
+    let text = if split < 0 { "" } else { first[(end+1u64)..first.len()].clone() }
+    for i in 1u64..lines.len() {
+        let line = lines[i]
+        let colon = bi_web_find_byte(line,58u8,0u64)
+        if colon <= 0 { continue }
+        let key = nd_str(mut vm,line[0u64..colon.to_u64()].clone())
+        let val = nd_str(mut vm,bi_web_header_trim(line[(colon.to_u64()+1u64)..line.len()].clone()))
+        let _ = nd_invoke(mut vm,headers,"append",[key,val])
+    }
+    (code,text,headers)
+}
+
+priv fn nf_set_hash(mut vm: Vm, url: Slot, hash: Slot) needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    let key = str_intern(mut vm.strs,"hash")
+    let _ = ops_set_prop(mut vm,url,key,false,hash)
+}
+
+/// WinHTTP automatic redirects are disabled. Recheck the scheme and remove
+/// credentials before sending the first byte to a new origin.
+priv fn nf_http(mut vm: Vm, req: Slot, body: Slot, callback: Slot) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    let method = nf_text(mut vm,req,"method")
+    let href = nd_get(mut vm,req,"url")
+    let url = nf_new(mut vm,"URL",[href])
+    let original = nd_get(mut vm,req,"headers")
+    let sent = nf_new(mut vm,"Headers",[original])
+    let mode = nf_text(mut vm,req,"redirect")
+    let payload = body
+    for hop in 0u64..21u64 {
+        let signal = nd_get(mut vm,req,"signal")
+        let _ = nd_invoke(mut vm,signal,"throwIfAborted",[])
+        if vm.has_exception || vm.has_fatal { return SLOT_UNDEF }
+        let head = nf_request_head(mut vm,sent)
+        let host = nd_get(mut vm,url,"hostname")
+        let protocol = nd_get(mut vm,url,"protocol")
+        let port = nd_get(mut vm,url,"port")
+        if !ops_truthy(vm,port) {
+            let tls = nd_text(mut vm,protocol) == "https:"
+            port = nd_str(mut vm,if tls { "443" } else { "80" })
+        }
+        let path = nf_text(mut vm,url,"pathname")
+        path.push(nf_text(mut vm,url,"search"))
+        let target = nd_str(mut vm,path)
+        let verb = nd_str(mut vm,method)
+        let raw = nd_str(mut vm,head)
+        let reply = nd_host(mut vm,"http",[host,protocol,port,verb,target,raw,payload])
+        if vm.has_exception {
+            let cause = nf_take_error(mut vm)
+            return nf_reject(mut vm,"fetch failed",cause)
+        }
+        let block = nf_text(mut vm,reply,"headers")
+        let (status,text,headers) = nf_reply_head(mut vm,block)
+        if vm.has_exception || vm.has_fatal { return SLOT_UNDEF }
+        let location = nd_str(mut vm,"location")
+        let next_href = nd_invoke(mut vm,headers,"get",[location])
+        if nf_redirect(status) && !val_is_nullish(next_href) && mode != "manual" {
+            if mode == "error" { return nf_failed(mut vm,"unexpected redirect") }
+            let next = nf_new(mut vm,"URL",[next_href,url])
+            let scheme = nf_text(mut vm,next,"protocol")
+            if scheme != "http:" && scheme != "https:" { return nf_failed(mut vm,"URL scheme must be a HTTP(S) scheme") }
+            let origin = nf_text(mut vm,url,"origin")
+            if nf_text(mut vm,next,"origin") != origin {
+                for k in ["authorization","cookie","proxy-authorization","host"] {
+                    let key = nd_str(mut vm,k)
+                    let _ = nd_invoke(mut vm,sent,"delete",[key])
+                }
+            }
+            if (status == 303.0 && method != "HEAD" && method != "GET") ||
+                ((status == 301.0 || status == 302.0) && method == "POST") {
+                method = "GET"
+                payload = nf_buffer(mut vm,"alloc",[val_num(0.0)])
+                for k in ["content-type","content-length","content-encoding","content-language","content-location"] {
+                    let key = nd_str(mut vm,k)
+                    let _ = nd_invoke(mut vm,sent,"delete",[key])
+                }
+            }
+            if !nf_flag(mut vm,next,"hash") {
+                let hash = nd_get(mut vm,url,"hash")
+                nf_set_hash(mut vm,next,hash)
+            }
+            url = next
+            continue
+        }
+        let empty = nd_str(mut vm,"")
+        nf_set_hash(mut vm,url,empty)
+        let final_url = nd_get(mut vm,url,"href")
+        let result = if method == "HEAD" || status == 204.0 || status == 304.0 { SLOT_NULL } else {
+            let bytes = nd_get(mut vm,reply,"body")
+            let buf = nf_buffer(mut vm,"from",[bytes])
+            nf_record(mut vm,"data",buf)
+        }
+        return nf_answer(mut vm,result,status,text,final_url,hop > 0,headers,callback)
+    }
+    nf_failed(mut vm,"redirect count exceeded")
+}

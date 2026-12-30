@@ -1,0 +1,199 @@
+namespace ps
+
+priv fn nmime_classes(mut vm: Vm, out: Slot) {
+    let cls = nd_ctor(mut vm,"MIMEType",2120u64,1u8)
+    let proto = nd_obj(mut vm)
+    bi_col_link(mut vm,val_as_id(cls),val_as_id(proto))
+    nd_set(mut vm,out,"MIMEType",cls)
+    let id = val_as_id(proto)
+    bi_core_getter(mut vm,id,"type",BI_GLOBAL_FN,2121i64,BI_GLOBAL_FN,2122i64)
+    bi_core_getter(mut vm,id,"subtype",BI_GLOBAL_FN,2123i64,BI_GLOBAL_FN,2124i64)
+    bi_core_getter(mut vm,id,"essence",BI_GLOBAL_FN,2125i64,0u32,0i64)
+    bi_core_getter(mut vm,id,"params",BI_GLOBAL_FN,2126i64,0u32,0i64)
+    bi_core_method(mut vm,id,"toString",BI_GLOBAL_FN,2127i64,0u8)
+    bi_core_method(mut vm,id,"toJSON",BI_GLOBAL_FN,2127i64,0u8)
+    let params = nd_ctor(mut vm,"MIMEParams",2130u64,0u8)
+    let p = nd_obj(mut vm)
+    bi_col_link(mut vm,val_as_id(params),val_as_id(p))
+    nd_set(mut vm,out,"MIMEParams",params)
+    let pid = val_as_id(p)
+    bi_core_method(mut vm,pid,"delete",BI_GLOBAL_FN,2131i64,1u8)
+    bi_core_method(mut vm,pid,"get",BI_GLOBAL_FN,2132i64,1u8)
+    bi_core_method(mut vm,pid,"has",BI_GLOBAL_FN,2133i64,1u8)
+    bi_core_method(mut vm,pid,"set",BI_GLOBAL_FN,2134i64,2u8)
+    bi_core_method(mut vm,pid,"entries",BI_GLOBAL_FN,2135i64,0u8)
+    bi_core_method(mut vm,pid,"keys",BI_GLOBAL_FN,2136i64,0u8)
+    bi_core_method(mut vm,pid,"values",BI_GLOBAL_FN,2137i64,0u8)
+    bi_core_method(mut vm,pid,"toString",BI_GLOBAL_FN,2138i64,0u8)
+    bi_core_method(mut vm,pid,"toJSON",BI_GLOBAL_FN,2138i64,0u8)
+    let iter = nd_func(mut vm,"[Symbol.iterator]",2135u64,0u8)
+    obj_define_prop(mut vm.heap,pid,SYM_ITERATOR,true,iter,PROP_HIDDEN)
+}
+
+priv fn nmime_bad(mut vm: Vm, part: str, text: str, at: i64) -> Slot {
+    let msg = "The MIME syntax for a $part in \"$text\" is invalid"
+    if at >= 0 { msg.push(" at $at") }
+    nmime_error(mut vm,"ERR_INVALID_MIME_SYNTAX",msg)
+}
+
+priv fn nmime_invalid(text: str) -> i64 {
+    for i in 0u64..text.len() {
+        let c = text.byte(i)
+        if !bi_web_is_alpha(c) && !bi_web_is_digit(c) && bi_web_find_byte("!#\x24%&'*+-.^_`|~",c,0u64) < 0 { return i.to_i64() }
+    }
+    -1i64
+}
+priv fn nmime_part(mut vm: Vm, part: str, text: str) -> bool {
+    let at = nmime_invalid(text)
+    if at < 0 && text != "" { return true }
+    let _ = nmime_bad(mut vm,part,text,at)
+    false
+}
+
+priv fn nmime_params(mut vm: Vm) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    let params = nmime_instance(mut vm,"internal/mime","MIMEParams")
+    let map = bi_col_map_construct(mut vm,[],true)
+    nd_hide(mut vm,params,"!mimeMap",map)
+    params
+}
+priv fn nmime_store(mut vm: Vm, mp: u32, key: Slot, value: str) {
+    let idx = 0u64
+    let pos = 0i64
+    while idx < value.len() {
+        let b = value.byte(idx)
+        if (b < 32u8 && b != 9u8) || b == 127u8 || b > 195u8 {
+            let _ = nmime_bad(mut vm,"parameter value",value,pos)
+            return
+        }
+        idx += bi_web_utf8_width(b)
+        pos += 1i64
+    }
+    let v = nd_str(mut vm,value)
+    bi_col_omap_set_fast(mut vm,mp,key,v)
+}
+
+priv fn nmime_string(mut vm: Vm, mp: u32) -> Slot {
+    let out = std.text.with_capacity(32u64)
+    for entry in vm.heap.maps[mp.to_u64()].entries {
+        if !entry.alive { continue }
+        if !val_is_str(entry.key) || !val_is_str(entry.val) { continue }
+        let key = str_get_utf8(vm.strs,val_as_id(entry.key))
+        let value = str_get_utf8(vm.strs,val_as_id(entry.val))
+        if out != "" { out.push(";") }
+        out.push(key)
+        out.push("=")
+        if value != "" && nmime_invalid(value) < 0 { out.push(value) }
+        else {
+            out.push("\"")
+            let escaped = std.text.replace(value,"\\","\\\\")
+            out.push(std.text.replace(escaped,"\"","\\\""))
+            out.push("\"")
+        }
+    }
+    nd_str(mut vm,out)
+}
+
+priv fn nmime_dispatch(mut vm: Vm, op: u64, obj: Slot, args: Vec<Slot>, ctor: bool) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    let a = bi_core_arg(args,0u64)
+    if op == 2120u64 || op == 2130u64 {
+        if !ctor { vm_throw_type(mut vm,"MIME constructors require new"); return SLOT_UNDEF }
+        if op == 2130u64 { return nmime_params(mut vm) }
+        let text = nd_text(mut vm,a)
+        return nmime_type(mut vm,std.text.trim(text))
+    }
+    if op < 2130u64 {
+        let params = nd_get(mut vm,obj,"!mimeParams")
+        if !val_is_obj(params) { vm_throw_type(mut vm,"Invalid MIMEType receiver"); return SLOT_UNDEF }
+        if op == 2126u64 { return params }
+        if op == 2121u64 || op == 2123u64 { return nd_get(mut vm,obj,if op == 2121u64 { "!mimeType" } else { "!mimeSub" }) }
+        if op == 2122u64 || op == 2124u64 {
+            let text = nd_text(mut vm,a)
+            let main = op == 2122u64
+            if !nmime_part(mut vm,if main { "type" } else { "subtype" },text) { return SLOT_UNDEF }
+            let v = nd_str(mut vm,bi_web_lower_ascii(text))
+            nd_hide(mut vm,obj,if main { "!mimeType" } else { "!mimeSub" },v)
+            return SLOT_UNDEF
+        }
+        let main = nmime_field(mut vm,obj,"!mimeType")
+        let sub = nmime_field(mut vm,obj,"!mimeSub")
+        let out = "$main/$sub"
+        if op == 2127u64 {
+            let suffix = nd_invoke(mut vm,params,"toString",[])
+            let s = nd_text(mut vm,suffix)
+            if s != "" { out.push(";"); out.push(s) }
+        }
+        return nd_str(mut vm,out)
+    }
+    let map = nd_get(mut vm,obj,"!mimeMap")
+    let .Some(mp) = bi_col_map_payload(map,vm) else { vm_throw_type(mut vm,"Invalid MIMEParams receiver"); return SLOT_UNDEF }
+    if op == 2138u64 { return nmime_string(mut vm,mp) }
+    if op >= 2135u64 {
+        let name = if op == 2135u64 { "entries" } else if op == 2136u64 { "keys" } else { "values" }
+        return nd_invoke(mut vm,map,name,[])
+    }
+    let text = nd_text(mut vm,a)
+    let key = nd_str(mut vm,text)
+    if op == 2131u64 { let _ = bi_col_omap_delete_fast(mut vm,mp,key); return SLOT_UNDEF }
+    if op == 2132u64 { return bi_col_omap_get_fast(vm,mp,key) ?? SLOT_NULL }
+    if op == 2133u64 { return val_bool(bi_col_omap_has_fast(vm,mp,key)) }
+    if nmime_part(mut vm,"parameter name",text) {
+        let value = nd_text(mut vm,bi_core_arg(args,1u64))
+        if !vm.has_exception { nmime_store(mut vm,mp,key,value) }
+    }
+    SLOT_UNDEF
+}
+
+priv fn nmime_ws(c: u8) -> bool { c == 32u8 || c == 9u8 || c == 10u8 || c == 13u8 }
+
+// A quoted value may include semicolons and escaped quotes. The first occurrence wins.
+priv fn nmime_parse_params(mut vm: Vm, mp: u32, text: str, start: u64) {
+    let i = start
+    while i < text.len() {
+        if text.byte(i) != 59u8 { i += 1u64; continue }
+        i += 1u64
+        while i < text.len() && nmime_ws(text.byte(i)) { i += 1u64 }
+        let from = i
+        while i < text.len() && text.byte(i) != 61u8 && text.byte(i) != 59u8 && !nmime_ws(text.byte(i)) { i += 1u64 }
+        let name = bi_web_lower_ascii(text[from..i].clone())
+        while i < text.len() && nmime_ws(text.byte(i)) { i += 1u64 }
+        if i >= text.len() || text.byte(i) != 61u8 { continue }
+        i += 1u64
+        let value = ""
+        if i < text.len() && text.byte(i) == 34u8 {
+            i += 1u64
+            while i < text.len() {
+                if text.byte(i) == 34u8 { i += 1u64; break }
+                if text.byte(i) == 92u8 && i+1u64 < text.len() { i += 1u64 }
+                i = bi_re_copy_scalar(text,i,mut value)
+            }
+        } else {
+            let at = i
+            while i < text.len() && text.byte(i) != 59u8 { i += 1u64 }
+            value = std.text.trim(text[at..i].clone())
+            if value == "" { continue }
+        }
+        if name == "" || nmime_invalid(name) >= 0 { continue }
+        let key = nd_str(mut vm,name)
+        if !bi_col_omap_has_fast(vm,mp,key) { nmime_store(mut vm,mp,key,value) }
+        if vm.has_exception { return }
+    }
+}
+priv fn nmime_type(mut vm: Vm, text: str) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    let semi = nmime_prefix(text,";")
+    let head = std.text.trim(text[0u64..semi].clone())
+    let slash = nmime_prefix(head,"/")
+    if slash == head.len() { return nmime_bad(mut vm,"type",text,-1i64) }
+    let main = head[0u64..slash].clone()
+    let sub = head[(slash+1u64)..head.len()].clone()
+    if !nmime_part(mut vm,"type",main) || !nmime_part(mut vm,"subtype",sub) { return SLOT_UNDEF }
+    let obj = nmime_instance(mut vm,"internal/mime","MIMEType")
+    let params = nmime_params(mut vm)
+    let ty = nd_str(mut vm,bi_web_lower_ascii(main))
+    let sy = nd_str(mut vm,bi_web_lower_ascii(sub))
+    nd_hide(mut vm,obj,"!mimeType",ty)
+    nd_hide(mut vm,obj,"!mimeSub",sy)
+    nd_hide(mut vm,obj,"!mimeParams",params)
+    let map = nd_get(mut vm,params,"!mimeMap")
+    if bi_col_map_payload(map,vm) is .Some(mp) { nmime_parse_params(mut vm,mp,text,semi) }
+    obj
+}

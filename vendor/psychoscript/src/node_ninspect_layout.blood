@@ -1,0 +1,132 @@
+namespace ps
+
+priv fn ni_width(text: str, colors: bool) -> u64 {
+    let n = bi_str_utf8_u16_len(text)
+    if !colors { return n }
+    let i = 0u64
+    while i+3u64 < text.len() {
+        if text.byte(i) == 27 && text.byte(i+1u64) == 91 && bi_web_is_digit(text.byte(i+2u64)) {
+            let j = i+3u64
+            if bi_web_is_digit(text.byte(j)) { j += 1u64 }
+            if j < text.len() && text.byte(j) == 109 {
+                n -= j+1u64-i
+                i = j
+            }
+        }
+        i += 1u64
+    }
+    n
+}
+
+priv fn ni_columns(mut vm: Vm, ctx: NiContext, out: Vec<str>, v: Slot) -> Option<Vec<str>> needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    let count = out.len()
+    if ctx.max_array < count { count -= 1u64 }
+    let total = 0u64
+    let max = 0u64
+    let lens: Vec<u64> = []
+    for i in 0u64..count {
+        let n = ni_width(out[i],ctx.colors)
+        lens.push(n)
+        total += n+2u64
+        if n > max { max = n }
+    }
+    let wide = max+2u64
+    if wide*3u64+ctx.indent >= ctx.width || (total <= wide*5u64 && max > 6) { return .None }
+    let bias = (wide.to_f64()-total.to_f64()/out.len().to_f64()).sqrt()
+    let room: f64 = wide.to_f64()-3.0-bias
+    if room < 1.0 { room = 1.0 }
+    let cols = ((2.5*room*count.to_f64()).sqrt()/room+0.5).to_u64()
+    let fit = (ctx.width-ctx.indent)/wide
+    if fit < cols { cols = fit }
+    if cols > 15 { cols = 15u64 }
+    if val_as_num(ctx.compact)*4.0 < cols.to_f64() { cols = (val_as_num(ctx.compact)*4.0).to_u64() }
+    if cols <= 1 { return .None }
+    let widths: Vec<u64> = []
+    for i in 0u64..cols {
+        let w = 0u64
+        let j = i
+        while j < count {
+            if lens[j] > w { w = lens[j] }
+            j += cols
+        }
+        widths.push(w)
+    }
+    let left = false
+    if val_is_obj(v) {
+        for i in 0u64..out.len() {
+            let el = nd_get(mut vm,v,"$i")
+            if !val_is_num(el) && !val_is_big(el) { left = true; break }
+        }
+    }
+    let lines: Vec<str> = []
+    let i = 0u64
+    while i < count {
+        let end = if i+cols < count { i+cols } else { count }
+        let line = ""
+        for j in i..end {
+            let pad = ni_spaces(widths[j-i]-lens[j])
+            if !left { line.push(pad) }
+            line.push(out[j])
+            if j+1u64 < end {
+                line.push(", ")
+                if left { line.push(pad) }
+            }
+        }
+        lines.push(move line)
+        i += cols
+    }
+    if count < out.len() { lines.push(out[count].clone()) }
+    .Some(move lines)
+}
+
+priv fn ni_reduce(mut vm: Vm, ctx: NiContext, out: Vec<str>, base: str, open: str, close: str, array: bool, level: u64, v: Slot) -> str needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    let tight = ctx.compact.raw == SLOT_TRUE.raw
+    let numbered = val_is_num(ctx.compact) && val_as_num(ctx.compact) >= 1.0
+    let grouped: Vec<str> = []
+    if numbered && array && out.len() > 6 {
+        if ni_columns(mut vm,ctx,out,v) is .Some(lines) { grouped = move lines }
+    }
+    let fits = tight || (numbered && ctx.current.to_f64()-level.to_f64() < val_as_num(ctx.compact) && grouped.len() == 0)
+    if fits {
+        let n = out.len()*2u64+ctx.indent+ni_width(open,false)+ni_width(base,false)
+        if !tight { n += 10u64 }
+        if n+out.len() > ctx.width || base.contains("\n") { fits = false }
+        if fits {
+            for s in out {
+                n += ni_width(s,ctx.colors)
+                if n > ctx.width || s.contains("\n") { fits = false; break }
+            }
+        }
+    }
+    let result = ""
+    if base.len() > 0 { result.push(base); result.push(" ") }
+    result.push(open)
+    let pad = "\n${ni_spaces(ctx.indent)}"
+    if fits || (tight && base.len() == 0 && open.len() == 1) { result.push(" ") }
+    else { result.push(pad); result.push("  ") }
+    let sep = if fits { ", " } else { ",$pad  " }
+    let count = if grouped.len() == 0 { out.len() } else { grouped.len() }
+    for i in 0u64..count {
+        if i != 0 { result.push(sep) }
+        if grouped.len() == 0 { result.push(out[i]) } else { result.push(grouped[i]) }
+    }
+    if fits || tight { result.push(" ") } else { result.push(pad) }
+    result.push(close)
+    result
+}
+
+priv fn ni_sort(mut vm: Vm, sorted: Slot, mut out: Vec<str>, start: u64) needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    let id = bi_core_new_array(mut vm)
+    let arr = nd_root(mut vm,val_obj(id))
+    for i in start..out.len() {
+        let text = nd_str(mut vm,out[i])
+        bi_core_array_push(mut vm,id,text)
+    }
+    let by = if sorted.raw == SLOT_TRUE.raw { SLOT_UNDEF } else { sorted }
+    let _ = nd_invoke(mut vm,arr,"sort",[by])
+    if vm.has_exception || vm.has_fatal { return }
+    for i in start..out.len() {
+        let s = bi_core_array_get(vm,id,i-start)
+        out[i] = nd_text(mut vm,s)
+    }
+}

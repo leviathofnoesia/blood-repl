@@ -1,0 +1,200 @@
+namespace blood_repl
+
+// Sockets, pipes, watchers and child processes of a session, driven by the libuv loop.
+// Loop callbacks append records to a queue. The session takes them with `loop.take`.
+
+// One table per process: queue head and tail, slot count, next slot, then the slots.
+priv const G_HOST: u64 = 264u64
+priv const T_HEAD: u64 = 0u64
+priv const T_TAIL: u64 = 8u64
+priv const T_LIVE: u64 = 16u64
+priv const T_SLOTS: u64 = 32u64
+priv const SLOTS: u64 = 8192u64
+
+// The block before a handle: id, kind, read buffer, closing flag.
+priv const H_ID: u64 = 0u64
+priv const H_KIND: u64 = 8u64
+priv const H_BUFFER: u64 = 16u64
+priv const H_CLOSING: u64 = 24u64
+priv const H_HANDLE: u64 = 32u64
+
+priv const KIND_TCP: u32 = 1u32
+priv const KIND_PIPE: u32 = 2u32
+priv const KIND_UDP: u32 = 3u32
+priv const KIND_WATCH: u32 = 4u32
+priv const KIND_PROCESS: u32 = 5u32
+priv const KIND_IPC: u32 = 6u32
+priv const KIND_SIGNAL: u32 = 7u32
+
+// The block before a request: tag, owner id, data, one buffer descriptor.
+priv const Q_TAG: u64 = 0u64
+priv const Q_OWNER: u64 = 8u64
+priv const Q_DATA: u64 = 16u64
+priv const Q_BUFFER: u64 = 24u64
+priv const Q_REQUEST: u64 = 48u64
+
+// A queued event: next, owner id, type, status, data, size, number, text.
+priv const EVENT_SIZE: u64 = 64u64
+
+priv fn host_table() -> u64 needs { std.Unsafe, Win } {
+    let g = process_state() + G_HOST
+    if load64(g) == 0 { store64(g,alloc(T_SLOTS + SLOTS * 8u64)) }
+    load64(g)
+}
+priv fn host_event(owner: u64, kind: u64, status: i64, data: u64, size: u64, number: i64, text: u64) needs { std.Unsafe, Win } {
+    let t = load64(process_state() + G_HOST)
+    if t == 0 { return }
+    let e = alloc(EVENT_SIZE)
+    store64(e + 8u64,owner)
+    store64(e + 16u64,kind)
+    storel(e + 24u64,status)
+    if size > 0 {
+        let copy = alloc(size)
+        let _ = Win.copy(copy,data,size)
+        store64(e + 32u64,copy)
+    }
+    store64(e + 40u64,size)
+    storel(e + 48u64,number)
+    store64(e + 56u64,text)
+    if load64(t + T_TAIL) == 0 { store64(t + T_HEAD,e) } else { store64(load64(t + T_TAIL),e) }
+    store64(t + T_TAIL,e)
+}
+priv fn free_event(e: u64) needs { std.Unsafe, Win } {
+    free_mem(load64(e + 32u64))
+    free_mem(load64(e + 56u64))
+    free_mem(e)
+}
+/// Finds the block of a live handle.
+priv fn host_block(id: u64) -> u64 needs { std.Unsafe, Win } {
+    let t = load64(process_state() + G_HOST)
+    if t == 0 || id == 0 { return 0 }
+    let b = load64(t + T_SLOTS + (id % SLOTS) * 8u64)
+    if b != 0 && load64(b + H_ID) == id && load64(b + H_CLOSING) == 0 { b } else { 0 }
+}
+priv fn new_block(kind: u32) -> u64 needs { std.Unsafe, Win } {
+    let t = host_table()
+    for i in 1u64..SLOTS {
+        let at = t + T_SLOTS + i * 8u64
+        if load64(at) != 0 { continue }
+        let b = alloc(H_HANDLE + 640u64)
+        store64(t + T_LIVE,load64(t + T_LIVE) + 1u64)
+        store64(b + H_ID,load64(t + T_LIVE) * SLOTS + i)
+        store64(b + H_KIND,kind.to_u64())
+        store64(b + H_HANDLE,b)
+        store64(at,b)
+        return b
+    }
+    0
+}
+priv fn drop_block(b: u64) needs { std.Unsafe, Win } {
+    let t = load64(process_state() + G_HOST)
+    if t != 0 { store64(t + T_SLOTS + (load64(b + H_ID) % SLOTS) * 8u64,0u64) }
+    free_mem(load64(b + H_BUFFER))
+    free_mem(b)
+}
+priv fn new_request(tag: u64, owner: u64, data: [u8]) -> u64 needs { std.Unsafe, Win } {
+    let q = alloc(Q_REQUEST + 1400u64)
+    store64(q + Q_TAG,tag)
+    store64(q + Q_OWNER,owner)
+    if data.len() > 0 {
+        let copy = alloc(data.len())
+        let _ = Win.copy_in(copy,data,data.len())
+        store64(q + Q_DATA,copy)
+        store32(q + Q_BUFFER,data.len().to_u32())
+        store64(q + Q_BUFFER + 8u64,copy)
+    }
+    store64(q + Q_REQUEST,q)
+    q
+}
+priv fn free_host_request(q: u64) needs { std.Unsafe, Win } {
+    free_mem(load64(q + Q_DATA))
+    free_mem(q)
+}
+priv fn finished(req: u64, kind: u64, status: i32) needs { std.Unsafe, Win } {
+    let q = load64(req)
+    host_event(load64(q + Q_OWNER),kind,status.to_i64(),0u64,0u64,load64(q + Q_TAG).to_i64(),0u64)
+    free_host_request(q)
+}
+
+// Loop callbacks. libuv calls them by address with its documented arguments.
+@export("br_on_alloc") pub fn br_on_alloc(h: u64, _size: u64, out: u64) { provide { std.Unsafe } { provide { Win } {
+    let b = load64(h)
+    if load64(b + H_BUFFER) == 0 { store64(b + H_BUFFER,alloc(65536u64)) }
+    store32(out,65536u32)
+    store64(out + 8u64,load64(b + H_BUFFER))
+} } }
+@export("br_on_read") pub fn br_on_read(h: u64, count: i64, buffer: u64) { provide { std.Unsafe } { provide { Win } {
+    if count == 0 { return }
+    host_event(load64(load64(h) + H_ID),1u64,count,load64(buffer + 8u64),if count > 0 { count.to_u64() } else { 0u64 },0i64,0u64)
+} } }
+@export("br_on_connect") pub fn br_on_connect(req: u64, status: i32) { provide { std.Unsafe } { provide { Win } { finished(req,2u64,status) } } }
+@export("br_on_connection") pub fn br_on_connection(h: u64, status: i32) { provide { std.Unsafe } { provide { Win } {
+    host_event(load64(load64(h) + H_ID),3u64,status.to_i64(),0u64,0u64,0i64,0u64)
+} } }
+@export("br_on_write") pub fn br_on_write(req: u64, status: i32) { provide { std.Unsafe } { provide { Win } { finished(req,4u64,status) } } }
+@export("br_on_shutdown") pub fn br_on_shutdown(req: u64, status: i32) { provide { std.Unsafe } { provide { Win } { finished(req,5u64,status) } } }
+@export("br_on_closed") pub fn br_on_closed(h: u64) { provide { std.Unsafe } { provide { Win } {
+    let b = load64(h)
+    host_event(load64(b + H_ID),6u64,0i64,0u64,0u64,0i64,0u64)
+    drop_block(b)
+} } }
+@export("br_on_receive") pub fn br_on_receive(h: u64, count: i64, buffer: u64, from: u64, _flags: u32) { provide { std.Unsafe } { provide { Win, Own } {
+    if from == 0 && count == 0 { return }
+    let where = if from == 0 { 0u64 } else { address_copy(from) }
+    host_event(load64(load64(h) + H_ID),7u64,count,load64(buffer + 8u64),if count > 0 { count.to_u64() } else { 0u64 },0i64,where)
+} } }
+@export("br_on_sent") pub fn br_on_sent(req: u64, status: i32) { provide { std.Unsafe } { provide { Win } { finished(req,8u64,status) } } }
+@export("br_on_change") pub fn br_on_change(h: u64, name: u64, events: i32, status: i32) { provide { std.Unsafe } { provide { Win } {
+    let text = if name == 0 { 0u64 } else { c_copy(std.bytes.of_str(c_text(name))) }
+    host_event(load64(load64(h) + H_ID),9u64,status.to_i64(),0u64,0u64,events.to_i64(),text)
+} } }
+@export("br_on_exit") pub fn br_on_exit(h: u64, code: i64, signal: i32) { provide { std.Unsafe } { provide { Win } {
+    host_event(load64(load64(h) + H_ID),10u64,code,0u64,0u64,signal.to_i64(),0u64)
+} } }
+@export("br_on_lookup") pub fn br_on_lookup(req: u64, status: i32, found: u64) { provide { std.Unsafe } { provide { Win, Own } {
+    let q = load64(req)
+    let list = ""
+    let a = found
+    while a != 0 {
+        if load64(a + 32u64) != 0 { list.push(address_text(load64(a + 32u64)))
+        list.push("\n") }
+        a = load64(a + 40u64)
+    }
+    if found != 0 { Own.release(own_proc(c"uv_freeaddrinfo"),found) }
+    host_event(0u64,11u64,status.to_i64(),0u64,0u64,load64(q + Q_TAG).to_i64(),c_copy(std.bytes.of_str(list)))
+    free_host_request(q)
+} } }
+@export("br_on_reverse") pub fn br_on_reverse(req: u64, status: i32, name: u64, service: u64) { provide { std.Unsafe } { provide { Win } {
+    let q = load64(req)
+    let text = if status == 0 { "${c_text(name)}\n${c_text(service)}" } else { "" }
+    host_event(0u64,12u64,status.to_i64(),0u64,0u64,load64(q + Q_TAG).to_i64(),c_copy(std.bytes.of_str(text)))
+    free_host_request(q)
+} } }
+@export("br_on_signal") pub fn br_on_signal(h: u64, signal: i32) { provide { std.Unsafe } { provide { Win } {
+    host_event(load64(load64(h) + H_ID),13u64,signal.to_i64(),0u64,0u64,0i64,0u64)
+} } }
+
+/// "family port address" of a socket address.
+priv fn address_text(a: u64) -> str needs { std.Unsafe, Win, Own } {
+    let family = load32(a) & 0xffffu32
+    let port = load8(a + 2u64).to_u32() * 256u32 + load8(a + 3u64).to_u32()
+    let out = alloc(80u64)
+    let v6 = family == 23u32
+    let _ = Own.ntop(own_proc(c"uv_inet_ntop"),if v6 { 23i32 } else { 2i32 },a + if v6 { 8u64 } else { 4u64 },out,80u64)
+    let text = "${if v6 { "6" } else { "4" }} $port ${c_text(out)}"
+    free_mem(out)
+    text
+}
+priv fn address_copy(a: u64) -> u64 needs { std.Unsafe, Win, Own } { c_copy(std.bytes.of_str(address_text(a))) }
+
+/// Drops every record and handle. The loop has already closed the handles.
+priv fn close_host() needs { std.Unsafe, Win } {
+    let t = load64(process_state() + G_HOST)
+    if t == 0 { return }
+    while load64(t + T_HEAD) != 0 {
+        let e = load64(t + T_HEAD)
+        store64(t + T_HEAD,load64(e))
+        free_event(e)
+    }
+    store64(t + T_TAIL,0u64)
+}

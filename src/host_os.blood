@@ -1,0 +1,178 @@
+namespace blood_repl
+
+// System and process information for `os` and `process`. The values come from the libuv exports.
+
+priv shareable extern service Own {
+    @indirect fn call(fp: u64, a: u64, b: u64, c: u64, d: u64) -> i32
+    @indirect fn teardown(fp: u64, env: u64, info: u64) -> u64
+    @indirect fn wide(fp: u64) -> u64
+    @indirect fn seconds(fp: u64, out: u64) -> i32
+    @indirect fn ntop(fp: u64, family: i32, from: u64, out: u64, size: u64) -> i32
+    @indirect fn release(fp: u64, list: u64)
+    @indirect fn close(fp: u64, handle: u64, callback: u64)
+    @indirect fn address(fp: u64, text: u64, port: i32, out: u64) -> i32
+    @indirect fn flags(fp: u64, a: u64, b: u64, flags: u32) -> i32
+    @indirect fn flagged(fp: u64, a: u64, b: u64, c: u64, flags: u32) -> i32
+    @indirect fn signal(fp: u64, handle: u64, callback: u64, signal: i32) -> i32
+    @indirect fn kill(fp: u64, handle: u64, signal: i32) -> i32
+    @indirect fn listen(fp: u64, handle: u64, backlog: i32, callback: u64) -> i32
+    @indirect fn write(fp: u64, req: u64, handle: u64, buffers: u64, count: u32, callback: u64) -> i32
+    @indirect fn send(fp: u64, req: u64, handle: u64, buffers: u64, count: u32, to: u64, callback: u64) -> i32
+    @indirect fn named(fp: u64, req: u64, handle: u64, name: u64, size: u64, flags: u32, callback: u64) -> i32
+    @indirect fn group(fp: u64, handle: u64, group: u64, near: u64, action: i32) -> i32
+    @indirect fn source(fp: u64, handle: u64, group: u64, near: u64, from: u64, action: i32) -> i32
+    @indirect fn lookup(fp: u64, l: u64, req: u64, callback: u64, node: u64, service: u64, hints: u64) -> i32
+    @indirect fn reverse(fp: u64, l: u64, req: u64, callback: u64, address: u64, flags: i32) -> i32
+}
+
+/// Calls a libuv function that reports a status.
+priv fn uv(name: std.ffi.CStr, a: u64, b: u64, c: u64) -> i32 needs { Win, Own } { Own.call(own_proc(name),a,b,c,0u64) }
+/// Reads a libuv string of the (buffer, size) kind.
+priv fn uv_text(name: std.ffi.CStr) -> str needs { std.Unsafe, Win, Own } {
+    let p = alloc(65544u64)
+    store64(p,65536u64)
+    let out = if uv(name,p + 8u64,p,0u64) == 0 { c_text(p + 8u64) } else { "" }
+    free_mem(p)
+    out
+}
+priv fn number_list(from: u64, count: u64) -> Vec<ps.Value> needs { std.Unsafe } {
+    let out: Vec<ps.Value> = []
+    for i in 0u64..count { out.push(num(load64(from + i * 8u64).to_f64())) }
+    out
+}
+priv fn num(v: f64) -> ps.Value { .Number { value: v } }
+priv fn array_return(move items: Vec<ps.Value>) -> ps.Return { .Value { value: .Array { items: items } } }
+priv fn status_return(status: i32) -> ps.Return { if status < 0 { status_fault(status) } else { number_return(status.to_f64()) } }
+
+priv fn host_os(name: str, args: Vec<ps.Value>, grants: Grants) -> ps.Return needs { std.Unsafe, Win, Own } {
+    if name == "os.static" {
+        let p = alloc(1024u64)
+        let _ = uv(c"uv_os_uname",p,0u64,0u64)
+        let items: Vec<ps.Value> = [string_value(uv_text(c"uv_os_gethostname")),string_value(c_text(p + 256u64)),string_value(c_text(p + 512u64)),
+            string_value(user_name()),string_value(home_dir()),string_value(uv_text(c"uv_os_tmpdir")),
+            num(uv(c"uv_available_parallelism",0u64,0u64,0u64).to_f64())]
+        free_mem(p)
+        return array_return(items)
+    }
+    if name == "os.memory" {
+        let p = alloc(8u64)
+        let _ = uv(c"uv_resident_set_memory",p,0u64,0u64)
+        let items: Vec<ps.Value> = [num(Own.wide(own_proc(c"uv_get_total_memory")).to_f64()),num(Own.wide(own_proc(c"uv_get_free_memory")).to_f64()),
+            num(Own.wide(own_proc(c"uv_get_available_memory")).to_f64()),num(load64(p).to_f64()),
+            num(Own.wide(own_proc(c"uv_get_constrained_memory")).to_f64())]
+        free_mem(p)
+        return array_return(items)
+    }
+    if name == "os.uptime" {
+        let p = alloc(8u64)
+        let _ = Own.seconds(own_proc(c"uv_uptime"),p)
+        let value = loadf(p)
+        free_mem(p)
+        return number_return(value)
+    }
+    if name == "os.usage" {
+        let p = alloc(144u64)
+        let status = usage(p,number_arg(args,0) != 0.0)
+        let items: Vec<ps.Value> = []
+        for i in 0u64..4u64 { items.push(num(loadi(p + i * 4u64).to_f64())) }
+        items.append_move(number_list(p + 16u64,14u64))
+        free_mem(p)
+        return if status == 0 { array_return(items) } else { status_fault(status) }
+    }
+    if name == "os.cpus" { return processors() }
+    if name == "os.net" { return adapters() }
+    if name == "os.set_priority" && !grants.process { return fault("Setting priority requires --allow-process") }
+    if name == "os.priority" || name == "os.set_priority" {
+        let p = alloc(8u64)
+        let pid = number_arg(args,0).to_i32().to_i64().to_u64()
+        let status = if name == "os.priority" { uv(c"uv_os_getpriority",pid,p,0u64) } else { uv(c"uv_os_setpriority",pid,number_arg(args,1).to_i32().to_i64().to_u64(),0u64) }
+        let value = loadi(p)
+        free_mem(p)
+        return if status < 0 { status_fault(status) } else { number_return(value.to_f64()) }
+    }
+    if name == "os.process" {
+        return array_return([num(uv(c"uv_os_getpid",0u64,0u64,0u64).to_f64()),num(uv(c"uv_os_getppid",0u64,0u64,0u64).to_f64()),
+            string_value(exe_path()),string_value(uv_text(c"uv_get_process_title"))])
+    }
+    if !grants.process { return fault("Reading the environment and controlling processes require --allow-process") }
+    if name == "os.env" { return environment() }
+    let text = c_copy(std.bytes.of_str(arg_text(args,0)))
+    let other = c_copy(std.bytes.of_str(arg_text(args,1)))
+    let status = if name == "os.setenv" { uv(c"uv_os_setenv",text,other,0u64) }
+        else if name == "os.unsetenv" { uv(c"uv_os_unsetenv",text,0u64,0u64) }
+        else if name == "os.chdir" { uv(c"uv_chdir",text,0u64,0u64) }
+        else if name == "os.title" { uv(c"uv_set_process_title",text,0u64,0u64) }
+        else if name == "os.kill" { uv(c"uv_kill",number_arg(args,0).to_i32().to_i64().to_u64(),number_arg(args,1).to_i32().to_i64().to_u64(),0u64) }
+        else { -4054i32 }
+    free_mem(text)
+    free_mem(other)
+    if name == "os.chdir" && status == 0 { return .Value { value: string_value(current_dir()) } }
+    status_return(status)
+}
+/// Model, speed and five times for each processor.
+priv fn processors() -> ps.Return needs { std.Unsafe, Win, Own } {
+    let p = alloc(16u64)
+    let status = uv(c"uv_cpu_info",p,p + 8u64,0u64)
+    let items: Vec<ps.Value> = []
+    if status == 0 {
+        for i in 0u64..loadi(p + 8u64).to_u64() {
+            let one = load64(p) + i * 56u64
+            items.push(string_value(c_text(load64(one))))
+            items.push(num(loadi(one + 8u64).to_f64()))
+            items.append_move(number_list(one + 16u64,5u64))
+        }
+        let _ = uv(c"uv_free_cpu_info",load64(p),load64(p + 8u64),0u64)
+    }
+    free_mem(p)
+    if status != 0 { return status_fault(status) }
+    array_return(items)
+}
+/// Name, address, netmask, family, hardware address, internal flag and scope for each interface.
+priv fn adapters() -> ps.Return needs { std.Unsafe, Win, Own } {
+    let p = alloc(272u64)
+    let status = uv(c"uv_interface_addresses",p,p + 8u64,0u64)
+    let items: Vec<ps.Value> = []
+    if status == 0 {
+        for i in 0u64..loadi(p + 8u64).to_u64() {
+            let one = load64(p) + i * 80u64
+            let six = load16(one + 20u64) == 23
+            items.push(string_value(c_text(load64(one))))
+            for at in [one + 20u64,one + 48u64] {
+                store8(p + 16u64,0u8)
+                let _ = uv(if six { c"uv_ip6_name" } else { c"uv_ip4_name" },at,p + 16u64,256u64)
+                items.push(string_value(c_text(p + 16u64)))
+            }
+            items.push(num(if six { 6.0 } else { 4.0 }))
+            let mac = ""
+            for b in 0u64..6u64 {
+                let v = load8(one + 8u64 + b).to_u64()
+                if b > 0 { mac.push(":") }
+                mac.push(hex_digit(v >> 4u64))
+                mac.push(hex_digit(v & 15u64))
+            }
+            items.push(string_value(mac))
+            items.push(.Bool { value: loadi(one + 16u64) != 0 })
+            items.push(num(if six { load32(one + 44u64).to_f64() } else { 0.0 }))
+        }
+        let _ = uv(c"uv_free_interface_addresses",load64(p),load64(p + 8u64),0u64)
+    }
+    free_mem(p)
+    if status != 0 { return status_fault(status) }
+    array_return(items)
+}
+priv fn hex_digit(v: u64) -> str { "0123456789abcdef"[v..v + 1u64].clone() }
+priv fn environment() -> ps.Return needs { std.Unsafe, Win, Own } {
+    let p = alloc(16u64)
+    let status = uv(c"uv_os_environ",p,p + 8u64,0u64)
+    let items: Vec<ps.Value> = []
+    if status == 0 {
+        for i in 0u64..loadi(p + 8u64).to_u64() {
+            items.push(string_value(c_text(load64(load64(p) + i * 16u64))))
+            items.push(string_value(c_text(load64(load64(p) + i * 16u64 + 8u64))))
+        }
+        let _ = uv(c"uv_os_free_environ",load64(p),load64(p + 8u64),0u64)
+    }
+    free_mem(p)
+    if status != 0 { return status_fault(status) }
+    array_return(items)
+}

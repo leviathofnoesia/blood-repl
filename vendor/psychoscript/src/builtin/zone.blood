@@ -1,0 +1,63 @@
+namespace ps
+
+/// A stretch of time with one UTC offset, as the host's time zone data gives it.
+priv struct ZoneSpan {
+    from: f64
+    until: f64
+    offset: f64
+    name: str
+}
+
+priv fn zone_number(v: ps.Value) -> f64 { if v is .Number { value } { value } else { 0.0 } }
+
+/// The index in `vm.zones` of the span that covers UTC time `t`.
+priv fn zone_at(mut vm: Vm, t: f64) -> u64 needs { ps.Host } {
+    for i in 0u64..vm.zones.len() {
+        if t >= vm.zones[i].from && t < vm.zones[i].until { return i }
+    }
+    if vm.zones.len() >= 256 { vm.zones = [] }
+    let args: Vec<ps.Value> = [.Str { value: "span", utf16: [] }, .Str { value: "en-US", utf16: [] }, .Number { value: t }]
+    let span = ZoneSpan { from: t, until: t + 1.0, offset: 0.0, name: "Coordinated Universal Time" }
+    if ps.Host.call("intl", args) is .Value { value: .Array { items } } && items.len() == 4 {
+        span.offset = zone_number(items[0])
+        span.from = zone_number(items[1])
+        span.until = zone_number(items[2])
+        if items[3] is .Str { value, .. } { span.name = value.clone() }
+    }
+    vm.zones.push(span)
+    vm.zones.len() - 1u64
+}
+
+/// UTC time `t` as a local time value.
+priv fn zone_local(mut vm: Vm, t: f64) -> f64 needs { ps.Host } {
+    if !std.f64.is_finite(t) { return t }
+    let i = zone_at(mut vm, t)
+    t + vm.zones[i].offset
+}
+
+/// Local time value `t` as UTC. A repeated hour means its first pass, and a skipped hour moves on.
+priv fn zone_utc(mut vm: Vm, t: f64) -> f64 needs { ps.Host } {
+    if !std.f64.is_finite(t) || t.abs() > 8640000086400000.0 { return std.f64.NAN }
+    let before = zone_at(mut vm, t - 86400000.0)
+    let a = vm.zones[before].offset
+    let after = zone_at(mut vm, t + 86400000.0)
+    let b = vm.zones[after].offset
+    if a == b { return t - a }
+    let i = zone_at(mut vm, t - a)
+    if vm.zones[i].offset == a { return t - a }
+    let j = zone_at(mut vm, t - b)
+    if vm.zones[j].offset == b { t - b } else { t - a }
+}
+
+/// ` GMT-0500 (Eastern Standard Time)` for UTC time `t`.
+priv fn zone_suffix(mut vm: Vm, t: f64) -> str needs { ps.Host } {
+    let i = zone_at(mut vm, t)
+    let minutes = (vm.zones[i].offset / 60000.0).to_i64()
+    let size = if minutes < 0 { -minutes } else { minutes }
+    let out = " GMT"
+    out.push(if minutes < 0 { "-" } else { "+" })
+    out.push_u64_pad_start((size / 60).to_u64(), 2u64, std.text.Char(48))
+    out.push_u64_pad_start((size % 60).to_u64(), 2u64, std.text.Char(48))
+    out.push(" (${vm.zones[i].name})")
+    out
+}

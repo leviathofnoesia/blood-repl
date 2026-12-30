@@ -1,0 +1,178 @@
+namespace ps
+
+priv fn nutil_list(mut vm: Vm, items: Vec<Slot>) -> Slot {
+    let arr = vm_args_array(mut vm,items,0u64)
+    nd_root(mut vm,arr)
+}
+
+priv fn nutil_len(vm: Vm, list: Slot) -> u64 {
+    if bi_arr_is_array(vm,list) { bi_core_array_len(vm,val_as_id(list)) } else { 0u64 }
+}
+
+priv fn nutil_item(vm: Vm, list: Slot, index: u64) -> Slot {
+    if bi_arr_is_array(vm,list) { bi_core_array_get(vm,val_as_id(list),index) } else { SLOT_UNDEF }
+}
+
+priv fn nutil_put(mut vm: Vm, target: Slot, key: str, text: str) {
+    let v = nd_str(mut vm,text)
+    nd_set(mut vm,target,key,v)
+}
+
+priv fn nutil_need(mut vm: Vm, kind: str, v: Slot, key: str) -> bool needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    let need = nd_internal(mut vm,"need")
+    let label = nd_str(mut vm,key)
+    let _ = nd_invoke(mut vm,need,kind,[v,label])
+    !vm.has_exception && !vm.has_fatal
+}
+
+priv fn nutil_bad(mut vm: Vm, kind: str, name: str, v: Slot, detail: str) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    let bad = nd_internal(mut vm,kind)
+    let key = nd_str(mut vm,name)
+    let why = nd_str(mut vm,detail)
+    let e = if kind == "badValue" {
+        nd_call(mut vm,bad,SLOT_UNDEF,[key,v,if detail == "" { SLOT_UNDEF } else { why }])
+    } else { nd_call(mut vm,bad,SLOT_UNDEF,[key,why,v]) }
+    vm_throw(mut vm,e)
+    SLOT_UNDEF
+}
+
+priv fn nutil_module(mut vm: Vm, name: str) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    if name == "internal/parse_args" { return nd_func(mut vm,"parseArgs",2929u64,0u8) }
+    let out = nd_obj(mut vm)
+    let inspect = nd_load(mut vm,"internal/inspect")
+    let types = nd_load(mut vm,"util/types")
+    let mime = nd_load(mut vm,"internal/mime")
+    let hidden = nd_obj(mut vm)
+    let methods = [
+        ("_errnoException",2900u64,3u8),("_exceptionWithHostPort",2901u64,5u8),("_extend",2902u64,2u8),
+        ("callbackify",2903u64,1u8),("convertProcessSignalToExitCode",2904u64,1u8),
+        ("debug",2905u64,2u8),("deprecate",2906u64,3u8),("styleText",2907u64,2u8),
+        ("getCallSites",2908u64,0u8),("getSystemErrorMap",2909u64,0u8),
+        ("getSystemErrorName",2910u64,1u8),("getSystemErrorMessage",2911u64,1u8),
+        ("inherits",2912u64,2u8),("isDeepStrictEqual",2913u64,3u8),("isPartialDeepStrictEqual",2914u64,2u8),
+        ("markPromiseAsHandled",2915u64,1u8),("promisify",2916u64,1u8),
+        ("stripVTControlCharacters",2917u64,1u8),("toUSVString",2918u64,1u8),
+        ("transferableAbortSignal",2919u64,1u8),("transferableAbortController",2920u64,0u8),
+        ("aborted",2921u64,2u8),("parseEnv",2922u64,1u8),("diff",2923u64,2u8),
+        ("debounce",2924u64,2u8),("throttle",2925u64,2u8),("setTraceSigInt",2926u64,0u8)
+    ]
+    for (key,op,arity) in methods {
+        let fn_name = if op == 2905 { "debuglog" } else { key.clone() }
+        let func = nd_closure(mut vm,fn_name,op,arity,hidden)
+        nd_set(mut vm,out,key,func)
+        if op == 2905 { nd_set(mut vm,out,"debuglog",func) }
+        if op == 2907 {
+            nd_set(mut vm,func,"force",SLOT_TRUE)
+            nd_set(mut vm,hidden,"styleText",func)
+            for field in ["format","formatWithOptions"] {
+                let value = nd_get(mut vm,inspect,field)
+                nd_set(mut vm,out,field,value)
+            }
+        }
+        if op == 2912 {
+            let inspector = nd_get(mut vm,inspect,"inspect")
+            nd_set(mut vm,out,"inspect",inspector)
+            let arr = nd_global(mut vm,"Array")
+            let array_test = nd_get(mut vm,arr,"isArray")
+            nd_set(mut vm,out,"isArray",array_test)
+        }
+        if op == 2916 {
+            let key_name = nd_str(mut vm,"nodejs.util.promisify.custom")
+            let custom = sym_call(mut vm,1i64,key_name)
+            let arg_name = nd_str(mut vm,"customPromisifyArgs")
+            let names = sym_call(mut vm,0i64,arg_name)
+            nd_set(mut vm,func,"custom",custom)
+            nd_set(mut vm,func,"args",names)
+            nd_set(mut vm,hidden,"promisify",func)
+            nd_set(mut vm,hidden,"custom",custom)
+        }
+        if op == 2921 { nd_set(mut vm,out,"types",types) }
+        if op == 2922 {
+            let parse = nd_load(mut vm,"internal/parse_args")
+            nd_set(mut vm,out,"parseArgs",parse)
+            for field in ["TextDecoder","TextEncoder"] {
+                let value = nd_global(mut vm,field)
+                nd_set(mut vm,out,field,value)
+            }
+            for field in ["MIMEType","MIMEParams"] {
+                let value = nd_get(mut vm,mime,field)
+                nd_set(mut vm,out,field,value)
+            }
+        }
+    }
+    out
+}
+
+priv fn nutil_call(mut vm: Vm, op: u64, receiver: Slot, args: Vec<Slot>, ctor: bool) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    let a = bi_core_arg(args,0u64)
+    let b = bi_core_arg(args,1u64)
+    let c = bi_core_arg(args,2u64)
+    let state = nd_env(vm)
+    if op == 2929 { return nutil_parse_args(mut vm,a) }
+    if op >= 2930 { return nutil_callback(mut vm,op,receiver,args,ctor,state) }
+    if op < 2902 || (op >= 2909 && op <= 2911) { return nutil_errno(mut vm,op,args,state) }
+    if op == 2902 {
+        if val_is_obj(b) && !ops_is_callable(vm,b) {
+            let object = nd_global(mut vm,"Object")
+            return nd_invoke(mut vm,object,"assign",[a,b])
+        }
+        return a
+    }
+    if op == 2903 || op == 2916 { return nutil_wrap(mut vm,a,state,op == 2916) }
+    if op == 2904 {
+        let constants = nd_load(mut vm,"internal/constants")
+        let signals = nd_get(mut vm,constants,"signals")
+        let name = nd_text(mut vm,a)
+        let num = nd_get(mut vm,signals,name)
+        if !val_is_num(num) || !ops_truthy(vm,num) { return nutil_bad(mut vm,"badValue","signal",a,"") }
+        return val_num(128.0 + val_as_num(num))
+    }
+    if op == 2905 { return nutil_debug(mut vm,a,b,state) }
+    if op == 2906 { return nutil_deprecate(mut vm,a,b,c,state) }
+    if op == 2907 { return nutil_style(mut vm,a,b,c,state) }
+    if op == 2908 { return nutil_sites(mut vm,a) }
+    if op == 2912 {
+        if !nutil_need(mut vm,"fn",a,"ctor") || !nutil_need(mut vm,"fn",b,"superCtor") { return SLOT_UNDEF }
+        let base = nd_get(mut vm,b,"prototype")
+        if val_is_undef(base) { return nutil_bad(mut vm,"badType","superCtor.prototype\" property",base,"of type object") }
+        nd_hide(mut vm,a,"super_",b)
+        let proto = nd_get(mut vm,a,"prototype")
+        let object = nd_global(mut vm,"Object")
+        let _ = nd_invoke(mut vm,object,"setPrototypeOf",[proto,base])
+    }
+    if op == 2913 || op == 2914 || op == 2923 {
+        let equal = nd_load(mut vm,"internal/equal")
+        if op == 2913 { return nd_invoke(mut vm,equal,"isDeepEqual",[a,b,SLOT_TRUE,c]) }
+        if op == 2914 { return nd_invoke(mut vm,equal,"isPartial",[a,b]) }
+        let pair: Vec<Slot> = []
+        for (item,label) in [(a,"actual"),(b,"expected")] {
+            if val_is_str(item) {
+                pair.push(nd_invoke(mut vm,item,"split",[val_str(ATOM_EMPTY)]))
+            } else if bi_arr_is_array(vm,item) { pair.push(item) }
+            else { return nutil_bad(mut vm,"badType",label,item,"of type string") }
+        }
+        if ops_strict_eq(vm,a,b) { return nutil_list(mut vm,[]) }
+        return nd_invoke(mut vm,equal,"diff",pair)
+    }
+    if op == 2915 {
+        let noop = nd_func(mut vm,"",2926u64,0u8)
+        let _ = prom_then_call(mut vm,a,[SLOT_UNDEF,noop],false)
+    }
+    if op == 2917 {
+        if !nutil_need(mut vm,"string",a,"str") { return SLOT_UNDEF }
+        let inspect = nd_load(mut vm,"internal/inspect")
+        return nd_invoke(mut vm,inspect,"strip",[a])
+    }
+    if op == 2918 {
+        return bi_str_m_to_well_formed(mut vm,a)
+    }
+    if op == 2919 { return a }
+    if op == 2920 {
+        let controller = nd_global(mut vm,"AbortController")
+        return nd_new(mut vm,controller,[])
+    }
+    if op == 2921 { return nutil_aborted(mut vm,a,b) }
+    if op == 2922 { return nutil_parse_env(mut vm,a) }
+    if op == 2924 || op == 2925 { return nutil_limit(mut vm,a,b,c,op == 2925) }
+    SLOT_UNDEF
+}

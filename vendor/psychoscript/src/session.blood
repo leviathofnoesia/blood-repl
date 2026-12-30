@@ -1,0 +1,24 @@
+namespace ps
+
+priv fn install_repl(mut vm: Vm, cwd: str, home: str, temp: str, files: bool) {
+    vm.repl_active = true
+    let global = val_obj(vm.global_obj)
+    vm_define_global(mut vm, "globalThis", global)
+    let obj = heap_alloc_obj(mut vm.heap, KIND_ORDINARY, vm.protos.object_proto.to_i32(), 0u32)
+    bi_core_method(mut vm, obj, "write", BI_GLOBAL_FN, 16i64, 1u8)
+    bi_core_method(mut vm, obj, "emitImage", BI_GLOBAL_FN, 20i64, 1u8)
+    bi_core_method(mut vm, obj, "emitAudio", BI_GLOBAL_FN, 22i64, 1u8)
+    vm.repl_files = files
+    for name in ["homeDir","tmpDir","requestMeta"] {
+        let k = str_intern(mut vm.strs,name)
+        let v = if name == "requestMeta" { val_obj(heap_alloc_obj(mut vm.heap,KIND_ORDINARY,vm.protos.object_proto.to_i32(),0u32)) }
+            else { val_str(str_intern(mut vm.strs,if name == "homeDir" { home } else { temp })) }
+        obj_define_prop(mut vm.heap,obj,k,false,v,PROP_DEFAULT)
+    }
+    let eval_fn = bi_core_new_native(mut vm,"eval",BI_GLOBAL_FN,26i64,1u8,false)
+    vm_define_global(mut vm,"eval",eval_fn)
+    let dir = val_str(str_intern(mut vm.strs, cwd))
+    let key = str_intern(mut vm.strs, "cwd")
+    obj_define_prop(mut vm.heap, obj, key, false, dir, PROP_DEFAULT)
+    vm_define_global(mut vm, "nodeRepl", val_obj(obj))
+}

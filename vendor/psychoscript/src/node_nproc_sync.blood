@@ -1,0 +1,126 @@
+namespace ps
+
+priv fn np_buf(mut vm: Vm, input: Slot) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    let buffer = nd_global(mut vm,"Buffer")
+    nd_invoke(mut vm,buffer,"from",[input])
+}
+
+priv fn np_decode(mut vm: Vm, parts: Slot, encoding: Slot) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    let buffer = nd_global(mut vm,"Buffer")
+    let out = nd_invoke(mut vm,buffer,"concat",[parts])
+    if ops_truthy(vm,encoding) && nd_text(mut vm,encoding) != "buffer" {
+        return nd_invoke(mut vm,out,"toString",[encoding])
+    }
+    out
+}
+
+priv fn np_command_error(mut vm: Vm, file: Slot, stderr: Slot) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    let executable = nd_text(mut vm,file)
+    let detail = nd_text(mut vm,stderr)
+    np_error(mut vm,"Error","Command failed: $executable\n$detail","")
+}
+
+priv fn np_op(mut vm: Vm, id: Slot, code: i32) -> f64 needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    let v = nd_host(mut vm,"child.op",[id,val_int(code)])
+    if val_is_num(v) { val_as_num(v) } else { -1.0 }
+}
+
+// Drain both pipes while the thread-pool writer feeds stdin. Closing stdin early
+// can truncate input and waiting for exit first can deadlock a child producing output.
+priv fn np_pump(mut vm: Vm, id: Slot, opts: Slot, stdout: Slot, stderr: Slot) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    let started = vm_mono_ns()
+    let limit = np_number(mut vm,opts,"maxBuffer",1048576.0)
+    let timeout = np_number(mut vm,opts,"timeout",0.0)
+    let input = nd_get(mut vm,opts,"input")
+    if !val_is_nullish(input) {
+        let bytes = np_buf(mut vm,input)
+        let sent = nd_host(mut vm,"child.write",[id,bytes])
+        if val_is_num(sent) && val_as_num(sent) < 0.0 {
+            let error = np_error(mut vm,"Error","Could not write to child stdin","EPIPE")
+            vm_throw(mut vm,error)
+            return SLOT_NULL
+        }
+    }
+    let code: f64 = -1.0
+    let closed = false
+    let eof: Vec<bool> = [false,false]
+    let sizes: Vec<f64> = [0.0,0.0]
+    let streams: Vec<Slot> = [stdout,stderr]
+    let mark = vm.stack.len()
+    while code < 0.0 || !eof[0u64] || !eof[1u64] {
+        if vm.has_exception || vm.has_fatal { return SLOT_NULL }
+        vm.stack.truncate(mark)
+        if !closed && np_op(mut vm,id,4i32) != 0.0 {
+            let _ = np_op(mut vm,id,2i32)
+            closed = true
+        }
+        for i in 0u64..2u64 {
+            if eof[i] { continue }
+            let value = nd_host(mut vm,"child.read",[id,val_num(i.to_f64()+1.0)])
+            if val_is_null(value) || (val_is_num(value) && val_as_num(value) < 0.0) { eof[i] = true; continue }
+            if val_is_num(value) || val_is_undef(value) { continue }
+            sizes[i] += np_number(mut vm,value,"length",0.0)
+            if sizes[i] > limit {
+                let err = np_error(mut vm,"Error","maxBuffer exceeded","ENOBUFS")
+                vm_throw(mut vm,err)
+                return SLOT_NULL
+            }
+            let b = np_buf(mut vm,value)
+            bi_core_array_push(mut vm,val_as_id(streams[i]),b)
+        }
+        code = np_op(mut vm,id,5i32)
+        if code == -3.0 || (timeout > 0.0 && (vm_mono_ns() - started).to_f64() >= timeout * 1000000.0) {
+            let err = np_error(mut vm,"Error","Process timed out","ETIMEDOUT")
+            vm_throw(mut vm,err)
+            return SLOT_NULL
+        }
+        if code == -2.0 {
+            let err = np_error(mut vm,"Error","Process wait failed","")
+            vm_throw(mut vm,err)
+            return SLOT_NULL
+        }
+    }
+    val_num(code)
+}
+
+priv fn np_sync(mut vm: Vm, file: Slot, argv: Slot, opts: Slot, throwing: bool) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    let result = nd_obj(mut vm)
+    let id = np_launch(mut vm,file,argv,opts,true)
+    if vm.has_fatal { return SLOT_UNDEF }
+    if vm.has_exception {
+        let err = np_catch(mut vm)
+        for field in ["status","signal","stdout","stderr","output"] { nd_set(mut vm,result,field,SLOT_NULL) }
+        nd_set(mut vm,result,"error",err)
+        if throwing {
+            let object = nd_global(mut vm,"Object")
+            let _ = nd_invoke(mut vm,object,"assign",[err,result])
+            vm_throw(mut vm,err)
+        }
+        return result
+    }
+    let pid = np_op(mut vm,id,1i32)
+    let out_parts = np_array(mut vm,[])
+    let err_parts = np_array(mut vm,[])
+    let status = np_pump(mut vm,id,opts,out_parts,err_parts)
+    let failure = np_catch(mut vm)
+    let _ = nd_host(mut vm,"child.drop",[id])
+    let encoding = nd_get(mut vm,opts,"encoding")
+    let stdout = np_decode(mut vm,out_parts,encoding)
+    let stderr = np_decode(mut vm,err_parts,encoding)
+    let output = np_array(mut vm,[SLOT_NULL,stdout,stderr])
+    let signal = if val_is_undef(failure) { SLOT_NULL } else { nd_str(mut vm,"SIGTERM") }
+    nd_set(mut vm,result,"pid",val_num(pid))
+    nd_set(mut vm,result,"status",status)
+    nd_set(mut vm,result,"signal",signal)
+    nd_set(mut vm,result,"output",output)
+    nd_set(mut vm,result,"stdout",stdout)
+    nd_set(mut vm,result,"stderr",stderr)
+    nd_set(mut vm,result,"error",failure)
+    if !throwing { return result }
+    if val_is_undef(failure) && val_is_num(status) && val_as_num(status) == 0.0 { return stdout }
+    let error = if val_is_undef(failure) { np_command_error(mut vm,file,stderr) } else { failure }
+    let object = nd_global(mut vm,"Object")
+    let _ = nd_invoke(mut vm,object,"assign",[error,result])
+    vm_throw(mut vm,error)
+    SLOT_UNDEF
+}

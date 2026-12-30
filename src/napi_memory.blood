@@ -1,0 +1,235 @@
+namespace blood_repl
+
+// Node-API functions for references, wrapped objects, finalizers and binary data.
+
+// Reference records: JavaScript id, count, environment.
+priv fn new_reference(e: u64, v: u64, count: u32) -> u64 needs { std.Unsafe, Win } {
+    let r = alloc(24u64)
+    if r == 0 { return 0 }
+    let id = next_id()
+    store64(r,id)
+    store32(r + 8u64,count)
+    store64(r + 16u64,e)
+    if ask(73u32,.{ n0: id.to_f64(), n1: if count > 0 { 1.0 } else { 0.0 }, v0: v }) != OK { free_mem(r)
+return 0 }
+    r
+}
+@export("napi_create_reference") pub fn napi_create_reference(e: u64, v: u64, count: u32, out: u64) -> i32 { provide { std.Unsafe } { provide { Win, Uv } {
+if v == 0 || out == 0 { return finish_call(e,BAD_ARG) }
+let r = new_reference(e,v,count)
+if r == 0 { return finish_call(e,FAILED) }
+store64(out,r)
+finish_call(e,OK)
+} } }
+@export("napi_delete_reference") pub fn napi_delete_reference(e: u64, r: u64) -> i32 { provide { std.Unsafe } { provide { Win, Uv } {
+if r == 0 { return finish_call(e,BAD_ARG) }
+let _ = ask(76u32,.{ n0: load64(r).to_f64() })
+free_mem(r)
+finish_call(e,OK)
+} } }
+@export("napi_reference_ref") pub fn napi_reference_ref(e: u64, r: u64, out: u64) -> i32 { provide { std.Unsafe } { provide { Win, Uv } {
+if r == 0 { return finish_call(e,BAD_ARG) }
+let n = load32(r + 8u64) + 1u32
+if n == 1 { let _ = ask(74u32,.{ n0: load64(r).to_f64(), n1: 1.0 }) }
+store32(r + 8u64,n)
+if out != 0 { store32(out,n) }
+finish_call(e,OK)
+} } }
+@export("napi_reference_unref") pub fn napi_reference_unref(e: u64, r: u64, out: u64) -> i32 { provide { std.Unsafe } { provide { Win, Uv } {
+if r == 0 { return finish_call(e,BAD_ARG) }
+if load32(r + 8u64) == 0 { return finish_call(e,FAILED) }
+let n = load32(r + 8u64) - 1u32
+if n == 0 { let _ = ask(74u32,.{ n0: load64(r).to_f64(), n1: 0.0 }) }
+store32(r + 8u64,n)
+if out != 0 { store32(out,n) }
+finish_call(e,OK)
+} } }
+@export("napi_get_reference_value") pub fn napi_get_reference_value(e: u64, r: u64, out: u64) -> i32 { provide { std.Unsafe } { provide { Win, Uv } {
+if r == 0 || out == 0 { return finish_call(e,BAD_ARG) }
+let status = ask(75u32,.{ n0: load64(r).to_f64() })
+if status != OK { return finish_call(e,status) }
+let h = answer()
+store64(out,if kind_of(h) == 0 { 0u64 } else { h })
+finish_call(e,OK)
+} } }
+
+@export("napi_wrap") pub fn napi_wrap(e: u64, v: u64, data: u64, fp: u64, hint: u64, out: u64) -> i32 { provide { std.Unsafe } { provide { Win, Uv } {
+if !is_object(v) { return finish_call(e,if v == 0 { BAD_ARG } else { 2i32 }) }
+let n = new_finalizer(e,data,fp,hint)
+let status = ask(25u32,.{ n0: data.to_f64(), n1: n.to_f64(), v0: v })
+if status != OK { drop_finalizer(n)
+return finish_call(e,status) }
+if answer_number() == 0.0 { drop_finalizer(n)
+return finish_call(e,BAD_ARG) }
+if out != 0 { store64(out,new_reference(e,v,0u32)) }
+finish_call(e,OK)
+} } }
+priv fn unwrap(e: u64, v: u64, out: u64, remove: bool) -> i32 needs { std.Unsafe, Win } {
+    if !is_object(v) { return finish_call(e,if v == 0 { BAD_ARG } else { 2i32 }) }
+    let status = ask(26u32,.{ n0: if remove { 1.0 } else { 0.0 }, v0: v })
+    if status != OK { return finish_call(e,status) }
+    // The reply is the finalizer record, which also holds the wrapped pointer.
+    let n = answer_number().to_u64()
+    if n == 0 { return finish_call(e,BAD_ARG) }
+    if out != 0 { store64(out,load64(n + N_DATA)) }
+    if remove { drop_finalizer(n) }
+    finish_call(e,OK)
+}
+@export("napi_unwrap") pub fn napi_unwrap(e: u64, v: u64, out: u64) -> i32 { provide { std.Unsafe } { provide { Win, Uv } {
+if out == 0 { finish_call(e,BAD_ARG) } else { unwrap(e,v,out,false) }
+} } }
+@export("napi_remove_wrap") pub fn napi_remove_wrap(e: u64, v: u64, out: u64) -> i32 { provide { std.Unsafe } { provide { Win, Uv } {
+unwrap(e,v,out,true)
+} } }
+@export("napi_add_finalizer") pub fn napi_add_finalizer(e: u64, v: u64, data: u64, fp: u64, hint: u64, out: u64) -> i32 { provide { std.Unsafe } { provide { Win, Uv } {
+if fp == 0 || !is_object(v) { return finish_call(e,if v == 0 || fp == 0 { BAD_ARG } else { 2i32 }) }
+let n = new_finalizer(e,data,fp,hint)
+let status = ask(78u32,.{ n0: n.to_f64(), v0: v })
+if status != OK { drop_finalizer(n)
+return finish_call(e,status) }
+if out != 0 { store64(out,new_reference(e,v,0u32)) }
+finish_call(e,OK)
+} } }
+@export("node_api_post_finalizer") pub fn node_api_post_finalizer(e: u64, fp: u64, data: u64, hint: u64) -> i32 { provide { std.Unsafe } { provide { Win, Uv } {
+if fp == 0 { return finish_call(e,BAD_ARG) }
+ask_only(e,85u32,.{ n0: new_finalizer(e,data,fp,hint).to_f64() })
+} } }
+@export("napi_create_external") pub fn napi_create_external(e: u64, data: u64, fp: u64, hint: u64, out: u64) -> i32 { provide { std.Unsafe } { provide { Win, Uv } {
+let n = if fp == 0 { 0u64 } else { new_finalizer(e,data,fp,hint) }
+ask_value(e,out,77u32,.{ n0: data.to_f64(), n1: n.to_f64() })
+} } }
+@export("napi_get_value_external") pub fn napi_get_value_external(e: u64, v: u64, out: u64) -> i32 { provide { std.Unsafe } { provide { Win, Uv } {
+if v == 0 || out == 0 || load32(v) != 8 { return finish_call(e,BAD_ARG) }
+store64(out,load64(v + H_LEN))
+finish_call(e,OK)
+} } }
+
+/// Reads a field of a binary value: 0 address, 1 bytes, 2 type, 3 length, 4 offset.
+priv fn data_field(v: u64, which: f64) -> u64 needs { std.Unsafe, Win } { if ask(72u32,.{ n0: which, v0: v }) == OK { answer_number().to_u64() } else { 0u64 } }
+priv fn store_field(at: u64, v: u64, which: f64) needs { std.Unsafe, Win } { if at != 0 { store64(at,data_field(v,which)) } }
+/// Creates binary storage of type 0 ArrayBuffer, 1 Buffer or 2 SharedArrayBuffer.
+priv fn make_bytes(e: u64, size: u64, kind: f64, from: u64, data: u64, out: u64) -> i32 needs { std.Unsafe, Win } {
+    if out == 0 { return finish_call(e,BAD_ARG) }
+    let status = ask(32u32,.{ n0: size.to_f64(), n1: kind })
+    if status != OK { return finish_call(e,status) }
+    let h = answer()
+    if from != 0 || data != 0 {
+        let at = data_field(h,0.0)
+        if from != 0 && size > 0 { let _ = Win.copy(at,from,size) }
+        if data != 0 { store64(data,at) }
+    }
+    give(e,out,h)
+}
+/// External memory is copied into the VM heap and released at once.
+priv fn adopt_bytes(e: u64, p: u64, size: u64, kind: f64, fp: u64, hint: u64, out: u64) -> i32 needs { std.Unsafe, Win, Uv } {
+    let status = make_bytes(e,size,kind,p,0u64,out)
+    if status == OK && fp != 0 { { if kind == 2.0 { Uv.async_hook(fp,p,hint) } else { Uv.finalizer(fp,e,p,hint) } } }
+    status
+}
+@export("napi_create_arraybuffer") pub fn napi_create_arraybuffer(e: u64, size: u64, data: u64, out: u64) -> i32 { provide { std.Unsafe } { provide { Win, Uv } {
+make_bytes(e,size,0.0,0u64,data,out)
+} } }
+@export("napi_create_buffer") pub fn napi_create_buffer(e: u64, size: u64, data: u64, out: u64) -> i32 { provide { std.Unsafe } { provide { Win, Uv } {
+make_bytes(e,size,1.0,0u64,data,out)
+} } }
+@export("napi_create_buffer_copy") pub fn napi_create_buffer_copy(e: u64, size: u64, from: u64, data: u64, out: u64) -> i32 { provide { std.Unsafe } { provide { Win, Uv } {
+make_bytes(e,size,1.0,from,data,out)
+} } }
+@export("node_api_create_sharedarraybuffer") pub fn node_api_create_sharedarraybuffer(e: u64, size: u64, data: u64, out: u64) -> i32 { provide { std.Unsafe } { provide { Win, Uv } {
+make_bytes(e,size,2.0,0u64,data,out)
+} } }
+@export("napi_create_external_arraybuffer") pub fn napi_create_external_arraybuffer(e: u64, p: u64, size: u64, fp: u64, hint: u64, out: u64) -> i32 { provide { std.Unsafe } { provide { Win, Uv } {
+adopt_bytes(e,p,size,0.0,fp,hint,out)
+} } }
+@export("napi_create_external_buffer") pub fn napi_create_external_buffer(e: u64, size: u64, p: u64, fp: u64, hint: u64, out: u64) -> i32 { provide { std.Unsafe } { provide { Win, Uv } {
+adopt_bytes(e,p,size,1.0,fp,hint,out)
+} } }
+@export("node_api_create_external_sharedarraybuffer") pub fn node_api_create_external_sharedarraybuffer(e: u64, p: u64, size: u64, fp: u64, hint: u64, out: u64) -> i32 { provide { std.Unsafe } { provide { Win, Uv } {
+adopt_bytes(e,p,size,2.0,fp,hint,out)
+} } }
+@export("napi_get_arraybuffer_info") pub fn napi_get_arraybuffer_info(e: u64, v: u64, data: u64, size: u64) -> i32 { provide { std.Unsafe } { provide { Win, Uv } {
+if !holds(v,2.0) && !holds(v,9.0) { return finish_call(e,BAD_ARG) }
+store_field(data,v,0.0)
+store_field(size,v,1.0)
+finish_call(e,OK)
+} } }
+@export("napi_get_buffer_info") pub fn napi_get_buffer_info(e: u64, v: u64, data: u64, size: u64) -> i32 { provide { std.Unsafe } { provide { Win, Uv } {
+if !holds(v,5.0) { return finish_call(e,BAD_ARG) }
+store_field(data,v,0.0)
+store_field(size,v,1.0)
+finish_call(e,OK)
+} } }
+@export("napi_get_typedarray_info") pub fn napi_get_typedarray_info(e: u64, v: u64, kind: u64, size: u64, data: u64, buffer: u64, offset: u64) -> i32 { provide { std.Unsafe } { provide { Win, Uv } {
+if !holds(v,3.0) { return finish_call(e,BAD_ARG) }
+if kind != 0 { store32(kind,data_field(v,2.0).to_u32()) }
+store_field(size,v,3.0)
+store_field(data,v,0.0)
+store_field(offset,v,4.0)
+if buffer == 0 { finish_call(e,OK) } else { ask_value(e,buffer,72u32,.{ n0: 5.0, v0: v }) }
+} } }
+@export("napi_get_dataview_info") pub fn napi_get_dataview_info(e: u64, v: u64, size: u64, data: u64, buffer: u64, offset: u64) -> i32 { provide { std.Unsafe } { provide { Win, Uv } {
+if !holds(v,4.0) { return finish_call(e,BAD_ARG) }
+store_field(size,v,1.0)
+store_field(data,v,0.0)
+store_field(offset,v,4.0)
+if buffer == 0 { finish_call(e,OK) } else { ask_value(e,buffer,72u32,.{ n0: 5.0, v0: v }) }
+} } }
+@export("napi_create_typedarray") pub fn napi_create_typedarray(e: u64, kind: i32, size: u64, v: u64, offset: u64, out: u64) -> i32 { provide { std.Unsafe } { provide { Win, Uv } {
+if out == 0 || kind < 0 || kind > 11 || (!holds(v,2.0) && !holds(v,9.0)) { return finish_call(e,BAD_ARG) }
+ask_value(e,out,23u32,.{ n0: kind.to_f64(), n1: offset.to_f64(), n2: size.to_f64(), v0: v })
+} } }
+@export("napi_create_dataview") pub fn napi_create_dataview(e: u64, size: u64, v: u64, offset: u64, out: u64) -> i32 { provide { std.Unsafe } { provide { Win, Uv } {
+if out == 0 || (!holds(v,2.0) && !holds(v,9.0)) { return finish_call(e,BAD_ARG) }
+ask_value(e,out,24u32,.{ n1: offset.to_f64(), n2: size.to_f64(), v0: v })
+} } }
+@export("node_api_create_buffer_from_arraybuffer") pub fn node_api_create_buffer_from_arraybuffer(e: u64, v: u64, offset: u64, size: u64, out: u64) -> i32 { provide { std.Unsafe } { provide { Win, Uv } {
+if out == 0 { return finish_call(e,BAD_ARG) }
+if !holds(v,2.0) { return finish_call(e,19i32) }
+ask_value(e,out,31u32,.{ n1: offset.to_f64(), n2: size.to_f64(), v0: v })
+} } }
+@export("napi_detach_arraybuffer") pub fn napi_detach_arraybuffer(e: u64, v: u64) -> i32 { provide { std.Unsafe } { provide { Win, Uv } {
+if v == 0 { return finish_call(e,BAD_ARG) }
+if !holds(v,2.0) { return finish_call(e,19i32) }
+ask_only(e,28u32,.{ v0: v })
+} } }
+
+@export("napi_type_tag_object") pub fn napi_type_tag_object(e: u64, v: u64, tag: u64) -> i32 { provide { std.Unsafe } { provide { Win, Uv } {
+if tag == 0 || !is_object(v) { return finish_call(e,if v == 0 || tag == 0 { BAD_ARG } else { 2i32 }) }
+let status = ask(29u32,.{ v0: v, v1: big_handle(false,2u64,tag) })
+if status == OK && answer_number() == 0.0 { return finish_call(e,BAD_ARG) }
+finish_call(e,status)
+} } }
+@export("napi_check_object_type_tag") pub fn napi_check_object_type_tag(e: u64, v: u64, tag: u64, out: u64) -> i32 { provide { std.Unsafe } { provide { Win, Uv } {
+if tag == 0 || out == 0 || !is_object(v) { return finish_call(e,if v == 0 || tag == 0 || out == 0 { BAD_ARG } else { 2i32 }) }
+ask_bool(e,out,30u32,.{ v0: v, v1: big_handle(false,2u64,tag) })
+} } }
+
+@export("napi_set_instance_data") pub fn napi_set_instance_data(e: u64, data: u64, fp: u64, hint: u64) -> i32 { provide { std.Unsafe } { provide { Win, Uv } {
+if e == 0 { return BAD_ARG }
+store64(e + E_DATA,data)
+store64(e + E_FINAL,fp)
+store64(e + E_HINT,hint)
+finish_call(e,OK)
+} } }
+@export("napi_get_instance_data") pub fn napi_get_instance_data(e: u64, out: u64) -> i32 { provide { std.Unsafe } { provide { Win, Uv } {
+if e == 0 || out == 0 { return finish_call(e,BAD_ARG) }
+store64(out,load64(e + E_DATA))
+finish_call(e,OK)
+} } }
+@export("napi_adjust_external_memory") pub fn napi_adjust_external_memory(e: u64, change: i64, out: u64) -> i32 { provide { std.Unsafe } { provide { Win, Uv } {
+if e == 0 || out == 0 { return finish_call(e,BAD_ARG) }
+let n = std.ffi.Ptr.from_raw<i64>(e + E_EXTERNAL).read() + change
+std.ffi.MutPtr.from_raw<i64>(e + E_EXTERNAL).write(n)
+std.ffi.MutPtr.from_raw<i64>(out).write(n)
+finish_call(e,OK)
+} } }
+@export("napi_get_version") pub fn napi_get_version(e: u64, out: u64) -> i32 { provide { std.Unsafe } { provide { Win, Uv } {
+if out == 0 { return finish_call(e,BAD_ARG) }
+store32(out,10u32)
+finish_call(e,OK)
+} } }
+@export("node_api_get_module_file_name") pub fn node_api_get_module_file_name(e: u64, out: u64) -> i32 { provide { std.Unsafe } { provide { Win, Uv } {
+if e == 0 || out == 0 { return finish_call(e,BAD_ARG) }
+store64(out,load64(e + E_FILE))
+finish_call(e,OK)
+} } }

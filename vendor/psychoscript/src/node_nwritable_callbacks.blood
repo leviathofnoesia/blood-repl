@@ -1,0 +1,81 @@
+namespace ps
+
+priv fn nwr_callback(mut vm: Vm, op: u64, receiver: Slot, a: Slot, b: Slot) needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    let ctx = nd_env(vm)
+    if op == 5309 { nwr_onwrite(mut vm,ctx,a) }
+    else if op == 5310 {
+        let s = nd_get(mut vm,ctx,"_writableState")
+        let r = nd_get(mut vm,ctx,"_readableState")
+        if nwr_yes(mut vm,r,"needReadable") { nwr_queue(mut vm,5311u64,ctx) }
+        if !nwr_yes(mut vm,s,"writing") { nwr_clear(mut vm,ctx,s) }
+        nwr_finish_maybe(mut vm,ctx,s,false)
+    } else if op == 5311 { let _ = nd_invoke(mut vm,ctx,"read",[val_num(0.0)]) }
+    else if op == 5312 {
+        let s = nd_get(mut vm,ctx,"_writableState")
+        nwr_finish(mut vm,ctx,s)
+    } else if op == 5313 {
+        let stream = nd_get(mut vm,ctx,"stream")
+        let s = nd_get(mut vm,stream,"_writableState")
+        if nd_get(mut vm,s,"afterWriteTickInfo").raw == ctx.raw {
+            nd_set(mut vm,s,"afterWriteTickInfo",SLOT_NULL)
+        }
+        let cb = nd_get(mut vm,ctx,"cb")
+        let count = nwr_num(mut vm,ctx,"count").to_u64()
+        nwr_after(mut vm,stream,s,count,cb)
+    } else if op == 5314 { nwr_write_error(mut vm,ctx) }
+    else if op == 5315 { nwr_error_buffer(mut vm,ctx) }
+    else if op == 5316 {
+        let count = nwr_num(mut vm,ctx,"length").to_u64()
+        for i in 0u64..count {
+            if vm.has_exception || vm.has_fatal { return }
+            let mark = vm.stack.len()
+            let item = nd_get(mut vm,ctx,"$i")
+            let _ = nd_invoke(mut vm,item,"callback",[a])
+            vm.stack.truncate(mark)
+        }
+    } else if op == 5317 { nwr_final_done(mut vm,ctx,a) }
+    else if op == 5318 {
+        let reject = ops_truthy(vm,a) && nwr_error_name(mut vm,a) != "AbortError"
+        let cb = nd_get(mut vm,ctx,if reject { "reject" } else { "resolve" })
+        let _ = nd_call(mut vm,cb,SLOT_UNDEF,[if reject { a } else { SLOT_NULL }])
+    } else if op == 5319 {
+        let base = nwr_base(vm)
+        let final_fn = nd_get(mut vm,base,"final")
+        if nd_get(mut vm,receiver,"_final").raw != final_fn.raw {
+            let _ = nd_call(mut vm,final_fn,receiver,[])
+        }
+    } else if op == 5320 || op == 5321 { nwr_transformed(mut vm,ctx,a,b,op == 5321) }
+}
+priv fn nwr_error_name(mut vm: Vm, err: Slot) -> str needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    let name = nd_get(mut vm,err,"name")
+    nd_text(mut vm,name)
+}
+priv fn nwr_dispose(mut vm: Vm, stream: Slot) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    if !nwr_yes(mut vm,stream,"destroyed") {
+        let err = SLOT_NULL
+        if !nwr_yes(mut vm,stream,"writableFinished") {
+            let abort = nd_internal(mut vm,"abortError")
+            err = nd_call(mut vm,abort,SLOT_UNDEF,[])
+        }
+        let _ = nd_invoke(mut vm,stream,"destroy",[err])
+        if vm.has_exception { return SLOT_UNDEF }
+    }
+    let pid = prom_new(mut vm)
+    if pid == PROM_BAD { return SLOT_UNDEF }
+    vm.stack.push(val_obj(pid))
+    let state = nd_obj(mut vm)
+    let pair = prom_make_resolver_pair(mut vm,pid)
+    nd_set(mut vm,state,"resolve",pair.0)
+    nd_set(mut vm,state,"reject",pair.1)
+    let cb = nd_closure(mut vm,"",5318u64,1u8,state)
+    let helper = nd_load(mut vm,"internal/stream_state")
+    let _ = nd_invoke(mut vm,helper,"eos",[stream,cb])
+    if vm.has_exception && !vm.has_fatal {
+        let err = vm.exception
+        vm.stack.push(err)
+        vm.exception = SLOT_UNDEF
+        vm.has_exception = false
+        let _ = nd_call(mut vm,pair.1,SLOT_UNDEF,[err])
+    }
+    val_obj(pid)
+}

@@ -1,0 +1,80 @@
+namespace ps
+
+// Hold the write callback until the readable side has room for more data.
+priv fn nwr_transform_cb(mut vm: Vm, stream: Slot, cb: Slot) needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    let base = nwr_base(vm)
+    let key = nd_get(mut vm,base,"callback")
+    if val_is_obj(stream) { bi_core_def_sym(mut vm,val_as_id(stream),val_as_id(key),cb,PROP_DEFAULT) }
+}
+priv fn nwr_transform(mut vm: Vm, op: u64, stream: Slot, a: Slot, b: Slot, c: Slot) needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    if op == 5394 { let _ = nd_call(mut vm,c,SLOT_UNDEF,[SLOT_NULL,a]); return }
+    if op == 5393 {
+        let base = nwr_base(vm)
+        let key = nd_get(mut vm,base,"callback")
+        let cb = ops_get_prop(mut vm,stream,val_as_id(key),true) ?? SLOT_UNDEF
+        if ops_truthy(vm,cb) {
+            vm.stack.push(cb)
+            nwr_transform_cb(mut vm,stream,SLOT_NULL)
+            let _ = nd_call(mut vm,cb,SLOT_UNDEF,[])
+        }
+        return
+    }
+    if op == 5391 {
+        let err = nwr_error(mut vm,"ERR_METHOD_NOT_IMPLEMENTED","The _transform() method is not implemented")
+        vm_throw(mut vm,err)
+        return
+    }
+    let ctx = nd_obj(mut vm)
+    nd_set(mut vm,ctx,"stream",stream)
+    if op == 5392 {
+        let r = nd_get(mut vm,stream,"_readableState")
+        let length = nd_get(mut vm,r,"length")
+        nd_set(mut vm,ctx,"length",length)
+        nd_set(mut vm,ctx,"cb",c)
+        let done = nd_closure(mut vm,"",5320u64,2u8,ctx)
+        let _ = nd_invoke(mut vm,stream,"_transform",[a,b,done])
+        return
+    }
+    nd_set(mut vm,ctx,"cb",a)
+    let flush = nd_get(mut vm,stream,"_flush")
+    if ops_is_callable(vm,flush) && !nwr_yes(mut vm,stream,"destroyed") {
+        let done = nd_closure(mut vm,"",5321u64,2u8,ctx)
+        let _ = nd_call(mut vm,flush,stream,[done])
+    } else {
+        let _ = nd_invoke(mut vm,stream,"push",[SLOT_NULL])
+        if !val_is_nullish(a) { let _ = nd_call(mut vm,a,SLOT_UNDEF,[]) }
+    }
+}
+priv fn nwr_transformed(mut vm: Vm, ctx: Slot, err: Slot, value: Slot, flush: bool) needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    let stream = nd_get(mut vm,ctx,"stream")
+    let cb = nd_get(mut vm,ctx,"cb")
+    if ops_truthy(vm,err) {
+        if flush && !ops_truthy(vm,cb) { let _ = nd_invoke(mut vm,stream,"destroy",[err]) }
+        else { let _ = nd_call(mut vm,cb,SLOT_UNDEF,[err]) }
+        return
+    }
+    if !val_is_nullish(value) { let _ = nd_invoke(mut vm,stream,"push",[value]) }
+    if flush {
+        let _ = nd_invoke(mut vm,stream,"push",[SLOT_NULL])
+        if !val_is_nullish(cb) { let _ = nd_call(mut vm,cb,SLOT_UNDEF,[]) }
+        return
+    }
+    let s = nd_get(mut vm,stream,"_writableState")
+    let r = nd_get(mut vm,stream,"_readableState")
+    let len = nwr_num(mut vm,r,"length")
+    if nwr_yes(mut vm,s,"ended") || len == nwr_num(mut vm,ctx,"length") || len < nwr_num(mut vm,r,"highWaterMark") {
+        let _ = nd_call(mut vm,cb,SLOT_UNDEF,[])
+    } else { nwr_transform_cb(mut vm,stream,cb) }
+}
+
+priv fn nwr_convert(mut vm: Vm, op: u64, a: Slot, b: Slot) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    if op == 5384 {
+        let compose = nd_load(mut vm,"internal/stream_compose")
+        let key = nd_str(mut vm,"body")
+        return nd_invoke(mut vm,compose,"duplexify",[a,key])
+    }
+    let web = nd_load(mut vm,"internal/webstreams")
+    if op == 5381 { return nd_invoke(mut vm,web,"writableToWeb",[a]) }
+    let method = if op == 5380 { "writableFromWeb" } else if op == 5382 { "duplexFromWeb" } else { "duplexToWeb" }
+    nd_invoke(mut vm,web,method,[a,b])
+}

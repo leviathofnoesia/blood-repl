@@ -1,0 +1,160 @@
+namespace ps
+
+// Writable and Duplex use the same queue, lifecycle and property descriptors.
+priv const NWR_CLASSES: [str; 4] = ["Writable","Duplex","Transform","PassThrough"]
+priv const NWR_FIELDS: [str; 13] = [
+    "closed","destroyed","writable","writableFinished","writableObjectMode","writableEnded",
+    "writableHighWaterMark","writableCorked","writableLength","errored","writableBuffer",
+    "writableNeedDrain","writableAborted"
+]
+priv const NWR_KEYS: [str; 10] = [
+    "closed","destroyed","writable","finished","objectMode","ending","highWaterMark","corked","length","errored"
+]
+
+priv fn nwr_array(mut vm: Vm, items: Vec<Slot>) -> Slot {
+    let a = vm_args_array(mut vm,items,0u64)
+    nd_root(mut vm,a)
+}
+priv fn nwr_yes(mut vm: Vm, obj: Slot, key: str) -> bool needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    if val_is_nullish(obj) { return false }
+    let v = nd_get(mut vm,obj,key)
+    ops_truthy(vm,v)
+}
+priv fn nwr_num(mut vm: Vm, obj: Slot, key: str) -> f64 needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    let v = nd_get(mut vm,obj,key)
+    if val_is_num(v) { val_as_num(v) } else { 0.0 }
+}
+priv fn nwr_add(mut vm: Vm, obj: Slot, key: str, delta: f64) needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    let n = nwr_num(mut vm,obj,key)
+    nd_set(mut vm,obj,key,val_num(n + delta))
+}
+priv fn nwr_error(mut vm: Vm, code: str, msg: str) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    let fn_slot = nd_internal(mut vm,"coded")
+    let ty = nd_global(mut vm,if code == "ERR_STREAM_NULL_VALUES" || code == "ERR_UNKNOWN_ENCODING" { "TypeError" } else { "Error" })
+    let c = nd_str(mut vm,code)
+    let m = nd_str(mut vm,msg)
+    nd_call(mut vm,fn_slot,SLOT_UNDEF,[ty,c,m])
+}
+priv fn nwr_emit(mut vm: Vm, stream: Slot, event: str) needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    let name = nd_str(mut vm,event)
+    let _ = nd_invoke(mut vm,stream,"emit",[name])
+}
+priv fn nwr_tick(mut vm: Vm, args: Vec<Slot>) needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    let tick = nd_internal(mut vm,"nextTick")
+    let _ = nd_call(mut vm,tick,SLOT_UNDEF,args)
+}
+priv fn nwr_queue(mut vm: Vm, op: u64, ctx: Slot) needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    let cb = nd_closure(mut vm,"",op,0u8,ctx)
+    nwr_tick(mut vm,[cb])
+}
+priv fn nwr_fail(mut vm: Vm, stream: Slot, err: Slot, sync: bool) needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    let helper = nd_load(mut vm,"internal/stream_state")
+    let _ = nd_invoke(mut vm,helper,"errorOrDestroy",[stream,err,val_bool(sync)])
+}
+priv fn nwr_null_record(mut vm: Vm, proto: Slot) -> Slot {
+    let id = bi_core_new_object(mut vm,if val_is_obj(proto) { val_as_id(proto).to_i32() } else { -1i32 })
+    nd_root(mut vm,val_obj(id))
+}
+priv fn nwr_attach(mut vm: Vm, target: Slot, name: str, op: u64, arity: u8) {
+    let f = nd_func(mut vm,name,op,arity)
+    nd_hide(mut vm,target,name,f)
+}
+priv fn nwr_base(vm: Vm) -> Slot { vm.modules_loaded.lookup_str("!writable") ?? SLOT_UNDEF }
+
+priv fn nwritable_module(mut vm: Vm, _name: str) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    let readable = nd_load(mut vm,"internal/readable")
+    let read = nd_get(mut vm,readable,"Readable")
+    let stream = nd_get(mut vm,readable,"Stream")
+    if vm.has_exception { return SLOT_UNDEF }
+    let api = nd_obj(mut vm)
+    let private_data = nd_obj(mut vm)
+    vm.module_roots.push(private_data)
+    vm.modules_loaded.insert("!writable",private_data)
+    let noop = nd_func(mut vm,"none",5308u64,0u8)
+    nd_set(mut vm,private_data,"none",noop)
+    nd_set(mut vm,private_data,"api",api)
+    let key = sym_new(mut vm,.Some("kCallback"))
+    nd_set(mut vm,private_data,"callback",key)
+    let base = stream
+    for i in 0u64..4u64 {
+        if i == 1 { base = read }
+        let name = NWR_CLASSES[i].clone()
+        let cls = nd_ctor(mut vm,name,5300u64+i,1u8)
+        if val_is_obj(base) { vm.heap.objs[val_as_id(cls).to_u64()].proto = val_as_id(base).to_i32() }
+        let parent = nd_get(mut vm,base,"prototype")
+        let proto = nwr_null_record(mut vm,parent)
+        nd_hide(mut vm,cls,"prototype",proto)
+        nd_hide(mut vm,proto,"constructor",cls)
+        nd_set(mut vm,api,name,cls)
+        if i == 0 {
+            nd_set(mut vm,private_data,"proto",proto)
+            nwr_install_writable(mut vm,cls,proto)
+        } else if i == 1 {
+            nwr_install_duplex(mut vm,cls,proto)
+        } else if i == 2 {
+            nd_method(mut vm,proto,"_final",5390u64,1u8)
+            nd_method(mut vm,proto,"_transform",5391u64,0u8)
+            nd_method(mut vm,proto,"_write",5392u64,3u8)
+            nd_method(mut vm,proto,"_read",5393u64,0u8)
+            let final_fn = nd_get(mut vm,proto,"_final")
+            nd_set(mut vm,private_data,"final",final_fn)
+        } else { nd_method(mut vm,proto,"_transform",5394u64,3u8) }
+        base = cls
+    }
+    api
+}
+
+priv fn nwr_props(mut vm: Vm, proto: Slot, duplex: bool) {
+    for i in 0u64..NWR_FIELDS.len() {
+        if duplex && (i == 0 || i == 9) { continue }
+        let key = str_intern(mut vm.strs,NWR_FIELDS[i])
+        let g = nd_func(mut vm,"get",if duplex && i == 1 { 5375u64 } else { 5350u64+i },0u8)
+        vm_define_accessor(mut vm,proto,key,false,g,false)
+        if i == 1 || i == 2 {
+            let set = nd_func(mut vm,"set",if duplex && i == 1 { 5376u64 } else { 5370u64+i },1u8)
+            vm_define_accessor(mut vm,proto,key,false,set,true)
+        }
+    }
+}
+
+priv fn nwr_install_writable(mut vm: Vm, cls: Slot, proto: Slot) needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    let state = nd_ctor(mut vm,"WritableState",5304u64,3u8)
+    let state_proto = nd_obj(mut vm)
+    nd_hide(mut vm,state,"prototype",state_proto)
+    nd_hide(mut vm,state_proto,"constructor",state)
+    nwr_attach(mut vm,state_proto,"getBuffer",5306u64,0u8)
+    bi_core_getter(mut vm,val_as_id(state_proto),"bufferedRequestCount",BI_GLOBAL_FN,5307i64,0u32,0i64)
+    nd_set(mut vm,cls,"WritableState",state)
+    let data = nwr_base(vm)
+    nd_set(mut vm,data,"state",state)
+    let has = nd_func(mut vm,"value",5305u64,1u8)
+    bi_core_def_sym(mut vm,val_as_id(cls),SYM_HAS_INSTANCE,has,PROP_FIXED)
+    for x in [("pipe",5330u64,0u8),("write",5331u64,3u8),("cork",5332u64,0u8),("uncork",5333u64,0u8),
+        ("setDefaultEncoding",5334u64,1u8),("_write",5335u64,3u8),("end",5336u64,3u8),("destroy",5337u64,2u8),
+        ("_undestroy",5338u64,0u8),("_destroy",5339u64,2u8)] {
+        nd_method(mut vm,proto,x.0,x.1,x.2)
+    }
+    nd_set(mut vm,proto,"_writev",SLOT_NULL)
+    let label = nd_str(mut vm,"nodejs.rejection")
+    let symbol = sym_call(mut vm,1i64,label)
+    let reject = nd_func(mut vm,"",5340u64,1u8)
+    bi_core_def_sym(mut vm,val_as_id(proto),val_as_id(symbol),reject,PROP_DEFAULT)
+    let dispose = nd_func(mut vm,"",5341u64,0u8)
+    bi_core_def_sym(mut vm,val_as_id(proto),14u32,dispose,PROP_DEFAULT)
+    nwr_props(mut vm,proto,false)
+    nd_method(mut vm,cls,"fromWeb",5380u64,2u8)
+    nd_method(mut vm,cls,"toWeb",5381u64,1u8)
+}
+
+priv fn nwr_install_duplex(mut vm: Vm, cls: Slot, proto: Slot) needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    let writable = nd_get(mut vm,nwr_base(vm),"proto")
+    for key in ["write","cork","uncork","setDefaultEncoding","_write","_writev","end","destroy"] {
+        let f = nd_get(mut vm,writable,key)
+        nd_set(mut vm,proto,key,f)
+    }
+    nwr_props(mut vm,proto,true)
+    nd_method(mut vm,proto,"_undestroy",5377u64,0u8)
+    nd_method(mut vm,cls,"fromWeb",5382u64,2u8)
+    nd_method(mut vm,cls,"toWeb",5383u64,2u8)
+    nd_method(mut vm,cls,"from",5384u64,1u8)
+}

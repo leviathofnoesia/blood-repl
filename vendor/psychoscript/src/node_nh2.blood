@@ -1,0 +1,109 @@
+namespace ps
+
+priv fn nh2_module(mut vm: Vm) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    let api = nd_obj(mut vm)
+    nd_set(mut vm,api,"constants",nh2_values(mut vm))
+    nd_set(mut vm,api,"sensitiveHeaders",nd_call(mut vm,nd_global(mut vm,"Symbol"),SLOT_UNDEF,[nd_str(mut vm,"sensitiveHeaders")]))
+    nd_method(mut vm,api,"getDefaultSettings",9550,0)
+    nd_method(mut vm,api,"getPackedSettings",9551,1)
+    nd_method(mut vm,api,"getUnpackedSettings",9552,1)
+    api
+}
+
+priv fn nh2_name(id: u64) -> str {
+    match id {
+        1 => "headerTableSize",
+        2 => "enablePush",
+        3 => "maxConcurrentStreams",
+        4 => "initialWindowSize",
+        5 => "maxFrameSize",
+        6 => "maxHeaderSize",
+        8 => "enableConnectProtocol",
+        _ => "",
+    }
+}
+
+priv fn nh2_valid(id: u64, value: f64) -> bool {
+    if !(value >= 0.0 && value <= 4294967295.0 && value.floor() == value) { return false }
+    if id == 4 { return value <= 2147483647.0 }
+    if id == 5 { return value >= 16384.0 && value <= 16777215.0 }
+    if id == 2 || id == 8 { return value <= 1.0 }
+    true
+}
+
+priv fn nh2_write(mut out: Vec<u8>, id: u64, value: u64) {
+    out.push((id >> 8u64).to_u8())
+    out.push((id & 255u64).to_u8())
+    for shift in [24u64,16u64,8u64,0u64] { out.push(((value >> shift) & 255u64).to_u8()) }
+}
+
+priv fn nh2_pack(mut vm: Vm, settings: Slot) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    let bytes: Vec<u8> = []
+    if val_is_undef(settings) { return nzzip_buf(mut vm,move bytes) }
+    if !val_is_obj(settings) { vm_throw_type(mut vm,"Expected HTTP/2 settings"); return SLOT_UNDEF }
+    for id in [1u64,2u64,3u64,4u64,5u64,6u64,8u64] {
+        let item = nd_get(mut vm,settings,nh2_name(id))
+        if id == 6 && val_is_undef(item) { item = nd_get(mut vm,settings,"maxHeaderListSize") }
+        if val_is_undef(item) { continue }
+        if id == 2 || id == 8 {
+            if item.raw != SLOT_TRUE.raw && item.raw != SLOT_FALSE.raw { vm_throw_type(mut vm,"Expected a boolean HTTP/2 setting"); return SLOT_UNDEF }
+            item = val_u32(if item.raw == SLOT_TRUE.raw { 1u32 } else { 0u32 })
+        }
+        if !val_is_num(item) || !nh2_valid(id,val_as_num(item)) { vm_throw_range(mut vm,"Invalid HTTP/2 setting"); return SLOT_UNDEF }
+        nh2_write(mut bytes,id,val_as_num(item).to_u64())
+    }
+    let custom = nd_get(mut vm,settings,"customSettings")
+    if val_is_obj(custom) {
+        let keys = nd_invoke(mut vm,nd_global(mut vm,"Object"),"keys",[custom])
+        let names = bi_core_array_like(mut vm,keys) ?? []
+        for key in names {
+            let number = nd_call(mut vm,nd_global(mut vm,"Number"),SLOT_UNDEF,[key])
+            let value = nd_get(mut vm,custom,nd_text(mut vm,key))
+            if !val_is_num(number) || !nh2_valid(0,val_as_num(number)) || val_as_num(number) > 65535.0 || !val_is_num(value) || !nh2_valid(0,val_as_num(value)) {
+                vm_throw_range(mut vm,"Invalid custom HTTP/2 setting")
+                return SLOT_UNDEF
+            }
+            let id = val_as_num(number).to_u64()
+            if nh2_name(id) != "" { vm_throw_range(mut vm,"Reserved HTTP/2 setting"); return SLOT_UNDEF }
+            nh2_write(mut bytes,id,val_as_num(value).to_u64())
+        }
+    }
+    nzzip_buf(mut vm,move bytes)
+}
+
+priv fn nh2_call(mut vm: Vm, op: u64, input: Slot, options: Slot) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    if op == 9551 { return nh2_pack(mut vm,input) }
+    let result = nd_obj(mut vm)
+    if op == 9550 {
+        nd_set(mut vm,result,"headerTableSize",val_u32(4096))
+        nd_set(mut vm,result,"enablePush",SLOT_TRUE)
+        nd_set(mut vm,result,"initialWindowSize",val_u32(65535))
+        nd_set(mut vm,result,"maxFrameSize",val_u32(16384))
+        nd_set(mut vm,result,"maxConcurrentStreams",val_num(4294967295.0))
+        nd_set(mut vm,result,"maxHeaderSize",val_u32(65535))
+        nd_set(mut vm,result,"maxHeaderListSize",val_u32(65535))
+        nd_set(mut vm,result,"enableConnectProtocol",SLOT_FALSE)
+        return result
+    }
+    let .Some(bytes) = bi_typed_input_bytes(vm,input) else { vm_throw_type(mut vm,"Expected packed settings"); return SLOT_UNDEF }
+    if bytes.len() % 6 != 0 { return nl_error(mut vm,"ERR_HTTP2_INVALID_PACKED_SETTINGS_LENGTH","Settings length must be a multiple of six") }
+    let validate = val_is_obj(options) && nd_get(mut vm,options,"validate").raw == SLOT_TRUE.raw
+    let custom = nd_obj(mut vm)
+    for i in 0u64..(bytes.len()/6u64) {
+        let pos = i * 6u64
+        let id = bytes[pos].to_u64() * 256u64 + bytes[pos+1].to_u64()
+        let n = 0u64
+        for j in 2u64..6u64 { n = n * 256u64 + bytes[pos+j].to_u64() }
+        if validate && !nh2_valid(id,n.to_f64()) { vm_throw_range(mut vm,"Invalid HTTP/2 setting"); return SLOT_UNDEF }
+        let name = nh2_name(id)
+        let value = if id == 2 || id == 8 { val_bool(n != 0) } else { val_num(n.to_f64()) }
+        if name == "" {
+            nd_set(mut vm,custom,"$id",value)
+            nd_set(mut vm,result,"customSettings",custom)
+        } else {
+            nd_set(mut vm,result,name,value)
+            if id == 6 { nd_set(mut vm,result,"maxHeaderListSize",value) }
+        }
+    }
+    result
+}

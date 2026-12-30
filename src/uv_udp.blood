@@ -1,0 +1,455 @@
+namespace blood_repl
+
+// libuv UDP handles and socket polling.
+
+// uv_udp_t: queue size 96, queue count 104, socket 112, then private fields.
+priv const D_ALLOC: u64 = 128u64
+priv const D_READ: u64 = 136u64
+priv const D_FAMILY: u64 = 144u64
+priv const D_OP: u64 = 152u64
+
+priv fn need_udp(h: u64, family: i32) -> i32 needs { std.Unsafe, Win, Sock } {
+    if load64(h + 112u64) != 0 { return 0 }
+    let s = new_socket(family,2i32)
+    if s == 0 { return sock_status() }
+    adopt_udp(h,s,family)
+}
+priv fn adopt_udp(h: u64, s: u64, family: i32) -> i32 needs { std.Unsafe, Win, Sock } {
+    set_nonblocking(s)
+    if !attach(load64(h + U_LOOP),s) { return last_status() }
+    if Win.skip_port(s,3u8) != 0 { mark(h,SKIP,true) }
+    // Do not report ICMP port unreachable replies as read errors.
+    let off = alloc(16u64)
+    let _ = Sock.control(s,0x9800000cu32,off,4u32,0u64,0u32,off + 8u64,0u64,0u64)
+    free_mem(off)
+    store64(h + 112u64,s)
+    storei(h + D_FAMILY,family)
+    0
+}
+priv fn bind_udp(h: u64, family: i32) -> i32 needs { std.Unsafe, Win, Sock } {
+    let status = need_udp(h,family)
+    if status != 0 || has(h,BOUND) { return status }
+    let bound = bind_any(load64(h + 112u64),loadi(h + D_FAMILY))
+    if bound == 0 { mark(h,BOUND,true) }
+    bound
+}
+@export("uv_udp_init") pub fn uv_udp_init(l: u64, h: u64) -> i32 { provide { std.Unsafe } { provide { Win, Uv, Sock } {
+setup_stream(l,h,15u32,424u64)
+0i32
+} } }
+// Flag 256 asks for recvmmsg, which Windows does not have.
+@export("uv_udp_init_ex") pub fn uv_udp_init_ex(l: u64, h: u64, flags: u32) -> i32 { provide { std.Unsafe } { provide { Win, Uv, Sock } {
+let family = (flags & 255u32).to_i32()
+if (family != 0 && family != 2 && family != 23) || (flags & 0xfffffe00u32) != 0 { return -4071 }
+setup_stream(l,h,15u32,424u64)
+if family == 0 { 0i32 } else { need_udp(h,family) }
+} } }
+priv fn open_udp(h: u64, s: u64) -> i32 needs { std.Unsafe, Win, Sock } {
+    if load64(h + 112u64) != 0 { return -4082 }
+    start_sockets()
+    let name = alloc(40u64)
+    storei(name + 32u64,28i32)
+    let bound = Sock.local_name(s,name,name + 32u64) == 0
+    let family = if bound { family_of(name) } else { 2i32 }
+    storei(name + 32u64,28i32)
+    if Sock.peer_name(s,name,name + 32u64) == 0 { mark(h,CONNECTED,true) }
+    free_mem(name)
+    if bound { mark(h,BOUND,true) }
+    adopt_udp(h,s,family)
+}
+@export("uv_udp_open") pub fn uv_udp_open(h: u64, s: u64) -> i32 { provide { std.Unsafe } { provide { Win, Uv, Sock } {
+open_udp(h,s)
+} } }
+@export("uv_udp_open_ex") pub fn uv_udp_open_ex(h: u64, s: u64, flags: u32) -> i32 { provide { std.Unsafe } { provide { Win, Uv, Sock } {
+if (flags & 0xfffffffbu32) != 0 { return -4071 }
+let status = open_udp(h,s)
+if status == 0 && (flags & 4u32) != 0 && set_int(s,0xffffi32,4i32,1i32) != 0 { return sock_status() }
+status
+} } }
+// Flags: 1 IPv6 only, 4 reuse address.
+@export("uv_udp_bind") pub fn uv_udp_bind(h: u64, name: u64, flags: u32) -> i32 { provide { std.Unsafe } { provide { Win, Uv, Sock } {
+let family = family_of(name)
+if family != 2 && family != 23 { return -4071 }
+if (flags & 1u32) != 0 && family != 23 { return -4071 }
+if (flags & 8u32) != 0 { return -4049 }
+if has(h,BOUND) { return 0 }
+let status = need_udp(h,family)
+if status != 0 { return status }
+let s = load64(h + 112u64)
+if (flags & 4u32) != 0 && set_int(s,0xffffi32,4i32,1i32) != 0 { return sock_status() }
+if family == 23 { let _ = set_int(s,41i32,27i32,if (flags & 1u32) != 0 { 1i32 } else { 0i32 }) }
+if Sock.bind(s,name,name_size(family)) != 0 { return sock_status() }
+mark(h,BOUND,true)
+0i32
+} } }
+@export("uv_udp_connect") pub fn uv_udp_connect(h: u64, name: u64) -> i32 { provide { std.Unsafe } { provide { Win, Uv, Sock } {
+if name == 0 { if !has(h,CONNECTED) { return -4053 }
+let none = alloc(32u64)
+let failed = Sock.connect(load64(h + 112u64),none,16i32) != 0
+free_mem(none)
+if failed { return sock_status() }
+mark(h,CONNECTED,false)
+return 0 }
+if has(h,CONNECTED) { return -4069 }
+let family = family_of(name)
+if family != 2 && family != 23 { return -4071 }
+let status = bind_udp(h,family)
+if status != 0 { return status }
+if Sock.connect(load64(h + 112u64),name,name_size(family)) != 0 { return sock_status() }
+mark(h,CONNECTED,true)
+0i32
+} } }
+@export("uv_udp_getsockname") pub fn uv_udp_getsockname(h: u64, name: u64, size: u64) -> i32 { provide { std.Unsafe } { provide { Win, Uv, Sock } {
+if load64(h + 112u64) == 0 { -4083i32 } else { socket_name(load64(h + 112u64),name,size,false) }
+} } }
+@export("uv_udp_getpeername") pub fn uv_udp_getpeername(h: u64, name: u64, size: u64) -> i32 { provide { std.Unsafe } { provide { Win, Uv, Sock } {
+if load64(h + 112u64) == 0 { -4083i32 } else { socket_name(load64(h + 112u64),name,size,true) }
+} } }
+
+/// Checks a send target against the connected state.
+priv fn check_target(h: u64, name: u64) -> i32 needs { std.Unsafe } {
+    if name != 0 && has(h,CONNECTED) { return -4069 }
+    if name == 0 && !has(h,CONNECTED) { return -4076 }
+    if name != 0 && family_of(name) != 2 && family_of(name) != 23 { return -4071 }
+    0
+}
+@export("uv_udp_send") pub fn uv_udp_send(req: u64, h: u64, buffers: u64, count: u32, name: u64, callback: u64) -> i32 { provide { std.Unsafe } { provide { Win, Uv, Sock } {
+let checked = check_target(h,name)
+if checked != 0 { return checked }
+if name != 0 { let bound = bind_udp(h,family_of(name))
+if bound != 0 { return bound } }
+let l = load64(h + U_LOOP)
+let o = new_op(OP_UDP_SEND,l,h,req)
+if o == 0 { return -4057 }
+setup_req(req,5u32)
+store64(req + 112u64,h)
+store64(req + 120u64,callback)
+let size = buffers_size(buffers,count)
+store64(o + O_A,size)
+store64(h + 96u64,load64(h + 96u64) + size)
+store64(h + 104u64,load64(h + 104u64) + 1u64)
+count_req(l,true)
+launched(h,o,sock_code(Sock.send_to(load64(h + 112u64),buffers,count,0u64,0u32,name,if name == 0 { 0i32 } else { name_size(family_of(name)) },o,0u64)))
+0i32
+} } }
+priv fn finish_udp_send(o: u64) needs { std.Unsafe, Win, Uv } {
+    let h = load64(o + O_HANDLE)
+    let req = load64(o + O_REQ)
+    let status = op_status(o)
+    if status != 0 && has(h,CLOSING) { status = -4081 }
+    store64(h + 96u64,load64(h + 96u64) - load64(o + O_A))
+    store64(h + 104u64,load64(h + 104u64) - 1u64)
+    count_req(load64(h + U_LOOP),false)
+    end_op(o)
+    if load64(req + 120u64) != 0 { Uv.status(load64(req + 120u64),req,status) }
+}
+priv fn try_send(h: u64, buffers: u64, count: u32, name: u64) -> i32 needs { std.Unsafe, Win, Sock } {
+    let checked = check_target(h,name)
+    if checked != 0 { return checked }
+    if load64(h + 104u64) != 0 { return -4088 }
+    if name != 0 { let bound = bind_udp(h,family_of(name))
+if bound != 0 { return bound } }
+    let sent = alloc(8u64)
+    let result = Sock.send_to(load64(h + 112u64),buffers,count,sent,0u32,name,if name == 0 { 0i32 } else { name_size(family_of(name)) },0u64,0u64)
+    let status = if result == 0 { load32(sent).to_i32() } else { sock_status() }
+    free_mem(sent)
+    status
+}
+@export("uv_udp_try_send") pub fn uv_udp_try_send(h: u64, buffers: u64, count: u32, name: u64) -> i32 { provide { std.Unsafe } { provide { Win, Uv, Sock } {
+try_send(h,buffers,count,name)
+} } }
+@export("uv_udp_try_send2") pub fn uv_udp_try_send2(h: u64, count: u32, buffers: u64, counts: u64, names: u64, flags: u32) -> i32 { provide { std.Unsafe } { provide { Win, Uv, Sock } {
+if count == 0 { return -4071 }
+if flags != 0 { return -4071 }
+for i in 0u64..count.to_u64() { let status = try_send(h,load64(buffers + i * 8u64),load32(counts + i * 4u64),load64(names + i * 8u64))
+if status < 0 { return if i == 0 { status } else { i.to_i32() } } }
+count.to_i32()
+} } }
+
+@export("uv_udp_recv_start") pub fn uv_udp_recv_start(h: u64, allocate: u64, callback: u64) -> i32 { provide { std.Unsafe } { provide { Win, Uv, Sock } {
+if has(h,CLOSING) || allocate == 0 || callback == 0 { return -4071 }
+if has(h,READING) { return -4084 }
+let status = bind_udp(h,2i32)
+if status != 0 { return status }
+store64(h + D_ALLOC,allocate)
+store64(h + D_READ,callback)
+mark(h,READING,true)
+start_handle(h)
+queue_udp(h)
+0i32
+} } }
+@export("uv_udp_recv_stop") pub fn uv_udp_recv_stop(h: u64) -> i32 { provide { std.Unsafe } { provide { Win, Uv, Sock } {
+mark(h,READING,false)
+stop_handle(h)
+0i32
+} } }
+priv fn queue_udp(h: u64) needs { std.Unsafe, Win, Sock } {
+    if load64(h + D_OP) != 0 || !has(h,READING) || has(h,CLOSING) { return }
+    let o = new_op(OP_UDP_READ,load64(h + U_LOOP),h,0u64)
+    if o == 0 { return }
+    store64(h + D_OP,o)
+    // MSG_PEEK with an empty buffer completes when a datagram waits and leaves it queued.
+    store32(o + O_C,2u32)
+    launched(h,o,sock_code(Sock.receive(load64(h + 112u64),o + 112u64,1u32,0u64,o + O_C,o,0u64)))
+}
+priv fn finish_udp_read(o: u64, _size: u32) needs { std.Unsafe, Win, Uv, Sock } {
+    let h = load64(o + O_HANDLE)
+    let status = op_status(o)
+    store64(h + D_OP,0u64)
+    end_op(o)
+    // An empty peek of a waiting datagram ends with "message too long".
+    if status == -4065 || status == 0 || status == -4026 || status == -4094 { read_datagrams(h) }
+    else if has(h,READING) && !has(h,CLOSING) {
+        let b = alloc(16u64)
+        Uv.alloc(load64(h + D_ALLOC),h,65536u64,b)
+        Uv.received(load64(h + D_READ),h,status.to_i64(),b,0u64,0u32)
+        free_mem(b)
+    }
+    queue_udp(h)
+}
+priv fn read_datagrams(h: u64) needs { std.Unsafe, Win, Uv, Sock } {
+    let info = alloc(64u64)
+    for _turn in 0u32..32u32 {
+        if !has(h,READING) || has(h,CLOSING) { break }
+        let b = alloc(16u64)
+        Uv.alloc(load64(h + D_ALLOC),h,65536u64,b)
+        if load64(b + 8u64) == 0 || load32(b) == 0 { Uv.received(load64(h + D_READ),h,-4060i64,b,0u64,0u32)
+free_mem(b)
+break }
+        store32(info + 4u64,0u32)
+        storei(info + 8u64,28i32)
+        let result = Sock.receive_from(load64(h + 112u64),b,1u32,info,info + 4u64,info + 16u64,info + 8u64,0u64,0u64)
+        let code = if result == 0 { 0i32 } else { Sock.wsa_error() }
+        if code == 0 { Uv.received(load64(h + D_READ),h,load32(info).to_i64(),b,info + 16u64,0u32) }
+        else if code == 10040 { Uv.received(load64(h + D_READ),h,load32(b).to_i64(),b,info + 16u64,2u32) }
+        else if code == 10035 { Uv.received(load64(h + D_READ),h,0i64,b,0u64,0u32) }
+        else { Uv.received(load64(h + D_READ),h,sys_error(code.to_u32()).to_i64(),b,0u64,0u32) }
+        free_mem(b)
+        if code != 0 && code != 10040 { break }
+    }
+    free_mem(info)
+}
+priv fn close_udp(h: u64) needs { std.Unsafe, Sock } {
+    mark(h,READING,false)
+    if load64(h + 112u64) != 0 { let _ = Sock.close(load64(h + 112u64)) }
+    store64(h + 112u64,0u64)
+}
+@export("uv_udp_using_recvmmsg") pub fn uv_udp_using_recvmmsg(_h: u64) -> i32 { provide { std.Unsafe } { provide { Win, Uv, Sock } {
+0i32
+} } }
+@export("uv_udp_get_send_queue_size") pub fn uv_udp_get_send_queue_size(h: u64) -> u64 { provide { std.Unsafe } { provide { Win, Uv, Sock } {
+load64(h + 96u64)
+} } }
+@export("uv_udp_get_send_queue_count") pub fn uv_udp_get_send_queue_count(h: u64) -> u64 { provide { std.Unsafe } { provide { Win, Uv, Sock } {
+load64(h + 104u64)
+} } }
+
+/// Sets an option that has separate IPv4 and IPv6 numbers.
+priv fn udp_option(h: u64, four: i32, six: i32, value: i32) -> i32 needs { std.Unsafe, Win, Sock } {
+    let s = load64(h + 112u64)
+    if s == 0 { return -4083 }
+    let v6 = loadi(h + D_FAMILY) == 23
+    if set_int(s,if v6 { 41i32 } else { 0i32 },if v6 { six } else { four },value) == 0 { 0i32 } else { sock_status() }
+}
+@export("uv_udp_set_broadcast") pub fn uv_udp_set_broadcast(h: u64, on: i32) -> i32 { provide { std.Unsafe } { provide { Win, Uv, Sock } {
+if load64(h + 112u64) == 0 { return -4083 }
+if set_int(load64(h + 112u64),0xffffi32,32i32,on) == 0 { 0i32 } else { sock_status() }
+} } }
+@export("uv_udp_set_ttl") pub fn uv_udp_set_ttl(h: u64, ttl: i32) -> i32 { provide { std.Unsafe } { provide { Win, Uv, Sock } {
+if ttl < 1 || ttl > 255 { -4071i32 } else { udp_option(h,4i32,4i32,ttl) }
+} } }
+@export("uv_udp_set_multicast_ttl") pub fn uv_udp_set_multicast_ttl(h: u64, ttl: i32) -> i32 { provide { std.Unsafe } { provide { Win, Uv, Sock } {
+if ttl < -1 || ttl > 255 { -4071i32 } else { udp_option(h,10i32,10i32,ttl) }
+} } }
+@export("uv_udp_set_multicast_loop") pub fn uv_udp_set_multicast_loop(h: u64, on: i32) -> i32 { provide { std.Unsafe } { provide { Win, Uv, Sock } {
+udp_option(h,11i32,11i32,on)
+} } }
+/// Parses an address into a zeroed sockaddr. Returns its family, or 0.
+priv fn parse_name(text: u64, name: u64) -> i32 needs { std.Unsafe, Win, Sock } {
+    if parse_ip(2i32,text,name + 4u64) == 0 { store16(name,2u16)
+return 2 }
+    if parse_ip(23i32,text,name + 8u64) == 0 { store16(name,23u16)
+return 23 }
+    0
+}
+priv fn scope_of(text: u64) -> u32 needs { std.Unsafe, Win } {
+    let value = text_at(text,c_len(text))
+    let .Some(at) = std.text.find_sub_in(value,0u64,value.len(),"%") else { return 0 }
+    let n = 0u32
+    for i in (at + 1u64)..value.len() {
+        let c = value.byte(i)
+        if c < '0' || c > '9' || n > 100000000 { return 0 }
+        n = n * 10u32 + (c - '0').to_u32()
+    }
+    n
+}
+priv fn membership(h: u64, group: u64, local: u64, source: u64, join: bool) -> i32 needs { std.Unsafe, Win, Sock } {
+    let p = alloc(320u64)
+    let family = parse_name(group,p)
+    if family == 0 { free_mem(p)
+return -4071 }
+    let bound = bind_udp(h,family)
+    if bound != 0 { free_mem(p)
+return bound }
+    let s = load64(h + 112u64)
+    let result = -1i32
+    let bad = false
+    if source != 0 {
+        // GROUP_SOURCE_REQ: interface index, group sockaddr, source sockaddr.
+        let request = p + 32u64
+        store32(request,if local == 0 { 0u32 } else { scope_of(local) })
+        let _ = Win.copy(request + 8u64,p,28u64)
+        bad = parse_name(source,request + 136u64) != family
+        if family == 2 && !bad {
+            // The IPv4 form is three addresses: group, source, interface.
+            let old = p
+            store32(old,load32(request + 12u64))
+            let own = alloc(32u64)
+            if local != 0 { bad = parse_ip(2i32,local,own + 4u64) != 0 }
+            store32(old + 4u64,load32(request + 140u64))
+            store32(old + 8u64,load32(own + 4u64))
+            free_mem(own)
+            if !bad { result = Sock.set_option(s,0i32,if join { 15i32 } else { 16i32 },old,12i32) }
+        } else if !bad { result = Sock.set_option(s,41i32,if join { 45i32 } else { 46i32 },request,264i32) }
+    } else if family == 2 {
+        let own = p + 32u64
+        if local != 0 { bad = parse_ip(2i32,local,own + 4u64) != 0 }
+        if !bad { store32(own,load32(p + 4u64))
+result = Sock.set_option(s,0i32,if join { 12i32 } else { 13i32 },own,8i32) }
+    } else {
+        store32(p + 24u64,if local == 0 { 0u32 } else { scope_of(local) })
+        result = Sock.set_option(s,41i32,if join { 12i32 } else { 13i32 },p + 8u64,20i32)
+    }
+    let status = if bad { -4071i32 } else if result == 0 { 0i32 } else { sock_status() }
+    free_mem(p)
+    status
+}
+@export("uv_udp_set_membership") pub fn uv_udp_set_membership(h: u64, group: u64, local: u64, action: i32) -> i32 { provide { std.Unsafe } { provide { Win, Uv, Sock } {
+if action != 0 && action != 1 { -4071i32 } else { membership(h,group,local,0u64,action == 1) }
+} } }
+@export("uv_udp_set_source_membership") pub fn uv_udp_set_source_membership(h: u64, group: u64, local: u64, source: u64, action: i32) -> i32 { provide { std.Unsafe } { provide { Win, Uv, Sock } {
+if source == 0 || (action != 0 && action != 1) { -4071i32 } else { membership(h,group,local,source,action == 1) }
+} } }
+@export("uv_udp_set_multicast_interface") pub fn uv_udp_set_multicast_interface(h: u64, local: u64) -> i32 { provide { std.Unsafe } { provide { Win, Uv, Sock } {
+let s = load64(h + 112u64)
+if s == 0 { return -4083 }
+let p = alloc(32u64)
+let v6 = loadi(h + D_FAMILY) == 23
+let bad = false
+if v6 { store32(p,if local == 0 { 0u32 } else { scope_of(local) }) } else if local != 0 { bad = parse_ip(2i32,local,p) != 0 }
+let status = if bad { -4071i32 } else if Sock.set_option(s,if v6 { 41i32 } else { 0i32 },9i32,p,4i32) == 0 { 0i32 } else { sock_status() }
+free_mem(p)
+status
+} } }
+
+// uv_poll_t: callback 96, socket 104, then private fields. A pool thread watches the socket and
+// posts one report at a time, so no private driver interface is needed.
+priv const P_EVENTS: u64 = 128u64
+priv const P_OP: u64 = 136u64
+priv const P_STOP: u64 = 144u64
+priv fn setup_poll(l: u64, h: u64, s: u64) -> i32 needs { std.Unsafe, Win, Sock } {
+    start_sockets()
+    let info = alloc(16u64)
+    storei(info + 8u64,4i32)
+    let ok = Sock.get_option(s,0xffffi32,0x1008i32,info,info + 8u64) == 0
+    free_mem(info)
+    if !ok { return sock_status() }
+    set_nonblocking(s)
+    setup_handle(l,h,8u32)
+    for i in 12u64..52u64 { store64(h + i * 8u64,0u64) }
+    store64(h + 104u64,s)
+    0
+}
+@export("uv_poll_init_socket") pub fn uv_poll_init_socket(l: u64, h: u64, s: u64) -> i32 { provide { std.Unsafe } { provide { Win, Uv, Sock } {
+setup_poll(l,h,s)
+} } }
+@export("uv_poll_init") pub fn uv_poll_init(l: u64, h: u64, fd: i32) -> i32 { provide { std.Unsafe } { provide { Win, Uv, Sock } {
+let s = file_of(fd)
+if s == 0 { -4083i32 } else { setup_poll(l,h,s) }
+} } }
+// Events: 1 readable, 2 writable, 4 disconnect, 8 priority.
+@export("uv_poll_start") pub fn uv_poll_start(h: u64, events: i32, callback: u64) -> i32 { provide { std.Unsafe } { provide { Win, Uv, Sock } {
+if (events & -16i32) != 0 { return -4071 }
+if has(h,CLOSING) { return -4071 }
+stop_poll(h)
+if events == 0 { return 0 }
+store64(h + 96u64,callback)
+storei(h + P_EVENTS,events)
+start_handle(h)
+watch_socket(h)
+0i32
+} } }
+@export("uv_poll_stop") pub fn uv_poll_stop(h: u64) -> i32 { provide { std.Unsafe } { provide { Win, Uv, Sock } {
+stop_poll(h)
+0i32
+} } }
+priv fn watch_socket(h: u64) needs { std.Unsafe, Win } {
+    if load64(h + P_OP) != 0 { return }
+    let o = new_op(OP_POLL,load64(h + U_LOOP),h,0u64)
+    if o == 0 { return }
+    store64(h + P_OP,o)
+    store64(o + O_A,load64(h + 104u64))
+    storei(o + O_C,loadi(h + P_EVENTS))
+    submit_op(o,WORK_POLL)
+}
+/// Waits until the socket is ready or the watcher is told to stop. O_B holds the stop flag.
+priv fn run_poll(o: u64) needs { std.Unsafe, Win, Sock } {
+    let events = loadi(o + O_C)
+    let want = (if (events & 1i32) != 0 { 256i32 } else { 0i32 }) | (if (events & 2i32) != 0 { 16i32 } else { 0i32 }) | (if (events & 8i32) != 0 { 512i32 } else { 0i32 })
+    let p = alloc(16u64)
+    store64(p,load64(o + O_A))
+    store16(p + 8u64,want.to_u16())
+    let ready = 0i32
+    let status = 0i32
+    let lock = process_state() + G_LOCK
+    let turn = 0u32
+    loop {
+        Win.lock(lock)
+        let stop = load64(o + O_B) != 0
+        Win.unlock(lock)
+        if stop { break }
+        store16(p + 10u64,0u16)
+        // Short waits keep stopping quick. A ready socket returns at once.
+        let n = Sock.poll(p,1u32,if turn < 20 { 2i32 } else { 15i32 })
+        turn += 1u32
+        if n < 0 { status = sock_status()
+break }
+        if n == 0 { continue }
+        let got = load16(p + 10u64).to_i32()
+        if (got & 4i32) != 0 { status = -4083
+break }
+        if (got & 256i32) != 0 { ready = ready | (events & 1i32) }
+        if (got & 16i32) != 0 { ready = ready | (events & 2i32) }
+        if (got & 512i32) != 0 { ready = ready | (events & 8i32) }
+        // Hang-up and errors wake every interest, because the next call reports the cause.
+        if (got & 3i32) != 0 { ready = ready | (events & 7i32) }
+        if ready != 0 { break }
+        Win.sleep(5u32)
+    }
+    free_mem(p)
+    storei(o + O_C,ready)
+    storei(o + O_STATUS,status)
+}
+priv fn stop_poll(h: u64) needs { std.Unsafe, Win } {
+    let o = load64(h + P_OP)
+    if o != 0 {
+        let lock = process_state() + G_LOCK
+        Win.lock(lock)
+        store64(o + O_B,1u64)
+        Win.unlock(lock)
+        store64(h + P_OP,0u64)
+    }
+    stop_handle(h)
+}
+priv fn finish_poll(o: u64) needs { std.Unsafe, Win, Uv } {
+    let h = load64(o + O_HANDLE)
+    let mine = load64(h + P_OP) == o
+    let status = loadi(o + O_STATUS)
+    let ready = loadi(o + O_C)
+    if mine { store64(h + P_OP,0u64) }
+    end_op(o)
+    if !mine || !has(h,ACTIVE) || has(h,CLOSING) { return }
+    if status != 0 { stop_handle(h) }
+    Uv.polled(load64(h + 96u64),h,status,ready)
+    if has(h,ACTIVE) && !has(h,CLOSING) { watch_socket(h) }
+}

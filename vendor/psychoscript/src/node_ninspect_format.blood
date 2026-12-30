@@ -1,0 +1,137 @@
+namespace ps
+
+priv fn ni_strip(mut vm: Vm, state: Slot, input: Slot) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    let pattern = nd_get(mut vm,state,"ansi")
+    if val_is_undef(pattern) {
+        let regexp = nd_global(mut vm,"RegExp")
+        let source = nd_str(mut vm,r#"[\u001B\u009B][[\]()#;?]*(?:(?:(?:(?:;[-a-zA-Z\d/#&.:=?%@~_]+)*|[a-zA-Z\d]+(?:;[-a-zA-Z\d/#&.:=?%@~_]*)*)?(?:\u0007|\u001B\u005C|\u009C))|(?:(?:\d{1,4}(?:;\d{0,4})*)?[\dA-PR-TZcf-ntqry=><~]))"#)
+        let global = nd_str(mut vm,"g")
+        pattern = nd_new(mut vm,regexp,[source,global])
+        nd_set(mut vm,state,"ansi",pattern)
+    }
+    let empty = nd_str(mut vm,"")
+    nd_invoke(mut vm,input,"replace",[pattern,empty])
+}
+
+priv fn ni_native_protos(mut vm: Vm) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    let set = nd_global(mut vm,"Set")
+    let native = nd_new(mut vm,set,[])
+    let global = vm.global_obj
+    for k in ops_own_keys_full(mut vm,global,true,false) {
+        let name = str_get_utf8(vm.strs,k.key)
+        if name.len() == 0 || name.byte(0u64) < 65 || name.byte(0u64) > 90 { continue }
+        if obj_get_own(vm.heap,global,k.key,false) is .Some(p) {
+            if (p.flags & PROP_ACCESSOR) != 0 || !ops_is_callable(vm,p.val) { continue }
+            let proto = nd_get(mut vm,p.val,"prototype")
+            if val_is_obj(proto) { let _ = nd_invoke(mut vm,native,"add",[proto]) }
+        }
+    }
+    native
+}
+
+priv fn ni_use_string(mut vm: Vm, state: Slot, v: Slot) -> bool needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    if !val_is_obj(v) || ops_is_callable(vm,v) { return true }
+    let key = str_intern(mut vm.strs,"toString")
+    if ops_obj_kind(vm,val_as_id(v)) == KIND_ERROR && !bi_core_has_own(vm,v,key,false) { return true }
+    let p = v
+    while val_is_obj(p) && !bi_core_has_own(vm,p,key,false) && !bi_core_has_own(vm,p,SYM_TO_PRIMITIVE,true) {
+        p = bi_core_proto_slot(vm,val_as_id(p))
+    }
+    if !val_is_obj(p) || val_as_id(p) == vm.protos.object_proto { return false }
+    let set = nd_get(mut vm,state,"native")
+    let present = nd_invoke(mut vm,set,"has",[p])
+    !ops_truthy(vm,present)
+}
+
+priv fn ni_specifier(mut vm: Vm, state: Slot, opts: Slot, code: u8, v: Slot) -> str needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    if code == 99 { return "" }
+    if code == 79 { return ni_inspect(mut vm,state,[v,opts]) }
+    if code == 115 || code == 111 {
+        if code == 115 {
+            if val_is_num(v) || val_is_big(v) { return ni_scalar(mut vm,v,false) }
+            if ni_use_string(mut vm,state,v) { return ni_string(mut vm,v) }
+        }
+        let config = nd_obj(mut vm)
+        let _copy = ops_object_spread(mut vm,config,opts)
+        if code == 115 {
+            nd_set(mut vm,config,"compact",val_num(3.0))
+            nd_set(mut vm,config,"colors",SLOT_FALSE)
+            nd_set(mut vm,config,"depth",val_num(0.0))
+        } else {
+            nd_set(mut vm,config,"showHidden",SLOT_TRUE)
+            nd_set(mut vm,config,"showProxy",SLOT_TRUE)
+            nd_set(mut vm,config,"depth",val_num(4.0))
+        }
+        return ni_inspect(mut vm,state,[v,config])
+    }
+    if code == 106 {
+        let json = nd_global(mut vm,"JSON")
+        let result = nd_invoke(mut vm,json,"stringify",[v])
+        if vm.has_exception && !vm.has_fatal {
+            let err = ni_catch(mut vm)
+            let message = nd_get(mut vm,err,"message")
+            let lower = nd_invoke(mut vm,message,"toLowerCase",[])
+            let text = nd_text(mut vm,lower)
+            if text.contains("circular") || text.contains("cyclic") { return "[Circular]" }
+            vm_throw(mut vm,err)
+            return ""
+        }
+        return nd_text(mut vm,result)
+    }
+    if val_is_sym(v) { return "NaN" }
+    if code != 102 && val_is_big(v) { return ni_scalar(mut vm,v,false) }
+    let fn_name = if code == 100 { "Number" } else if code == 105 { "parseInt" } else { "parseFloat" }
+    let convert = nd_global(mut vm,fn_name)
+    let result = nd_call(mut vm,convert,SLOT_UNDEF,[v])
+    if code == 100 && val_is_obj(v) && !ops_is_callable(vm,v) { return nd_text(mut vm,result) }
+    ni_scalar(mut vm,result,false)
+}
+
+priv fn ni_format(mut vm: Vm, state: Slot, args: Vec<Slot>, with_opts: bool) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    let opts = if with_opts { bi_core_arg(args,0u64) } else { nd_obj(mut vm) }
+    if !val_is_obj(opts) || ops_is_callable(vm,opts) {
+        let bad = nd_internal(mut vm,"badType")
+        let key = nd_str(mut vm,"inspectOptions")
+        let kind = nd_str(mut vm,"of type object")
+        let err = nd_call(mut vm,bad,SLOT_UNDEF,[key,kind,opts])
+        vm_throw(mut vm,err)
+        return SLOT_UNDEF
+    }
+    let start = if with_opts { 1u64 } else { 0u64 }
+    let first = bi_core_arg(args,start)
+    let out = ""
+    let at = start
+    if val_is_str(first) {
+        if args.len() == start+1u64 { return first }
+        let fmt = str_get_utf8(vm.strs,val_as_id(first))
+        at += 1u64
+        let i = 0u64
+        let from = i
+        while i+1u64 < fmt.len() && !vm.has_exception && !vm.has_fatal {
+            if fmt.byte(i) != 37 { i += 1u64; continue }
+            let code = fmt.byte(i+1u64)
+            if code != 37 && (at >= args.len() || bi_web_find_byte("sdifjoOc",code,0u64) < 0) { i += 1u64; continue }
+            out.push(fmt[from..i])
+            if code == 37 { out.push("%") }
+            else {
+                let mark = vm.stack.len()
+                out.push(ni_specifier(mut vm,state,opts,code,args[at]))
+                vm.stack.truncate(mark)
+                at += 1u64
+            }
+            i += 2u64
+            from = i
+        }
+        out.push(fmt[from..fmt.len()])
+    }
+    for i in at..args.len() {
+        if vm.has_exception || vm.has_fatal { break }
+        if i > start { out.push(" ") }
+        let mark = vm.stack.len()
+        let v = args[i]
+        if val_is_str(v) { out.push(str_get_utf8(vm.strs,val_as_id(v))) }
+        else { out.push(ni_inspect(mut vm,state,[v,opts])) }
+        vm.stack.truncate(mark)
+    }
+    nd_str(mut vm,out)
+}

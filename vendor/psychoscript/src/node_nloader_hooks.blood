@@ -1,0 +1,117 @@
+namespace ps
+
+// Each registration retains the previous loader, including a user-supplied
+// Module._load. Callback contexts and continuations stay alive through closures.
+priv fn nl_register(mut vm: Vm, hooks: Slot) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    if !nl_check(mut vm,"object",hooks,"hooks") { return SLOT_UNDEF }
+    let f = nl_field(mut vm,"Module")
+    let old = nd_get(mut vm,f,"_load")
+    let env = nd_obj(mut vm)
+    nd_set(mut vm,env,"hooks",hooks)
+    nd_set(mut vm,env,"old",old)
+    let load = nd_closure(mut vm,"",6500u64,2u8,env)
+    nd_set(mut vm,f,"_load",load)
+    let out = nd_obj(mut vm)
+    let undo = nd_closure(mut vm,"deregister",6501u64,0u8,env)
+    nd_set(mut vm,out,"deregister",undo)
+    out
+}
+priv fn nl_next_resolve(mut vm: Vm, name: Slot, parent: Slot) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    let n = nd_text(mut vm,name)
+    let url = SLOT_UNDEF
+    if nl_builtin(n) {
+        let bare = nl_builtin_name(n)
+        url = nd_str(mut vm,"node:${bare}")
+    } else {
+        let from = nl_parent(mut vm,parent,"x")
+        let file = nl_resolve(mut vm,name,from,SLOT_FALSE,SLOT_UNDEF,0u64)
+        url = nl_url(mut vm,file)
+    }
+    let out = nd_obj(mut vm)
+    nd_set(mut vm,out,"url",url)
+    nd_set(mut vm,out,"format",SLOT_UNDEF)
+    nd_set(mut vm,out,"shortCircuit",SLOT_TRUE)
+    out
+}
+priv fn nl_hook_resolve(mut vm: Vm, hooks: Slot, name: Slot, parent: Slot) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    let fn_resolve = nd_get(mut vm,hooks,"resolve")
+    if !ops_truthy(vm,fn_resolve) { return nl_next_resolve(mut vm,name,parent) }
+    let env = nd_obj(mut vm)
+    nd_set(mut vm,env,"parent",parent)
+    let next = nd_closure(mut vm,"next",6502u64,2u8,env)
+    let ctx = nd_obj(mut vm)
+    let conditions = nl_strings(mut vm,"node require")
+    nd_set(mut vm,ctx,"conditions",conditions)
+    let attrs = nd_obj(mut vm)
+    nd_set(mut vm,ctx,"importAttributes",attrs)
+    let filename = nl_opt(mut vm,parent,"filename")
+    let url = if ops_truthy(vm,filename) { nl_url(mut vm,filename) } else { SLOT_UNDEF }
+    nd_set(mut vm,ctx,"parentURL",url)
+    nd_call(mut vm,fn_resolve,hooks,[name,ctx,next])
+}
+priv fn nl_hook_load(mut vm: Vm, hooks: Slot, load: Slot, url: Slot, file: Slot, format: Slot, parent: Slot) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    let cache = nl_field(mut vm,"cache")
+    let path = nd_text(mut vm,file)
+    let prior = nd_get(mut vm,cache,path)
+    if ops_truthy(vm,prior) { return nd_get(mut vm,prior,"exports") }
+    let env = nd_obj(mut vm)
+    nd_set(mut vm,env,"file",file)
+    let next = nd_closure(mut vm,"",6503u64,0u8,env)
+    let ctx = nd_obj(mut vm)
+    nd_set(mut vm,ctx,"format",format)
+    let conditions = nl_list(mut vm,[])
+    nd_set(mut vm,ctx,"conditions",conditions)
+    let attrs = nd_obj(mut vm)
+    nd_set(mut vm,ctx,"importAttributes",attrs)
+    let result = nd_call(mut vm,load,hooks,[url,ctx,next])
+    if vm.has_exception || vm.has_fatal { return SLOT_UNDEF }
+    let m = nl_new_module(mut vm,file,parent,SLOT_UNDEF)
+    nd_set(mut vm,m,"filename",file)
+    nd_set(mut vm,cache,path,m)
+    let src = nd_get(mut vm,result,"source")
+    let code = if val_is_str(src) { src } else { nl_decode(mut vm,src,false) }
+    let typ = nl_text(mut vm,result,"format")
+    if typ == "json" {
+        let exports = nl_parse(mut vm,code)
+        nd_set(mut vm,m,"exports",exports)
+    } else {
+        let mode = if typ == "module" { SLOT_TRUE } else { SLOT_UNDEF }
+        let _ = nd_invoke(mut vm,m,"_compile",[code,file,mode])
+    }
+    if vm.has_exception || vm.has_fatal { nl_uncache(mut vm,cache,path)
+        return SLOT_UNDEF }
+    nd_set(mut vm,m,"loaded",SLOT_TRUE)
+    nd_get(mut vm,m,"exports")
+}
+priv fn nl_hook_call(mut vm: Vm, op: u64, env: Slot, a: Slot, b: Slot) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    if op == 6502 {
+        let parent = nd_get(mut vm,env,"parent")
+        return nl_next_resolve(mut vm,a,parent)
+    }
+    if op == 6503 {
+        let file = nd_get(mut vm,env,"file")
+        let bytes = nl_fs(mut vm,"readFileSync",[file])
+        let out = nd_obj(mut vm)
+        nl_kv(mut vm,out,"format","commonjs")
+        nd_set(mut vm,out,"source",bytes)
+        return out
+    }
+    let old = nd_get(mut vm,env,"old")
+    if op == 6501 {
+        let f = nl_field(mut vm,"Module")
+        nd_set(mut vm,f,"_load",old)
+        return SLOT_UNDEF
+    }
+    let hooks = nd_get(mut vm,env,"hooks")
+    let resolved = nl_hook_resolve(mut vm,hooks,a,b)
+    let load = nd_get(mut vm,hooks,"load")
+    let url = nd_get(mut vm,resolved,"url")
+    let text = nd_text(mut vm,url)
+    let file = if text.starts_with("file:") { nl_from_url(mut vm,url) } else { url }
+    if ops_truthy(vm,load) && !text.starts_with("node:") {
+        let format = nd_get(mut vm,resolved,"format")
+        return nl_hook_load(mut vm,hooks,load,url,file,format,b)
+    }
+    nd_call(mut vm,old,SLOT_UNDEF,[file,b])
+}
+

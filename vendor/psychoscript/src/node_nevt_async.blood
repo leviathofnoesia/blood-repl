@@ -1,0 +1,269 @@
+namespace ps
+
+// The iterator's two queues cannot both contain values. A new event goes
+// straight to the oldest waiter, otherwise it waits for a call to next().
+priv fn nevt_result(mut vm: Vm, value: Slot, done: bool) -> Slot {
+    let result = nd_obj(mut vm)
+    nd_set(mut vm,result,"value",value)
+    nd_set(mut vm,result,"done",val_bool(done))
+    result
+}
+
+priv fn nevt_promise(mut vm: Vm) -> Slot {
+    let pid = prom_new(mut vm)
+    if pid == PROM_BAD { return SLOT_UNDEF }
+    nd_root(mut vm,val_obj(pid))
+}
+
+priv fn nevt_settle(mut vm: Vm, promise: Slot, result: Slot, rejected: bool) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    if !prom_is_promise(vm,promise) { return SLOT_UNDEF }
+    if rejected { prom_reject(mut vm,val_as_id(promise),result) }
+    else { prom_resolve(mut vm,val_as_id(promise),result) }
+    promise
+}
+
+priv fn nevt_ready(mut vm: Vm, value: Slot, done: bool) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    let promise = nevt_promise(mut vm)
+    let result = nevt_result(mut vm,value,done)
+    nevt_settle(mut vm,promise,result,false)
+}
+
+priv fn nevt_listen(mut vm: Vm, target: Slot, key: Slot, f: Slot, once: bool, drop: bool) needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    if nevt_has(mut vm,target,if drop { "removeListener" } else { "on" }) {
+        let method = if drop { "removeListener" } else if once { "once" } else { "on" }
+        let _ = nd_invoke(mut vm,target,method,[key,f])
+    } else if nevt_has(mut vm,target,"addEventListener") {
+        let flags = nd_obj(mut vm)
+        nd_set(mut vm,flags,"once",val_bool(once))
+        let _ = nd_invoke(mut vm,target,if drop { "removeEventListener" } else { "addEventListener" },[key,f,flags])
+    } else { let _ = nevt_bad(mut vm,"badType","emitter","an instance of EventEmitter",target) }
+}
+
+priv fn nevt_connect(mut vm: Vm, ctx: Slot, drop: bool) needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    let target = nd_get(mut vm,ctx,"target")
+    let event = nd_get(mut vm,ctx,"event")
+    let once = nd_get(mut vm,ctx,"once").raw == SLOT_TRUE.raw
+    let got = nd_get(mut vm,ctx,"got")
+    nevt_listen(mut vm,target,event,got,once,drop)
+    if vm.has_exception { return }
+    let error = nd_str(mut vm,"error")
+    if !ops_strict_eq(vm,event,error) && nevt_has(mut vm,target,"on") {
+        let bad = nd_get(mut vm,ctx,"bad")
+        nevt_listen(mut vm,target,error,bad,once,drop)
+    }
+    let close = nd_get(mut vm,ctx,"close")
+    let keys = nd_get(mut vm,ctx,"closeKeys")
+    for key in nevt_items(vm,keys) { nevt_listen(mut vm,target,key,close,false,drop) }
+    let signal = nd_get(mut vm,ctx,"signal")
+    if !val_is_nullish(signal) {
+        let abort = nd_str(mut vm,"abort")
+        let stop = nd_get(mut vm,ctx,"stop")
+        nevt_listen(mut vm,signal,abort,stop,true,drop)
+    }
+}
+
+priv fn nevt_close(mut vm: Vm, ctx: Slot) needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    if nd_get(mut vm,ctx,"done").raw == SLOT_TRUE.raw { return }
+    nd_set(mut vm,ctx,"done",SLOT_TRUE)
+    nevt_connect(mut vm,ctx,true)
+    let waiters = nd_get(mut vm,ctx,"waiting")
+    if !val_is_obj(waiters) { return }
+    let queue = nd_invoke(mut vm,waiters,"splice",[val_num(0.0)])
+    for pending in nevt_items(vm,queue) {
+        let end = nevt_result(mut vm,SLOT_UNDEF,true)
+        let _ = nevt_settle(mut vm,pending,end,false)
+    }
+}
+
+priv fn nevt_flow(mut vm: Vm, ctx: Slot, queue: Slot, pause: bool) needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    let paused = nd_get(mut vm,ctx,"paused").raw == SLOT_TRUE.raw
+    if paused == pause { return }
+    let size = bi_core_array_len(vm,val_as_id(queue)).to_f64()
+    let mark = nd_get(mut vm,ctx,if pause { "high" } else { "low" })
+    let threshold = ops_to_number(mut vm,mark) ?? 0.0
+    if (pause && size > threshold) || (!pause && size < threshold) {
+        nd_set(mut vm,ctx,"paused",val_bool(pause))
+        let target = nd_get(mut vm,ctx,"target")
+        let method = if pause { "pause" } else { "resume" }
+        if nevt_has(mut vm,target,method) { let _ = nd_invoke(mut vm,target,method,[]) }
+    }
+}
+
+priv fn nevt_next(mut vm: Vm, ctx: Slot) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    let queue = nd_get(mut vm,ctx,"queue")
+    if val_is_obj(queue) && bi_core_array_len(vm,val_as_id(queue)) != 0 {
+        let value = nd_invoke(mut vm,queue,"shift",[])
+        nevt_flow(mut vm,ctx,queue,false)
+        return nevt_ready(mut vm,value,false)
+    }
+    let err = nd_get(mut vm,ctx,"error")
+    if !val_is_undef(err) {
+        nd_set(mut vm,ctx,"error",SLOT_UNDEF)
+        let promise = nevt_promise(mut vm)
+        return nevt_settle(mut vm,promise,err,true)
+    }
+    if nd_get(mut vm,ctx,"done").raw == SLOT_TRUE.raw { return nevt_ready(mut vm,SLOT_UNDEF,true) }
+    let promise = nevt_promise(mut vm)
+    let waiting = nd_get(mut vm,ctx,"waiting")
+    if val_is_obj(waiting) { bi_core_array_push(mut vm,val_as_id(waiting),promise) }
+    promise
+}
+
+priv fn nevt_deliver(mut vm: Vm, ctx: Slot, op: u64, args: Vec<Slot>) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    if nd_get(mut vm,ctx,"done").raw == SLOT_TRUE.raw { return SLOT_UNDEF }
+    let rejected = op != 1640
+    let value = bi_core_arg(args,0u64)
+    if op == 1642 {
+        let abort = nd_internal(mut vm,"abortError")
+        let signal = nd_get(mut vm,ctx,"signal")
+        value = nd_call(mut vm,abort,SLOT_UNDEF,[signal])
+    } else if op == 1646 {
+        let base = nd_global(mut vm,"Error")
+        if !(ops_instanceof(mut vm,value,base) ?? false) {
+            return nevt_bad(mut vm,"badType","EventEmitter.AsyncIterator","an instance of Error",value)
+        }
+    } else if !rejected { value = nevt_array(mut vm,args) }
+    let promise = nd_get(mut vm,ctx,"promise")
+    if val_is_obj(promise) {
+        nevt_close(mut vm,ctx)
+        let _ = nevt_settle(mut vm,promise,value,rejected)
+        return SLOT_UNDEF
+    }
+    let waiting = nd_get(mut vm,ctx,"waiting")
+    if val_is_obj(waiting) && bi_core_array_len(vm,val_as_id(waiting)) > 0 {
+        let pending = nd_invoke(mut vm,waiting,"shift",[])
+        if !rejected { value = nevt_result(mut vm,value,false) }
+        let _ = nevt_settle(mut vm,pending,value,rejected)
+    } else if rejected { nd_set(mut vm,ctx,"error",value) }
+    else {
+        let queue = nd_get(mut vm,ctx,"queue")
+        if val_is_obj(queue) {
+            bi_core_array_push(mut vm,val_as_id(queue),value)
+            nevt_flow(mut vm,ctx,queue,true)
+        }
+    }
+    if rejected { nevt_close(mut vm,ctx) }
+    SLOT_UNDEF
+}
+
+priv fn nevt_watch(mut vm: Vm, target: Slot, event: Slot, opts: Slot, signal: Slot, once: bool) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    let ctx = nd_obj(mut vm)
+    nd_set(mut vm,ctx,"target",target)
+    nd_set(mut vm,ctx,"event",event)
+    nd_set(mut vm,ctx,"signal",signal)
+    nd_set(mut vm,ctx,"once",val_bool(once))
+    for item in [("got",1640u64),("bad",1641u64),("stop",1642u64),("close",1643u64)] {
+        let f = nevt_bound(mut vm,ctx,item.1)
+        nd_set(mut vm,ctx,item.0,f)
+    }
+    let out = SLOT_UNDEF
+    if once {
+        out = nevt_promise(mut vm)
+        if !val_is_obj(out) { return SLOT_UNDEF }
+        nd_set(mut vm,ctx,"promise",out)
+    } else {
+        out = nd_obj(mut vm)
+        for key in ["queue","waiting"] {
+            let list = nevt_array(mut vm,[])
+            nd_set(mut vm,ctx,key,list)
+        }
+        for item in [("high","highWaterMark","highWatermark",9007199254740991.0f64),("low","lowWaterMark","lowWatermark",1.0f64)] {
+            let mark = nevt_option(mut vm,opts,item.1)
+            if val_is_nullish(mark) { mark = nevt_option(mut vm,opts,item.2) }
+            if val_is_nullish(mark) { mark = val_num(item.3) }
+            nd_set(mut vm,ctx,item.0,mark)
+        }
+        let close = nevt_option(mut vm,opts,"close")
+        if !val_is_nullish(close) {
+            let array = nd_global(mut vm,"Array")
+            let keys = nd_invoke(mut vm,array,"from",[close])
+            nd_set(mut vm,ctx,"closeKeys",keys)
+        }
+        let next = nevt_bound(mut vm,ctx,1644u64)
+        let end = nd_get(mut vm,ctx,"close")
+        let fail_fn = nevt_bound(mut vm,ctx,1646u64)
+        let iter = nd_func(mut vm,"[Symbol.asyncIterator]",1645u64,0u8)
+        nd_set(mut vm,out,"next",next)
+        nd_set(mut vm,out,"return",end)
+        nd_set(mut vm,out,"throw",fail_fn)
+        bi_core_def_sym(mut vm,val_as_id(out),SYM_ASYNC_ITERATOR,iter,PROP_DEFAULT)
+    }
+    nevt_connect(mut vm,ctx,false)
+    if once && vm.has_exception {
+        let err = vm.exception
+        vm.has_exception = false
+        return nevt_settle(mut vm,out,err,true)
+    }
+    out
+}
+
+priv fn nevt_abort_listener(mut vm: Vm, signal: Slot, f: Slot) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    if !ops_is_callable(vm,f) { return nevt_bad(mut vm,"badType","listener","of type function",f) }
+    let ctx = nd_obj(mut vm)
+    let aborted = nd_get(mut vm,signal,"aborted")
+    if ops_truthy(vm,aborted) {
+        let queue = nd_global(mut vm,"queueMicrotask")
+        let _ = nd_call(mut vm,queue,SLOT_UNDEF,[f])
+    } else {
+        let name = nd_str(mut vm,"abort")
+        nevt_listen(mut vm,signal,name,f,true,false)
+        nd_set(mut vm,ctx,"signal",signal)
+        nd_set(mut vm,ctx,"listener",f)
+    }
+    let out = nd_obj(mut vm)
+    let clear = nevt_bound(mut vm,ctx,1647u64)
+    let symbol = nd_global(mut vm,"Symbol")
+    let dispose = nd_get(mut vm,symbol,"dispose")
+    nevt_set(mut vm,out,dispose,clear)
+    out
+}
+
+priv fn nevt_async(mut vm: Vm, op: u64, ctx: Slot, args: Vec<Slot>) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    if op == 1643 {
+        nevt_close(mut vm,ctx)
+        return nevt_ready(mut vm,SLOT_UNDEF,true)
+    }
+    if op == 1644 { return nevt_next(mut vm,ctx) }
+    if op == 1645 { return ctx }
+    if op == 1647 {
+        let signal = nd_get(mut vm,ctx,"signal")
+        if !val_is_undef(signal) {
+            let f = nd_get(mut vm,ctx,"listener")
+            let abort = nd_str(mut vm,"abort")
+            nevt_listen(mut vm,signal,abort,f,false,true)
+            nd_set(mut vm,ctx,"signal",SLOT_UNDEF)
+        }
+        return SLOT_UNDEF
+    }
+    if op >= 1640 { return nevt_deliver(mut vm,ctx,op,args) }
+    let a = bi_core_arg(args,0u64)
+    let b = bi_core_arg(args,1u64)
+    let opts = bi_core_arg(args,2u64)
+    let need = nd_internal(mut vm,"need")
+    if op == 1621 && !val_is_undef(opts) {
+        let label = nd_str(mut vm,"options")
+        let _ = nd_invoke(mut vm,need,"object",[opts,label])
+        if vm.has_exception { return SLOT_UNDEF }
+    }
+    let signal = if op == 1620 { a } else { nevt_option(mut vm,opts,"signal") }
+    let label = nd_str(mut vm,if op == 1620 { "signal" } else { "options.signal" })
+    let _ = nd_invoke(mut vm,need,"signal",[signal,label])
+    if op == 1620 {
+        if vm.has_exception { return SLOT_UNDEF }
+        return nevt_abort_listener(mut vm,signal,b)
+    }
+    let aborted = nevt_option(mut vm,signal,"aborted")
+    if ops_truthy(vm,aborted) {
+        let abort = nd_internal(mut vm,"abortError")
+        let error = nd_call(mut vm,abort,SLOT_UNDEF,[signal])
+        vm_throw(mut vm,error)
+    }
+    if vm.has_exception {
+        if op == 1622 { return SLOT_UNDEF }
+        let err = vm.exception
+        vm.has_exception = false
+        let pending = nevt_promise(mut vm)
+        return nevt_settle(mut vm,pending,err,true)
+    }
+    nevt_watch(mut vm,a,b,opts,signal,op == 1621)
+}

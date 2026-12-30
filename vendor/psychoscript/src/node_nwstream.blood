@@ -1,0 +1,190 @@
+namespace ps
+
+priv const NW_CLASSES: [str; 17] = [
+    "ReadableStream","ReadableStreamDefaultReader","ReadableStreamBYOBReader",
+    "ReadableStreamBYOBRequest","ReadableByteStreamController","ReadableStreamDefaultController",
+    "TransformStream","TransformStreamDefaultController","WritableStream",
+    "WritableStreamDefaultController","WritableStreamDefaultWriter",
+    "ByteLengthQueuingStrategy","CountQueuingStrategy","TextEncoderStream",
+    "TextDecoderStream","CompressionStream","DecompressionStream"
+]
+
+priv fn nweb_getter(mut vm: Vm, p: Slot, name: str, op: u64) {
+    bi_core_getter(mut vm,val_as_id(p),name,BI_GLOBAL_FN,op.to_i64(),0u32,0i64)
+}
+
+priv fn nweb_method(mut vm: Vm, p: Slot, name: str, op: u64, len: u8) {
+    let f = nd_func(mut vm,name,op,len)
+    nd_hide(mut vm,p,name,f)
+}
+
+priv fn nweb_bind(mut vm: Vm, p: Slot, name: str, op: u64, env: Slot) {
+    let f = nd_closure(mut vm,name,op,1u8,env)
+    nd_hide(mut vm,p,name,f)
+}
+
+priv fn nwstream_module(mut vm: Vm, name: str) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    let api = nd_obj(mut vm)
+    let state_key = sym_new(mut vm,.Some("state"))
+    let internals = vm.hooks[4u64]
+    nd_hide(mut vm,internals,"webStreamKey",state_key)
+    nd_hide(mut vm,internals,"webStreamAPI",api)
+    let label = nd_str(mut vm,"nodejs.util.inspect.custom")
+    let custom = val_as_id(sym_call(mut vm,1i64,label))
+    let arities: [u8; 17] = [0,1,1,3,2,2,0,2,0,2,1,1,1,0,0,1,1]
+    for i in 0u64..17u64 {
+        let key = NW_CLASSES[i]
+        let cls = nd_ctor(mut vm,key,6100u64+i,arities[i])
+        let p = nd_obj(mut vm)
+        nd_hide(mut vm,cls,"prototype",p)
+        nd_hide(mut vm,p,"constructor",cls)
+        nd_set(mut vm,api,key,cls)
+        let tag = nd_str(mut vm,key)
+        obj_define_prop(mut vm.heap,val_as_id(p),SYM_TO_STRING_TAG,true,tag,0u8)
+        let show = nd_closure(mut vm,"value",6120u64,3u8,cls)
+        obj_define_prop(mut vm.heap,val_as_id(p),custom,true,show,PROP_HIDDEN)
+        if i == 0 {
+            nweb_getter(mut vm,p,"locked",6130u64)
+            nweb_method(mut vm,cls,"from",6200u64,1u8)
+            nweb_method(mut vm,p,"cancel",6131u64,1u8)
+            nweb_method(mut vm,p,"getReader",6132u64,1u8)
+            nweb_method(mut vm,p,"pipeTo",6220u64,1u8)
+            nweb_method(mut vm,p,"pipeThrough",6221u64,1u8)
+            nweb_method(mut vm,p,"tee",6210u64,0u8)
+            let values = nd_func(mut vm,"values",6204u64,0u8)
+            nd_hide(mut vm,p,"values",values)
+            obj_define_prop(mut vm.heap,val_as_id(p),SYM_ASYNC_ITERATOR,true,values,PROP_HIDDEN)
+        } else if i == 1 || i == 2 {
+            nweb_getter(mut vm,p,"closed",6133u64)
+            nweb_method(mut vm,p,"cancel",6134u64,1u8)
+            nweb_method(mut vm,p,"releaseLock",6135u64,0u8)
+            nweb_method(mut vm,p,"read",6135u64+i,if i == 1 { 0u8 } else { 1u8 })
+        } else if i == 3 {
+            nweb_getter(mut vm,p,"view",6145u64)
+            nweb_method(mut vm,p,"respond",6146u64,1u8)
+            nweb_method(mut vm,p,"respondWithNewView",6147u64,1u8)
+        } else if i == 4 || i == 5 {
+            nweb_getter(mut vm,p,"desiredSize",6138u64)
+            nweb_method(mut vm,p,"enqueue",6139u64,1u8)
+            nweb_method(mut vm,p,"close",6140u64,0u8)
+            nweb_method(mut vm,p,"error",6141u64,1u8)
+            if i == 4 { nweb_getter(mut vm,p,"byobRequest",6144u64) }
+        } else if i == 7 {
+            nweb_getter(mut vm,p,"desiredSize",6252u64)
+            nweb_method(mut vm,p,"enqueue",6253u64,1u8)
+            nweb_method(mut vm,p,"error",6254u64,1u8)
+            nweb_method(mut vm,p,"terminate",6255u64,0u8)
+        } else if i == 8 {
+            nweb_getter(mut vm,p,"locked",6160u64)
+            nweb_method(mut vm,p,"abort",6161u64,1u8)
+            nweb_method(mut vm,p,"close",6162u64,0u8)
+            nweb_method(mut vm,p,"getWriter",6163u64,0u8)
+        } else if i == 9 {
+            nweb_getter(mut vm,p,"signal",6164u64)
+            nweb_method(mut vm,p,"error",6165u64,1u8)
+        } else if i == 10 {
+            nweb_getter(mut vm,p,"closed",6166u64)
+            nweb_getter(mut vm,p,"ready",6167u64)
+            nweb_getter(mut vm,p,"desiredSize",6168u64)
+            nweb_method(mut vm,p,"abort",6169u64,1u8)
+            nweb_method(mut vm,p,"close",6170u64,0u8)
+            nweb_method(mut vm,p,"releaseLock",6171u64,0u8)
+            nweb_method(mut vm,p,"write",6172u64,1u8)
+        } else if i == 11 || i == 12 {
+            nweb_getter(mut vm,p,"highWaterMark",6121u64)
+            nweb_getter(mut vm,p,"size",6111u64+i)
+            let f = nd_func(mut vm,"size",6113u64+i,if i == 11 { 1u8 } else { 0u8 })
+            nd_hide(mut vm,api,if i == 11 { "byteSize" } else { "countSize" },f)
+        } else {
+            nweb_getter(mut vm,p,"readable",6250u64)
+            nweb_getter(mut vm,p,"writable",6251u64)
+            if i == 13 || i == 14 { nweb_getter(mut vm,p,"encoding",6280u64) }
+            if i == 14 {
+                nweb_getter(mut vm,p,"fatal",6281u64)
+                nweb_getter(mut vm,p,"ignoreBOM",6282u64)
+            }
+        }
+    }
+    nd_method(mut vm,api,"state",6126u64,1u8)
+    nd_method(mut vm,api,"ReadableStreamTee",6211u64,2u8)
+    api
+}
+
+priv fn nweb_ctor(mut vm: Vm, i: u64) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    let api = nd_internal(mut vm,"webStreamAPI")
+    nd_get(mut vm,api,NW_CLASSES[i])
+}
+
+priv fn nweb_make(mut vm: Vm, i: u64, args: Vec<Slot>) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    let cls = nweb_ctor(mut vm,i)
+    nd_new(mut vm,cls,args)
+}
+
+priv fn nweb_instance(mut vm: Vm, i: u64) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    let cls = nweb_ctor(mut vm,i)
+    let instance = vm_new_instance(mut vm,cls)
+    nd_root(mut vm,instance)
+}
+
+priv fn nweb_attach(mut vm: Vm, obj: Slot, s: Slot) needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    if !val_is_obj(obj) || vm.has_exception { return }
+    let key = nd_internal(mut vm,"webStreamKey")
+    obj_define_prop(mut vm.heap,val_as_id(obj),val_as_id(key),true,s,PROP_HIDDEN)
+}
+
+priv fn nweb_state(mut vm: Vm, obj: Slot) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    if !val_is_obj(obj) { return SLOT_UNDEF }
+    let key = nd_internal(mut vm,"webStreamKey")
+    if obj_get_own(vm.heap,val_as_id(obj),val_as_id(key),true) is .Some(prop) { return nd_root(mut vm,prop.val) }
+    SLOT_UNDEF
+}
+
+priv fn nwstream_call(mut vm: Vm, op: u64, receiver: Slot, args: Vec<Slot>, ctor: bool) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    let a = bi_core_arg(args,0u64)
+    let b = bi_core_arg(args,1u64)
+    let env = nd_env(vm)
+    if op <= 6116 {
+        if !ctor || (op >= 6103 && op <= 6105) || op == 6107 || op == 6109 {
+            return nweb_illegal(mut vm)
+        }
+        let obj = nweb_instance(mut vm,op-6100u64)
+        if op == 6100 || op == 6108 { return nweb_init(mut vm,obj,a,b,op == 6100) }
+        if op == 6101 || op == 6102 { return nweb_reader(mut vm,obj,a,op == 6102) }
+        if op == 6110 { return nweb_writer(mut vm,obj,a) }
+        if op == 6106 { return nweb_transform(mut vm,obj,a,b,bi_core_arg(args,2u64)) }
+        if op > 6112 { return nweb_codec(mut vm,obj,op,a,b) }
+        let h = nweb_opt(mut vm,a,"highWaterMark")
+        if val_is_undef(h) { return nweb_badtype(mut vm,"init.highWaterMark","of type number",h) }
+        let num = ops_to_number(mut vm,h) ?? 0.0
+        nd_hide(mut vm,obj,"_h",val_num(num))
+        return obj
+    }
+    if op == 6120 {
+        let name = nweb_text(mut vm,env,"name")
+        let s = nweb_state(mut vm,receiver)
+        let info = nd_obj(mut vm)
+        let locked = nd_get(mut vm,receiver,"locked")
+        if !val_is_undef(locked) { nd_set(mut vm,info,"locked",locked) }
+        let state = nweb_opt(mut vm,s,"state")
+        if !val_is_undef(state) { nd_set(mut vm,info,"state",state) }
+        let out = nd_call(mut vm,bi_core_arg(args,2u64),SLOT_UNDEF,[info,b])
+        let text = nd_text(mut vm,out)
+        return nd_str(mut vm,"$name $text")
+    }
+    if op == 6121 { return nd_get(mut vm,receiver,"_h") }
+    if op == 6122 || op == 6123 {
+        let api = nd_internal(mut vm,"webStreamAPI")
+        return nd_get(mut vm,api,if op == 6122 { "byteSize" } else { "countSize" })
+    }
+    if op == 6124 { return nd_get(mut vm,a,"byteLength") }
+    if op == 6125 { return val_num(1.0) }
+    if op == 6126 { return nweb_state(mut vm,a) }
+    if op == 6127 { return SLOT_UNDEF }
+    if op < 6160 { return nweb_read_op(mut vm,op,receiver,env,a,b) }
+    if op < 6200 { return nweb_write_op(mut vm,op,receiver,env,a) }
+    if op < 6210 || (op >= 6239 && op <= 6241) { return nweb_iter_op(mut vm,op,receiver,env,a,b) }
+    if op < 6220 { return nweb_tee_op(mut vm,op,receiver,env,a) }
+    if op < 6250 { return nweb_pipe_op(mut vm,op,receiver,env,a,b) }
+    if op < 6280 { return nweb_transform_op(mut vm,op,receiver,env,a,b) }
+    nweb_codec_op(mut vm,op,receiver,env,a,b)
+}

@@ -1,0 +1,199 @@
+namespace ps
+
+// Native fetch builtins. Both constructors expose the same body operations.
+// Request and response metadata is separate from the consumable byte source.
+priv fn nf_string(mut vm: Vm, obj: Slot, key: str, text: str) {
+    let s = nd_str(mut vm,text)
+    nd_set(mut vm,obj,key,s)
+}
+
+priv fn nf_text(mut vm: Vm, obj: Slot, key: str) -> str needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    let value = nd_get(mut vm,obj,key)
+    nd_text(mut vm,value)
+}
+
+priv fn nf_flag(mut vm: Vm, obj: Slot, key: str) -> bool needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    let v = nd_get(mut vm,obj,key)
+    ops_truthy(vm,v)
+}
+
+priv fn nf_is(mut vm: Vm, value: Slot, name: str) -> bool needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    if !val_is_obj(value) { return false }
+    let f = nd_global(mut vm,name)
+    if !val_is_obj(f) || vm.has_exception { return false }
+    ops_instanceof(mut vm,value,f) ?? false
+}
+
+priv fn nf_new(mut vm: Vm, name: str, args: Vec<Slot>) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    let ctor = nd_global(mut vm,name)
+    nd_new(mut vm,ctor,args)
+}
+
+priv fn nf_buffer(mut vm: Vm, name: str, args: Vec<Slot>) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    let buffer = nd_global(mut vm,"Buffer")
+    nd_invoke(mut vm,buffer,name,args)
+}
+
+priv fn nf_array(mut vm: Vm, args: Vec<Slot>) -> Slot {
+    let a = vm_args_array(mut vm,args,0u64)
+    nd_root(mut vm,a)
+}
+
+priv fn nf_bytes(mut vm: Vm, value: Slot) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    let blob = nd_load(mut vm,"internal/blob")
+    nd_invoke(mut vm,blob,"bytes",[value])
+}
+
+priv fn nf_record(mut vm: Vm, key: str, value: Slot) -> Slot {
+    let obj = nd_obj(mut vm)
+    nd_set(mut vm,obj,key,value)
+    obj
+}
+
+priv fn nf_set_type(mut vm: Vm, headers: Slot, mime: str) needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    if mime.len() == 0 { return }
+    let key = nd_str(mut vm,"content-type")
+    let has = nd_invoke(mut vm,headers,"has",[key])
+    if !ops_truthy(vm,has) {
+        let value = nd_str(mut vm,mime)
+        let _ = nd_invoke(mut vm,headers,"set",[key,value])
+    }
+}
+
+priv fn nf_take_error(mut vm: Vm) -> Slot {
+    let reason = vm.exception
+    let _ = nd_root(mut vm,reason)
+    vm.has_exception = false
+    vm.exception = SLOT_UNDEF
+    reason
+}
+
+priv fn nf_reject(mut vm: Vm, text: str, cause: Slot) -> Slot {
+    let err = vm_make_error(mut vm,"TypeError",text)
+    nd_hide(mut vm,err,"cause",cause)
+    vm_throw(mut vm,err)
+    SLOT_UNDEF
+}
+
+priv fn nf_async(mut vm: Vm, result: Slot) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    if vm.has_fatal { return SLOT_UNDEF }
+    if vm.has_exception {
+        let error = nf_take_error(mut vm)
+        return std_reject_promise(mut vm,error)
+    }
+    if prom_is_promise(vm,result) { return result }
+    std_resolve_promise(mut vm,result)
+}
+
+priv fn nf_then(mut vm: Vm, promise: Slot, op: u64, env: Slot) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    if vm.has_exception || vm.has_fatal { return SLOT_UNDEF }
+    let _ = nd_root(mut vm,promise)
+    let next = nd_closure(mut vm,"",op,1u8,env)
+    nd_invoke(mut vm,promise,"then",[next])
+}
+
+priv fn nf_method(mut vm: Vm, proto: Slot, key: str, op: u64, length: u8) {
+    let f = nd_func(mut vm,key,op,length)
+    nd_hide(mut vm,proto,key,f)
+}
+
+priv fn nf_getter(mut vm: Vm, proto: Slot, name: str, op: u64) {
+    let key = str_intern(mut vm.strs,name)
+    let get = nd_func(mut vm,"get $name",op,0u8)
+    let index = heap_alloc_accessor(mut vm.heap,get,SLOT_UNDEF)
+    obj_define_prop(mut vm.heap,val_as_id(proto),key,false,Slot { raw: index.to_u64() },PROP_ENUM | PROP_ACCESSOR)
+}
+
+priv fn nf_fields() -> Vec<str> {
+    ["type","url","redirected","status","ok","statusText","headers","method","destination","referrer",
+     "referrerPolicy","mode","credentials","cache","redirect","integrity","keepalive","isReloadNavigation",
+     "isHistoryNavigation","signal","duplex","attribute"]
+}
+
+priv fn nf_class(mut vm: Vm, result: Slot, body_proto: Slot, response: bool) needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    let name = if response { "Response" } else { "Request" }
+    let f = if response { nd_ctor(mut vm,name,3801u64,0u8) } else { nd_ctor(mut vm,name,3802u64,1u8) }
+    let proto = nd_obj(mut vm)
+    vm.heap.objs[val_as_id(proto).to_u64()].proto = val_as_id(body_proto).to_i32()
+    obj_define_prop(mut vm.heap,val_as_id(f),ATOM_PROTOTYPE,false,proto,PROP_FIXED)
+    nd_hide(mut vm,proto,"constructor",f)
+    nd_set(mut vm,result,name,f)
+    let tag = nd_str(mut vm,name)
+    obj_define_prop(mut vm.heap,val_as_id(proto),SYM_TO_STRING_TAG,true,tag,0u8)
+    let fields = nf_fields()
+    for i in 0u64..fields.len() {
+        if (response && i < 7) || (!response && (i == 1 || i >= 6)) {
+            nf_getter(mut vm,proto,fields[i],3900u64+i)
+        }
+    }
+    nf_method(mut vm,proto,"clone",if response { 3803u64 } else { 3804u64 },0u8)
+    if response {
+        nf_method(mut vm,f,"json",3805u64,1u8)
+        nf_method(mut vm,f,"redirect",3806u64,1u8)
+        nf_method(mut vm,f,"error",3807u64,0u8)
+        let sym = nd_global(mut vm,"Symbol")
+        let key = nd_str(mut vm,"nodejs.util.inspect.custom")
+        let id = nd_invoke(mut vm,sym,"for",[key])
+        let inspect = nd_func(mut vm,"inspect",3808u64,3u8)
+        if val_is_sym(id) { obj_define_prop(mut vm.heap,val_as_id(proto),val_as_id(id),true,inspect,PROP_HIDDEN) }
+    }
+}
+
+priv fn nfetch_module(mut vm: Vm, name: str) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    if name == "internal/fetch_http" { return nd_func(mut vm,"send",3809u64,3u8) }
+    let module = nd_obj(mut vm)
+    let proto = nd_obj(mut vm)
+    nf_getter(mut vm,proto,"body",3810u64)
+    nf_getter(mut vm,proto,"bodyUsed",3811u64)
+    let keys = ["text","json","blob","arrayBuffer","bytes","formData","textStream"]
+    for i in 0u64..keys.len() { nf_method(mut vm,proto,keys[i],3812u64+i,0u8) }
+    nd_method(mut vm,module,"fetch",3800u64,1u8)
+    nf_class(mut vm,module,proto,true)
+    nf_class(mut vm,module,proto,false)
+    module
+}
+
+priv fn nfetch_call(mut vm: Vm, op: u64, receiver: Slot, args: Vec<Slot>, ctor: bool) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    let a = bi_core_arg(args,0u64)
+    let b = bi_core_arg(args,1u64)
+    let c = bi_core_arg(args,2u64)
+    let env = nd_env(vm)
+    if op >= 3900 && op < 3922 {
+        let fields = nf_fields()
+        let meta = nd_get(mut vm,receiver,"!fetch")
+        return nd_get(mut vm,meta,fields[op-3900u64])
+    }
+    if op == 3800 {
+        let result = nf_fetch(mut vm,a,b)
+        return nf_async(mut vm,result)
+    }
+    if op == 3801 || op == 3802 {
+        if !ctor { vm_throw_type(mut vm,"Constructor requires new"); return SLOT_UNDEF }
+        let init = if val_is_nullish(b) { nd_obj(mut vm) } else { b }
+        if op == 3801 { return nf_response(mut vm,a,init) }
+        return nf_request(mut vm,a,init)
+    }
+    if op == 3803 || op == 3804 { return nf_clone(mut vm,receiver,op == 3803) }
+    if op >= 3805 && op <= 3807 { return nf_static(mut vm,op,a,b) }
+    if op == 3808 { return nf_inspect(mut vm,receiver,b,c) }
+    if op == 3809 { return nf_http(mut vm,a,b,c) }
+    if op == 3810 { return nf_stream(mut vm,receiver) }
+    if op == 3811 { return val_bool(nf_used(mut vm,receiver)) }
+    if op == 3813 {
+        let text = nd_invoke(mut vm,receiver,"text",[])
+        let promise = nf_async(mut vm,text)
+        return nf_then(mut vm,promise,3823u64,receiver)
+    }
+    if op >= 3812 && op <= 3817 {
+        let data = nf_consume(mut vm,receiver)
+        let promise = nf_async(mut vm,data)
+        return nf_then(mut vm,promise,op+10u64,receiver)
+    }
+    if op == 3818 { return nf_text_stream(mut vm,receiver) }
+    if op == 3819 { return nf_pull(mut vm,env,a) }
+    if op == 3820 { return nf_chunk(mut vm,env,a) }
+    if op == 3821 { return nf_chunk_error(mut vm,env,a) }
+    if op >= 3822 && op <= 3827 { return nf_convert(mut vm,op,env,a) }
+    if op == 3828 { return nf_http(mut vm,env,a,SLOT_UNDEF) }
+    SLOT_UNDEF
+}

@@ -1,0 +1,171 @@
+namespace ps
+
+priv fn ns_install_ops(mut vm: Vm, readable: Slot) needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    let proto = nd_get(mut vm,readable,"prototype")
+    let names = ["map","filter","flatMap","drop","take","compose","forEach","toArray","some","every","find","reduce"]
+    for i in 0u64..names.len() {
+        let n = if i < 5 { 0u8 } else if i == 7 { 1u8 } else if i == 11 { 3u8 } else { 2u8 }
+        let f = nd_closure(mut vm,names[i],4301u64+i,n,readable)
+        nd_set(mut vm,proto,names[i],f)
+    }
+}
+
+priv fn ns_compose(mut vm: Vm, source: Slot, target: Slot, opts: Slot) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    if !val_is_nullish(opts) {
+        let need = nd_internal(mut vm,"need")
+        let key = nd_str(mut vm,"options")
+        let _ = nd_invoke(mut vm,need,"object",[opts,key])
+    }
+    if ns_node(mut vm,target) {
+        let writable = ns_inspect(mut vm,4212u64,target,SLOT_UNDEF)
+        if !ops_truthy(vm,writable) {
+            let msg = nd_str(mut vm,"must be writable")
+            return ns_bad(mut vm,"badValue","stream",[target,msg])
+        }
+    }
+    let m = nd_load(mut vm,"stream")
+    let out = nd_invoke(mut vm,m,"compose",[source,target])
+    let signal = ns_opt(mut vm,opts,"signal")
+    if ops_truthy(vm,signal) {
+        let _ = ns_watch(mut vm,4224u64,SLOT_UNDEF,signal,out,SLOT_UNDEF)
+    }
+    out
+}
+
+priv fn ns_prepare_op(mut vm: Vm, mode: u64, ctx: Slot, args: Vec<Slot>) needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    let first = bi_core_arg(args,0u64)
+    let opts = bi_core_arg(args,if mode == 4308 { 0u64 } else if mode == 4312 { 2u64 } else { 1u64 })
+    let count = mode == 4304 || mode == 4305
+    let map = !count && mode != 4308 && mode != 4312
+    let need = nd_internal(mut vm,"need")
+    if !count && mode != 4308 {
+        let label = nd_str(mut vm,if mode == 4312 { "reducer" } else { "fn" })
+        let _ = nd_invoke(mut vm,need,"fn",[first,label])
+        nd_set(mut vm,ctx,"fn",first)
+    }
+    if !count && !val_is_nullish(opts) {
+        let label = nd_str(mut vm,"options")
+        let _ = nd_invoke(mut vm,need,"object",[opts,label])
+    }
+    let signal = ns_opt(mut vm,opts,"signal")
+    let _ = nd_invoke(mut vm,need,"signal",[signal])
+    if vm.has_exception { return }
+    let limit = 1.0
+    let extra = 0.0
+    if map {
+        let requested = ns_opt(mut vm,opts,"concurrency")
+        if !val_is_nullish(requested) {
+            let number = ops_to_number(mut vm,requested) ?? 0.0
+            limit = number.floor()
+            let key = nd_str(mut vm,"options.concurrency")
+            let _ = nd_invoke(mut vm,need,"int",[val_num(limit),key,val_num(1.0)])
+        }
+        let high = ns_opt(mut vm,opts,"highWaterMark")
+        extra = if val_is_nullish(high) { limit-1.0 } else { ops_to_number(mut vm,high) ?? 0.0 }
+        if !(extra > 0.0) { extra = 0.0 }
+        let signals = val_obj(bi_core_new_array(mut vm))
+        vm.stack.push(signals)
+        if ops_truthy(vm,signal) { let _ = nd_invoke(mut vm,signals,"push",[signal]) }
+        let abort = nd_global(mut vm,"AbortSignal")
+        signal = nd_invoke(mut vm,abort,"any",[signals])
+    } else if count {
+        let n = ops_to_number(mut vm,first) ?? 0.0
+        if n < 0.0 {
+            let bound = nd_str(mut vm,">= 0")
+            let _ = ns_bad(mut vm,"badRange","number",[bound,val_num(n)])
+            return
+        }
+        nd_set(mut vm,ctx,"left",val_num(if n > 0.0 { n } else { 0.0 }))
+    } else if mode == 4308 {
+        let result = val_obj(bi_core_new_array(mut vm))
+        nd_set(mut vm,ctx,"result",result)
+    } else {
+        if val_is_nullish(signal) {
+            let ctor = nd_global(mut vm,"AbortController")
+            let controller = nd_new(mut vm,ctor,[])
+            signal = nd_get(mut vm,controller,"signal")
+        }
+        nd_set(mut vm,ctx,"hasValue",val_bool(args.len()>1u64))
+        nd_set(mut vm,ctx,"result",bi_core_arg(args,1u64))
+    }
+    let queue = val_obj(bi_core_new_array(mut vm))
+    nd_set(mut vm,ctx,"queue",queue)
+    nd_set(mut vm,ctx,"signal",signal)
+    nd_set(mut vm,ctx,"limit",val_num(limit))
+    nd_set(mut vm,ctx,"capacity",val_num(limit+extra))
+    nd_set(mut vm,ctx,"mode",val_num(mode.to_f64()))
+}
+
+priv fn ns_request_op(mut vm: Vm, ctx: Slot) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    let pid = prom_new(mut vm)
+    if pid == PROM_BAD { return SLOT_UNDEF }
+    let pending = nd_root(mut vm,val_obj(pid))
+    nd_set(mut vm,ctx,"pending",pending)
+    if !ns_bool(mut vm,ctx,"started") && !ns_bool(mut vm,ctx,"ended") {
+        let src = nd_get(mut vm,ctx,"source")
+        let signal = nd_get(mut vm,ctx,"signal")
+        if ns_bool(mut vm,signal,"aborted") && ns_op_num(mut vm,ctx,"mode") == 4312.0 {
+            let e = ns_abort(mut vm,signal)
+            let noop = nd_func(mut vm,"",4329u64,0u8)
+            ns_listener(mut vm,src,"once","error",noop)
+            let _ = nd_invoke(mut vm,src,"destroy",[e])
+            prom_reject(mut vm,pid,e)
+            return pending
+        }
+        if iter_get_async(mut vm,src) is .Some(iterator) {
+            let raw = iter_unwrap_custom(vm,iterator)
+            nd_set(mut vm,ctx,"iterator",raw)
+            nd_set(mut vm,ctx,"started",SLOT_TRUE)
+        } else if !vm.has_exception { vm_throw_type(mut vm,"Expected a readable stream") }
+    }
+    if !vm.has_exception { ns_op_pump(mut vm,ctx) }
+    if vm.has_exception {
+        let err = ns_take(mut vm)
+        ns_op_reject(mut vm,ctx,err)
+    }
+    pending
+}
+
+priv fn ns_operator(mut vm: Vm, op: u64, receiver: Slot, args: Vec<Slot>, state: Slot) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    let first = bi_core_arg(args,0u64)
+    if op == 4300 { ns_install_ops(mut vm,first); return SLOT_UNDEF }
+    if op == 4306 { return ns_compose(mut vm,receiver,first,bi_core_arg(args,1u64)) }
+    if op == 4320 { return receiver }
+    if op == 4321 { return ns_request_op(mut vm,state) }
+    if op == 4322 {
+        ns_op_close(mut vm,state)
+        let done = iter_make_result(mut vm,SLOT_UNDEF,true)
+        return prom_static_resolve(mut vm,[done])
+    }
+    if op == 4329 { return SLOT_UNDEF }
+    if op >= 4323 {
+        let owner = if op == 4325 || op == 4326 { nd_get(mut vm,state,"owner") } else { state }
+        if op == 4324 { ns_op_reject(mut vm,state,first) }
+        else if op == 4325 || op == 4326 { ns_op_answer(mut vm,state,first,op == 4326) }
+        else { ns_op_receive(mut vm,state,first,op == 4327) }
+        if vm.has_exception {
+            let err = ns_take(mut vm)
+            ns_op_reject(mut vm,owner,err)
+        }
+        return SLOT_UNDEF
+    }
+    let ctx = nd_obj(mut vm)
+    nd_set(mut vm,ctx,"source",receiver)
+    ns_prepare_op(mut vm,op,ctx,args)
+    if op > 4305 {
+        if vm.has_exception {
+            let reason = ns_take(mut vm)
+            return prom_static_reject(mut vm,[reason])
+        }
+        return ns_request_op(mut vm,ctx)
+    }
+    if vm.has_exception { return SLOT_UNDEF }
+    let iterable = nd_obj(mut vm)
+    let identity = nd_func(mut vm,"",4320u64,0u8)
+    obj_define_prop(mut vm.heap,val_as_id(iterable),SYM_ASYNC_ITERATOR,true,identity,PROP_HIDDEN)
+    let next = ns_bind(mut vm,ctx,4321u64)
+    let close = ns_bind(mut vm,ctx,4322u64)
+    nd_set(mut vm,iterable,"next",next)
+    nd_set(mut vm,iterable,"return",close)
+    nd_invoke(mut vm,state,"from",[iterable])
+}

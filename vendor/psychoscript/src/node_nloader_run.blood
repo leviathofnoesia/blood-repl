@@ -1,0 +1,222 @@
+namespace ps
+
+priv fn nl_is_esm(mut vm: Vm, value: Slot) -> bool needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    if !val_is_obj(value) { return false }
+    let modules = nl_field(mut vm,"esModules")
+    let yes = nd_invoke(mut vm,modules,"has",[value])
+    ops_truthy(vm,yes)
+}
+priv fn nl_getter(mut vm: Vm, target: Slot, name: str, getter: Slot, flags: u8) {
+    let acc = heap_alloc_accessor(mut vm.heap,getter,SLOT_UNDEF)
+    let key = str_intern(mut vm.strs,name)
+    obj_define_prop(mut vm.heap,val_as_id(target),key,false,Slot { raw: acc.to_u64() },flags | PROP_ACCESSOR)
+}
+priv fn nl_namespace(mut vm: Vm, value: Slot, esm: bool) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    if esm || vm.has_exception { return value }
+    let spaces = nl_field(mut vm,"spaces")
+    if val_is_obj(value) {
+        let prior = nd_invoke(mut vm,spaces,"get",[value])
+        if !val_is_undef(prior) { return prior }
+    }
+    let ns = nd_obj(mut vm)
+    let symbol = nd_global(mut vm,"Symbol")
+    let tag = nd_get(mut vm,symbol,"toStringTag")
+    let label = nd_str(mut vm,"Module")
+    bi_core_def_sym(mut vm,val_as_id(ns),val_as_id(tag),label,PROP_FIXED)
+    if val_is_obj(value) {
+        let keys = nl_keys(mut vm,value)
+        for k in keys {
+            let name = nd_text(mut vm,k)
+            if name == "default" { continue }
+            let env = nd_obj(mut vm)
+            nd_set(mut vm,env,"value",value)
+            nd_set(mut vm,env,"key",k)
+            let getter = nd_closure(mut vm,"get",6424u64,0u8,env)
+            nl_getter(mut vm,ns,name,getter,PROP_ENUM)
+        }
+    }
+    bi_core_def(mut vm,val_as_id(ns),"default",value,PROP_DEFAULT | PROP_FIXED)
+    bi_core_def(mut vm,val_as_id(ns),"__esModule",SLOT_TRUE,PROP_FIXED)
+    if val_is_obj(value) { let _ = nd_invoke(mut vm,spaces,"set",[value,ns]) }
+    ns
+}
+priv fn nl_exports(mut vm: Vm, m: Slot) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    let value = nd_get(mut vm,m,"exports")
+    let esm = nl_is_esm(mut vm,value)
+    nl_namespace(mut vm,value,esm)
+}
+priv fn nl_decode(mut vm: Vm, value: Slot, base64: bool) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    let buffer = nd_global(mut vm,"Buffer")
+    let args: Vec<Slot> = [value]
+    if base64 { args.push(nd_str(mut vm,"base64")) }
+    let bytes = nd_invoke(mut vm,buffer,"from",args)
+    nd_invoke(mut vm,bytes,"toString",[])
+}
+priv fn nl_import(mut vm: Vm, name: Slot, from: Slot) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    let n = nd_text(mut vm,name)
+    if nl_builtin(n) {
+        let value = nl_load_builtin(mut vm,n)
+        return nl_namespace(mut vm,value,false)
+    }
+    let data = n.starts_with("data:")
+    let m = SLOT_UNDEF
+    if data {
+        let comma = nl_find(n,5u64,",")
+        if comma == n.len() { return nl_error(mut vm,"ERR_INVALID_URL","Invalid data URL") }
+        let mime = n[5u64..comma].clone()
+        let start = comma + 1u64
+        let payload = nd_str(mut vm,n[start..n.len()].clone())
+        let code = if mime.ends_with(";base64") { nl_decode(mut vm,payload,true) } else {
+            let decode = nd_global(mut vm,"decodeURIComponent")
+            nd_call(mut vm,decode,SLOT_UNDEF,[payload])
+        }
+        if nl_find(mime,0u64,"json") < mime.len() {
+            let parsed = nl_parse(mut vm,code)
+            return nl_namespace(mut vm,parsed,false)
+        }
+        m = nl_new_module(mut vm,name,SLOT_UNDEF,SLOT_UNDEF)
+        let _ = nl_run(mut vm,m,code,name,SLOT_TRUE)
+    } else {
+        let id = nl_no_query(mut vm,n)
+        let file = nl_resolve(mut vm,id,from,SLOT_TRUE,SLOT_UNDEF,0u64)
+        m = nl_open(mut vm,file,SLOT_UNDEF)
+    }
+    let pending = nd_get(mut vm,m,"_pending")
+    if ops_truthy(vm,pending) {
+        let done = nd_closure(mut vm,"",if data { 6431u64 } else { 6430u64 },0u8,m)
+        return nd_invoke(mut vm,pending,"then",[done])
+    }
+    if data { return nd_get(mut vm,m,"exports") }
+    nl_exports(mut vm,m)
+}
+priv fn nl_later(mut vm: Vm, name: Slot, from: Slot) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    let promise = nd_global(mut vm,"Promise")
+    let value = nl_import(mut vm,name,from)
+    if vm.has_exception {
+        let err = nl_take(mut vm)
+        return nd_invoke(mut vm,promise,"reject",[err])
+    }
+    nd_invoke(mut vm,promise,"resolve",[value])
+}
+priv fn nl_run_call(mut vm: Vm, op: u64, env: Slot, a: Slot) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    if op == 6424 {
+        let value = nd_get(mut vm,env,"value")
+        let key = nl_text(mut vm,env,"key")
+        return nd_get(mut vm,value,key)
+    }
+    if op == 6425 {
+        let m = nd_get(mut vm,env,"module")
+        let file = nd_get(mut vm,m,"filename")
+        if val_is_nullish(file) { file = nd_get(mut vm,env,"file") }
+        return nl_later(mut vm,a,file)
+    }
+    if op == 6426 || op == 6427 {
+        let file = nd_get(mut vm,env,"file")
+        if op == 6426 {
+            if nd_text(mut vm,file).starts_with("data:") { return file }
+            return nl_url(mut vm,file)
+        }
+        let name = nd_text(mut vm,a)
+        if nl_builtin(name) {
+            let bare = nl_builtin_name(name)
+            return nd_str(mut vm,"node:${bare}")
+        }
+        let target = nl_resolve(mut vm,a,file,SLOT_TRUE,SLOT_UNDEF,0u64)
+        return nl_url(mut vm,target)
+    }
+    if op == 6428 { nd_set(mut vm,env,"loaded",SLOT_TRUE) }
+    if op == 6430 { return nl_exports(mut vm,env) }
+    if op == 6431 { return nd_get(mut vm,env,"exports") }
+    SLOT_UNDEF
+}
+priv fn nl_ident(c: u8) -> bool {
+    (c >= 65 && c <= 90) || (c >= 97 && c <= 122) || (c >= 48 && c <= 57) || c == 95
+}
+priv fn nl_syntax(code: str, mode: Slot) -> bool {
+    if mode.raw == SLOT_TRUE.raw { return true }
+    let bytes = std.bytes.of_str(code)
+    for token in ["import","export"] {
+        let pos = 0u64
+        while pos < code.len() {
+            let i = nl_find(code,pos,token)
+            if i == code.len() { break }
+            pos = i + 6u64
+            let prev = if i == 0 { 0u8 } else { bytes[i-1u64] }
+            if nl_ident(prev) || (pos < code.len() && nl_ident(bytes[pos])) { continue }
+            if mode.raw != SLOT_FALSE.raw && prev != 46 && prev != 36 { return true }
+            if token == "import" {
+                while pos < code.len() && bytes[pos] <= 32 { pos += 1u64 }
+                if pos < code.len() && bytes[pos] == 40 { return true }
+            }
+        }
+    }
+    false
+}
+
+// Only the caller's source is compiled. The wrapper supplies the lexical
+// parameters that CommonJS and the VM's ESM lowerer expect.
+priv fn nl_run(mut vm: Vm, m: Slot, input: Slot, file: Slot, mode: Slot) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    if vm.has_exception || vm.has_fatal { return SLOT_UNDEF }
+    let code = nl_bom(nd_text(mut vm,input))
+    let path = nd_text(mut vm,file)
+    if code.starts_with("#!") {
+        let line = nl_find(code,0u64,"\n")
+        code = code[line..code.len()].clone()
+    }
+    let typed = path.ends_with(".ts") || path.ends_with(".mts") || path.ends_with(".cts")
+    let esm = ops_truthy(vm,mode)
+    if typed || nl_syntax(code,mode) {
+        let lowered = ps_lower_esm_to_cjs(code,typed,8388608u64)
+        if lowered.ok {
+            code = lowered.code.clone()
+            esm = lowered.is_esm
+        } else if esm || typed {
+            vm_throw_syntax(mut vm,"${lowered.error}\n    at ${path}")
+            return SLOT_UNDEF
+        }
+    }
+    let from = nl_parent(mut vm,m,"[eval]")
+    let req = nl_require_from(mut vm,from,m)
+    let dir = nl_path(mut vm,"dirname",[file])
+    let env = nd_obj(mut vm)
+    nd_set(mut vm,env,"module",m)
+    nd_set(mut vm,env,"file",file)
+    let meta = nd_obj(mut vm)
+    nd_set(mut vm,meta,"dirname",dir)
+    nd_set(mut vm,meta,"filename",file)
+    let getter = nd_closure(mut vm,"get url",6426u64,0u8,env)
+    nl_getter(mut vm,meta,"url",getter,PROP_ENUM)
+    nd_set(mut vm,meta,"main",SLOT_FALSE)
+    let resolve = nd_closure(mut vm,"resolve",6427u64,1u8,env)
+    nd_set(mut vm,meta,"resolve",resolve)
+    let later = nd_closure(mut vm,"",6425u64,1u8,env)
+    let exports = nd_get(mut vm,m,"exports")
+    if esm {
+        let seen = nl_field(mut vm,"esModules")
+        let _ = nd_invoke(mut vm,seen,"add",[exports])
+    }
+    if vm.has_exception || vm.has_fatal { return SLOT_UNDEF }
+    let strict = if esm { "\"use strict\";" } else { "" }
+    let params = "exports,require,module,__filename,__dirname,__import,__import_meta"
+    let body = "function(${params}){${strict}${code}\n}"
+    let f = run_body(mut vm,"return ${body}",path)
+    if vm.has_exception && esm && nl_find(code,0u64,"await") < code.len() {
+        let err = nl_take(mut vm)
+        if nl_text(mut vm,err,"name") != "SyntaxError" { vm_throw(mut vm,err)
+            return SLOT_UNDEF }
+        f = run_body(mut vm,"return async ${body}",path)
+    }
+    let _ = nd_root(mut vm,f)
+    let receiver = if esm { SLOT_UNDEF } else { exports }
+    let value = nd_call(mut vm,f,receiver,[exports,req,m,file,dir,later,meta])
+    if esm && prom_is_promise(vm,value) {
+        let done = nd_closure(mut vm,"",6428u64,0u8,m)
+        let pending = nd_invoke(mut vm,value,"then",[done])
+        nd_hide(mut vm,m,"_pending",pending)
+        let ignore = nd_func(mut vm,"",6429u64,0u8)
+        let _ = nd_invoke(mut vm,pending,"catch",[ignore])
+        return pending
+    }
+    SLOT_UNDEF
+}
+

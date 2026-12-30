@@ -1,0 +1,202 @@
+namespace blood_repl
+
+// Filesystem requests from the session's `fs` module. They run the same code as the libuv calls.
+
+// One byte per C runtime descriptor that this session opened.
+priv const G_FILES: u64 = 256u64
+priv const FILE_LIMIT: u64 = 8192u64
+priv const FILE_MAX: u64 = 67108864u64
+
+/// What the session may touch.
+@derive(Copy)
+priv struct Grants { read: bool, write: bool, net: bool, process: bool }
+
+/// A failed system call: the negative libuv status, its name and its text.
+priv fn status_fault(status: i32) -> ps.Return {
+    .Value { value: .Object { keys: ["errno","code","text"], values: [
+        .Number { value: status.to_f64() }, string_value(error_name(status)), string_value(error_text(status))
+    ] } }
+}
+priv fn own_file(fd: i32, state: i32) -> bool needs { std.Unsafe, Win } {
+    let g = process_state() + G_FILES
+    if fd < 3 || fd.to_u64() >= FILE_LIMIT { return false }
+    if load64(g) == 0 { store64(g,alloc(FILE_LIMIT)) }
+    let at = load64(g) + fd.to_u64()
+    let mine = load8(at) != 0
+    if state >= 0 { store8(at,state.to_u8()) }
+    mine
+}
+/// Closes every file the session left open.
+priv fn close_files() needs { std.Unsafe, Win } {
+    let list = load64(process_state() + G_FILES)
+    if list == 0 { return }
+    for fd in 3u64..FILE_LIMIT {
+        if load8(list + fd) != 0 { let _ = Win.close_fd(fd.to_i32()) }
+    }
+    store64(process_state() + G_FILES,0u64)
+    free_mem(list)
+}
+
+priv fn read_kind(kind: i32) -> bool {
+    match kind { 2 | 3 | 6 | 7 | 8 | 12 | 22 | 25 | 28 | 34 | 100 => true, _ => false }
+}
+priv fn may_use(kind: i32, flags: u64, grants: Grants) -> bool {
+    if kind == 1 { return grants.write || (grants.read && (flags & 0x70bu64) == 0) }
+    if read_kind(kind) { return grants.read || grants.write }
+    grants.write
+}
+
+/// `fs` takes the libuv request number, two paths, a descriptor, two numbers and optional bytes.
+/// 100 reads a whole file and 101 writes one.
+priv fn host_fs(args: Vec<ps.Value>, grants: Grants) -> ps.Return needs { std.Unsafe, Win } {
+    let kind = number_arg(args,0).to_i32()
+    let path = arg_text(args,1)
+    let other = arg_text(args,2)
+    let fd = number_arg(args,3).to_i32()
+    let first = number_arg(args,4)
+    let second = number_arg(args,5)
+    if !may_use(kind,if first >= 0.0 { first.to_u64() } else { 0u64 },grants) {
+        return fault(if read_kind(kind) || kind == 1 && grants.read == false { "Reading files requires --allow-read" } else { "Changing files requires --allow-write" })
+    }
+    let uses_fd = path.len() == 0 && (kind == 2 || kind == 3 || kind == 4 || kind == 8 || kind == 9 || kind == 11 || kind == 14 || kind == 15 || kind == 16 || kind == 100 || kind == 101)
+    if uses_fd && !own_file(fd,-1) { return status_fault(-4083) }
+    if kind == 100 { return read_whole(path,fd) }
+    let data: Vec<u8> = []
+    if args.len() > 6 && args[6u64] is .Bytes { data: given } { data = given.clone() }
+    if kind == 101 { return write_whole(path,fd,first.to_i32(),second.to_u64(),data) }
+
+    let req = alloc(512u64)
+    let a = if kind == 10 || kind == 11 || kind == 36 { first.to_bits() } else if first >= 0.0 { first.to_u64() } else { 0u64 }
+    let b = if kind == 10 || kind == 11 || kind == 36 { second.to_bits() } else if second >= 0.0 { second.to_u64() } else { 0u64 }
+    setup_req(req,6u32)
+    storei(req + R_KIND,kind)
+    storei(req + R_FD,fd)
+    store64(req + R_A,a)
+    store64(req + R_B,b)
+    if path.len() > 0 {
+        let raw = c_copy(std.bytes.of_str(path))
+        store64(req + R_PATH,raw)
+        store64(req + R_WIDE,to_wide(raw,path.len()).0)
+    }
+    if other.len() > 0 { store64(req + R_OTHER,wide_of(other)) }
+    let block = 0u64
+    let size = if kind == 3 { a } else { data.len() }
+    if kind == 3 || kind == 4 {
+        if size > FILE_MAX { free_request(req)
+        return fault("One transfer moves at most 64 MiB") }
+        block = alloc(size + 1u64)
+        if kind == 4 && size > 0 { let _ = Win.copy_in(block,data,size) }
+        let list = alloc(16u64)
+        store32(list,size.to_u32())
+        store64(list + 8u64,block)
+        store64(req + R_BUFS,list)
+        store64(req + R_A,1u64)
+        storel(req + R_B,if second < 0.0 { -1i64 } else { second.to_i64() })
+    }
+    run_fs(req)
+    let result = loadl(req + R_RESULT)
+    let out = if result < 0 { status_fault(result.to_i32()) } else { fs_value(req,kind,result,block) }
+    if kind == 1 && result >= 3 { let _ = own_file(result.to_i32(),1) }
+    if kind == 2 { let _ = own_file(fd,0) }
+    free_mem(block)
+    free_request(req)
+    out
+}
+priv fn free_request(req: u64) needs { std.Unsafe, Win } {
+    for at in [R_WIDE,R_OTHER,R_PATH,R_BUFS] { free_mem(load64(req + at)) }
+    if (load32(req + R_OWNS) & 1u32) != 0 { free_mem(load64(req + R_PTR)) }
+    free_mem(req)
+}
+priv fn fs_value(req: u64, kind: i32, result: i64, block: u64) -> ps.Return needs { std.Unsafe, Win } {
+    let p = load64(req + R_PTR)
+    if kind == 3 { return .Value { value: .Bytes { data: bytes_at(block,result.to_u64()) } } }
+    if kind == 6 || kind == 7 || kind == 8 { return .Value { value: stat_value(req + R_STAT) } }
+    if kind == 20 || kind == 25 || kind == 28 {
+        let at = if kind == 20 { load64(req + R_PATH) } else { p }
+        return .Value { value: string_value(c_text(at)) }
+    }
+    if kind == 22 || kind == 34 {
+        let items: Vec<ps.Value> = []
+        if kind == 34 {
+            for i in 0u64..11u64 { items.push(.Number { value: load64(p + i * 8u64).to_f64() }) }
+        } else {
+            for i in 0u64..result.to_u64() {
+                items.push(string_value(c_text(p + load64(p + i * 16u64))))
+                items.push(.Number { value: loadi(p + i * 16u64 + 8u64).to_f64() })
+            }
+        }
+        return .Value { value: .Array { items: items } }
+    }
+    number_return(result.to_f64())
+}
+/// Twelve numbers and four second-nanosecond pairs. The file number is text, as it can pass 2^53.
+priv fn stat_value(at: u64) -> ps.Value needs { std.Unsafe } {
+    let items: Vec<ps.Value> = []
+    for i in 0u64..12u64 {
+        if i == 6 { items.push(string_value("${load64(at + 48u64)}")) } else { items.push(.Number { value: load64(at + i * 8u64).to_f64() }) }
+    }
+    for i in 12u64..16u64 {
+        items.push(.Number { value: loadi(at + i * 8u64).to_f64() })
+        items.push(.Number { value: loadi(at + i * 8u64 + 4u64).to_f64() })
+    }
+    .Array { items: items }
+}
+priv fn read_whole(path: str, given: i32) -> ps.Return needs { std.Unsafe, Win } {
+    let file = 0u64
+    if path.len() > 0 {
+        let wide = wide_of(path)
+        file = Win.open_file(wide,0x120089u32,7u32,0u64,3u32,0x02000080u32,0u64)
+        free_mem(wide)
+        if file == 0xffffffffffffffffu64 { return status_fault(last_status()) }
+    } else { file = file_of(given) }
+    let info = alloc(24u64)
+    let size = 0u64
+    let folder = false
+    if Win.file_info(file,1i32,info,24u32) != 0 { size = load64(info + 8u64); folder = load8(info + 21u64) != 0 }
+    free_mem(info)
+    let out: Vec<u8> = []
+    let status = 0i32
+    if folder { status = -4068 }
+    else if size > FILE_MAX {
+        if path.len() > 0 { let _ = Win.close_handle(file) }
+        return fault("Reading a whole file is limited to 64 MiB. Use a stream or fs.readSync")
+    }
+    let room = if size < 65536 { 65536u64 } else { size + 1u64 }
+    let block = if status == 0 { alloc(room) } else { 0u64 }
+    while status == 0 {
+        let done: u32 = 0u32
+        if Win.read_file_now(file,block,room.to_u32(),mut done,0u64) == 0 {
+            let code = Win.last_error()
+            if code != 38 && code != 109 { status = sys_error(code) }
+            break
+        }
+        if done == 0 { break }
+        if out.len() + done.to_u64() > FILE_MAX { break }
+        let part = bytes_at(block,done.to_u64())
+        if out.len() == 0 { out = part } else { out.append_move(part) }
+        if size > 0 && out.len() == size { break }
+    }
+    free_mem(block)
+    if path.len() > 0 { let _ = Win.close_handle(file) }
+    if status != 0 { return status_fault(status) }
+    .Value { value: .Bytes { data: move out } }
+}
+priv fn write_whole(path: str, given: i32, flags: i32, mode: u64, data: Vec<u8>) -> ps.Return needs { std.Unsafe, Win } {
+    let fd = given
+    if path.len() > 0 {
+        let wide = wide_of(path)
+        let made = open_path(wide,flags.to_u64(),mode)
+        free_mem(wide)
+        if made < 0 { return status_fault(made.to_i32()) }
+        fd = made.to_i32()
+    }
+    let block = alloc(data.len() + 1u64)
+    if data.len() > 0 { let _ = Win.copy_in(block,data,data.len()) }
+    let status = 0i32
+    let done: u32 = 0u32
+    if data.len() > 0 && Win.write_file(file_of(fd),block,data.len().to_u32(),mut done,0u64) == 0 { status = last_status() }
+    free_mem(block)
+    if path.len() > 0 { let _ = Win.close_fd(fd) }
+    if status != 0 { return status_fault(status) }
+    number_return(done.to_f64())
+}

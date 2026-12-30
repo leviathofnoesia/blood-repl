@@ -1,0 +1,97 @@
+namespace blood_repl
+
+// libuv console handles and handle type detection. The console handle is at 272.
+
+/// Opens the calling program's CRT descriptors safely. Bad numbers give 0 instead of a crash.
+priv fn file_of(fd: i32) -> u64 needs { std.Unsafe, Win } {
+    if fd < 0 { return 0 }
+    quiet_crt()
+    let file = Win.fd_handle(fd)
+    if file == 0xffffffffffffffffu64 || file == 0xfffffffffffffffeu64 { 0u64 } else { file }
+}
+/// The C runtime calls this instead of ending the process on a bad descriptor.
+@export("br_quiet") pub fn br_quiet(_a: u64, _b: u64, _c: u64, _d: u32, _e: u64) { }
+priv fn quiet_crt() needs { std.Unsafe, Win } {
+    let g = process_state()
+    if load64(g + G_CONSOLE) != 0 { return }
+    store64(g + G_CONSOLE,1u64)
+    let _ = Win.invalid_handler(own_proc(c"br_quiet"))
+}
+
+@export("uv_guess_handle") pub fn uv_guess_handle(fd: i32) -> i32 { provide { std.Unsafe } { provide { Win, Uv, Sock } {
+let file = file_of(fd)
+if file == 0 { return 0 }
+let kind = Win.file_type(file)
+let mode: u32 = 0u32
+if kind == 2 { if Win.console_mode(file,mut mode) != 0 { 14i32 } else { 17i32 } } else if kind == 1 { 17i32 } else if kind == 3 { 7i32 } else { 0i32 }
+} } }
+@export("uv_tty_init") pub fn uv_tty_init(l: u64, h: u64, fd: i32, _readable: i32) -> i32 { provide { std.Unsafe } { provide { Win, Uv, Sock } {
+let file = file_of(fd)
+let mode: u32 = 0u32
+if file == 0 { return -4083 }
+if Win.console_mode(file,mut mode) == 0 { return last_status() }
+setup_stream(l,h,14u32,344u64)
+let events: u32 = 0u32
+let input = Win.console_events(file,mut events) != 0
+let own: u64 = 0u64
+let me = Win.process()
+if Win.duplicate(me,file,me,mut own,0u32,0i32,2u32) == 0 { return last_status() }
+store64(h + 272u64,own)
+mark(h,SYNC | CONNECTED | (if input { READABLE } else { WRITABLE | CONSOLE_OUT }),true)
+0i32
+} } }
+// Mode 0 is normal, 1 raw, 2 is raw for Unix only and 3 raw with VT input.
+@export("uv_tty_set_mode") pub fn uv_tty_set_mode(h: u64, mode: i32) -> i32 { provide { std.Unsafe } { provide { Win, Uv, Sock } {
+if has(h,CONSOLE_OUT) { return -4071 }
+let flags = if mode == 0 { 7u32 } else if mode == 1 { 8u32 } else if mode == 3 { 520u32 } else { return -4071 }
+let g = process_state()
+let file = load64(h + 272u64)
+let old: u32 = 0u32
+if load64(g + G_VTERM) == 0 && Win.console_mode(file,mut old) != 0 { store64(g + G_VTERM,(old.to_u64() << 32u64) | 1u64)
+store64(g + G_VTERM + 32u64,file) }
+if Win.set_console_mode(file,flags) == 0 { last_status() } else { 0i32 }
+} } }
+@export("uv_tty_reset_mode") pub fn uv_tty_reset_mode() -> i32 { provide { std.Unsafe } { provide { Win, Uv, Sock } {
+let g = process_state()
+if load64(g + G_VTERM) == 0 { return 0 }
+let ok = Win.set_console_mode(load64(g + G_VTERM + 32u64),(load64(g + G_VTERM) >> 32u64).to_u32()) != 0
+store64(g + G_VTERM,0u64)
+if ok { 0i32 } else { last_status() }
+} } }
+@export("uv_tty_get_winsize") pub fn uv_tty_get_winsize(h: u64, width: u64, height: u64) -> i32 { provide { std.Unsafe } { provide { Win, Uv, Sock } {
+let p = alloc(24u64)
+let ok = Win.console_size(load64(h + 272u64),p) != 0
+if ok { storei(width,load16(p).to_i32())
+storei(height,load16(p + 16u64).to_i32() - load16(p + 12u64).to_i32() + 1i32) }
+free_mem(p)
+if ok { 0i32 } else { last_status() }
+} } }
+@export("uv_tty_set_vterm_state") pub fn uv_tty_set_vterm_state(state: i32) { provide { std.Unsafe } { provide { Win, Uv, Sock } {
+store64(process_state() + G_VTSTATE,if state == 0 { 1u64 } else { 2u64 })
+} } }
+@export("uv_tty_get_vterm_state") pub fn uv_tty_get_vterm_state(out: u64) -> i32 { provide { std.Unsafe } { provide { Win, Uv, Sock } {
+let set = load64(process_state() + G_VTSTATE)
+if set != 0 { storei(out,if set == 1 { 0i32 } else { 1i32 })
+return 0 }
+let mode: u32 = 0u32
+let ok = Win.console_mode(Win.std_handle(0xfffffff5u32),mut mode) != 0
+storei(out,if ok && (mode & 4u32) == 0 { 1i32 } else { 0i32 })
+0i32
+} } }
+
+/// Writes UTF-8 text to a console with escape sequences enabled.
+priv fn write_console(file: u64, p: u64, size: u64) -> i32 needs { std.Unsafe, Win } {
+    let mode: u32 = 0u32
+    if Win.console_mode(file,mut mode) != 0 && (mode & 4u32) == 0 { let _ = Win.set_console_mode(file,mode | 5u32) }
+    let text = to_wide(p,size)
+    let at = 0u64
+    let status = 0i32
+    while at < text.1 && status == 0 {
+        let n = if text.1 - at > 8192 { 8192u64 } else { text.1 - at }
+        let done: u32 = 0u32
+        if Win.console_write(file,text.0 + at * 2u64,n.to_u32(),mut done,0u64) == 0 { status = last_status() }
+        at += if done == 0 { n } else { done.to_u64() }
+    }
+    free_mem(text.0)
+    status
+}

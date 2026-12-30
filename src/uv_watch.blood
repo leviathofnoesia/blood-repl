@@ -1,0 +1,259 @@
+namespace blood_repl
+
+// libuv file watching: change notifications and stat polling.
+
+// uv_fs_event_t: path 96, private 104..231, callback 232.
+priv const V_DIR: u64 = 104u64
+priv const V_FILTER: u64 = 112u64
+priv const V_SHORT: u64 = 120u64
+priv const V_OP: u64 = 128u64
+priv const V_FLAGS: u64 = 136u64
+
+@export("uv_fs_event_init") pub fn uv_fs_event_init(l: u64, h: u64) -> i32 { provide { std.Unsafe } { provide { Win, Uv, Sock } {
+setup_handle(l,h,3u32)
+for i in 12u64..34u64 { store64(h + i * 8u64,0u64) }
+0i32
+} } }
+@export("uv_fs_event_start") pub fn uv_fs_event_start(h: u64, callback: u64, path: u64, flags: u32) -> i32 { provide { std.Unsafe } { provide { Win, Uv, Sock } {
+start_fs_event(h,callback,path,flags)
+} } }
+priv fn start_fs_event(h: u64, callback: u64, path: u64, flags: u32) -> i32 needs { std.Unsafe, Win } {
+    if has(h,ACTIVE) || has(h,CLOSING) { return -4071 }
+    let text = c_text(path)
+    let wide = wide_of(text)
+    let kind = Win.attributes(wide)
+    if kind == 0xffffffffu32 { let status = last_status()
+free_mem(wide)
+return status }
+    let dir = text.clone()
+    if (kind & 16u32) == 0 {
+        // Watch the parent directory and report only this file name.
+        let cut = text.len()
+        while cut > 0 && text.byte(cut - 1u64) != '\\' && text.byte(cut - 1u64) != '/' { cut -= 1u64 }
+        dir = if cut == 0 { "." } else { text[0u64..cut].clone() }
+        store64(h + V_FILTER,wide_of(text[cut..text.len()]))
+        let short = alloc(65536u64)
+        let n = Win.short_path(wide,short,32768u32)
+        if n > 0 && n < 32768 {
+            let at = n.to_u64()
+            while at > 0 && load16(short + at * 2u64 - 2u64) != 92 && load16(short + at * 2u64 - 2u64) != 47 { at -= 1u64 }
+            store64(h + V_SHORT,wide_copy(short + at * 2u64))
+        }
+        free_mem(short)
+    }
+    free_mem(wide)
+    let name = wide_of(dir)
+    let file = Win.open_file(name,1u32,7u32,0u64,3u32,0x42000000u32,0u64)
+    free_mem(name)
+    if file == 0xffffffffffffffffu64 { let status = last_status()
+drop_watch(h)
+return status }
+    if !attach(load64(h + U_LOOP),file) { let status = last_status()
+let _ = Win.close_handle(file)
+drop_watch(h)
+return status }
+    store64(h + V_DIR,file)
+    store64(h + 96u64,c_copy(std.bytes.of_str(text)))
+    store64(h + 232u64,callback)
+    store32(h + V_FLAGS,flags)
+    start_handle(h)
+    let status = queue_changes(h)
+    if status != 0 { stop_fs_event(h) }
+    status
+}
+priv fn wide_copy(p: u64) -> u64 needs { std.Unsafe, Win } {
+    let n = wide_len(p) * 2u64
+    let out = alloc(n + 2u64)
+    if n > 0 { let _ = Win.copy(out,p,n) }
+    out
+}
+priv fn queue_changes(h: u64) -> i32 needs { std.Unsafe, Win } {
+    let o = new_op(OP_FS_EVENT,load64(h + U_LOOP),h,0u64)
+    let p = alloc(65536u64)
+    store64(o + O_B,p)
+    store64(h + V_OP,o)
+    if Win.watch_dir(load64(h + V_DIR),p,65536u32,if (load32(h + V_FLAGS) & 4u32) != 0 { 1i32 } else { 0i32 },0x17fu32,0u64,o,0u64) == 0 {
+        let status = last_status()
+        store64(h + V_OP,0u64)
+        free_mem(p)
+        end_op(o)
+        return status
+    }
+    0
+}
+priv fn finish_fs_event(o: u64, size: u32) needs { std.Unsafe, Win, Uv } {
+    let h = load64(o + O_HANDLE)
+    let status = op_status(o)
+    let p = load64(o + O_B)
+    let mine = load64(h + V_OP) == o
+    if mine { store64(h + V_OP,0u64) }
+    if mine && has(h,ACTIVE) && !has(h,CLOSING) {
+        if status != 0 { Uv.changed(load64(h + 232u64),h,0u64,0i32,status) }
+        // An empty result means the buffer overflowed, so something unknown changed.
+        else if size == 0 { Uv.changed(load64(h + 232u64),h,0u64,2i32,0i32) }
+        else { report_changes(h,p) }
+    }
+    free_mem(p)
+    end_op(o)
+    if mine && status == 0 && has(h,ACTIVE) && !has(h,CLOSING) {
+        let next = queue_changes(h)
+        if next != 0 { Uv.changed(load64(h + 232u64),h,0u64,0i32,next) }
+    }
+}
+priv fn report_changes(h: u64, p: u64) needs { std.Unsafe, Win, Uv } {
+    let at = p
+    loop {
+        let action = load32(at + 4u64)
+        let size = load32(at + 8u64).to_u64()
+        let name = from_wide(at + 12u64,size / 2u64)
+        let filter = load64(h + V_FILTER)
+        let short = load64(h + V_SHORT)
+        let match_long = filter != 0 && same_name(at + 12u64,size / 2u64,filter)
+        let show = filter == 0 || match_long || (short != 0 && same_name(at + 12u64,size / 2u64,short))
+        if show && has(h,ACTIVE) && !has(h,CLOSING) {
+            let shown = if filter != 0 { from_wide(filter,wide_len(filter)).0 } else { 0u64 }
+            Uv.changed(load64(h + 232u64),h,if shown != 0 { shown } else { name.0 },if action == 3 { 2i32 } else { 1i32 },0i32)
+            free_mem(shown)
+        }
+        free_mem(name.0)
+        if load32(at) == 0 || !has(h,ACTIVE) || has(h,CLOSING) { return }
+        at += load32(at).to_u64()
+    }
+}
+priv fn same_name(p: u64, units: u64, other: u64) -> bool needs { std.Unsafe, Win } { wide_len(other) == units && Win.compare(p,units.to_i32(),other,units.to_i32(),1i32) == 2 }
+priv fn drop_watch(h: u64) needs { std.Unsafe, Win } {
+    for at in [96u64,V_FILTER,V_SHORT] { free_mem(load64(h + at))
+store64(h + at,0u64) }
+}
+priv fn stop_fs_event(h: u64) needs { std.Unsafe, Win } {
+    if !has(h,ACTIVE) { return }
+    stop_handle(h)
+    let _ = Win.close_handle(load64(h + V_DIR))
+    store64(h + V_DIR,0u64)
+    store64(h + V_OP,0u64)
+    drop_watch(h)
+}
+@export("uv_fs_event_stop") pub fn uv_fs_event_stop(h: u64) -> i32 { provide { std.Unsafe } { provide { Win, Uv, Sock } {
+stop_fs_event(h)
+0i32
+} } }
+@export("uv_fs_event_getpath") pub fn uv_fs_event_getpath(h: u64, out: u64, size: u64) -> i32 { provide { std.Unsafe } { provide { Win, Uv, Sock } {
+if !has(h,ACTIVE) { return -4071 }
+sized_text(c_text(load64(h + 96u64)),out,size)
+} } }
+
+// uv_fs_poll_t keeps one pointer at 96: path, callback, interval, busy flag, handle, previous
+// status, then the previous stat, then a request, then the timer that drives it.
+priv const K_CALL: u64 = 8u64
+priv const K_EVERY: u64 = 16u64
+priv const K_BUSY: u64 = 24u64
+priv const K_HANDLE: u64 = 32u64
+priv const K_STATUS: u64 = 40u64
+priv const K_STARTED: u64 = 48u64
+priv const K_OLD: u64 = 64u64
+priv const K_REQ: u64 = 192u64
+priv const K_TIMER: u64 = 648u64
+@export("uv_fs_poll_init") pub fn uv_fs_poll_init(l: u64, h: u64) -> i32 { provide { std.Unsafe } { provide { Win, Uv, Sock } {
+setup_handle(l,h,4u32)
+store64(h + 96u64,0u64)
+0i32
+} } }
+@export("uv_fs_poll_start") pub fn uv_fs_poll_start(h: u64, callback: u64, path: u64, every: u32) -> i32 { provide { std.Unsafe } { provide { Win, Uv, Sock } {
+if has(h,ACTIVE) { return 0 }
+let l = load64(h + U_LOOP)
+let k = alloc(808u64)
+if k == 0 { return -4057 }
+store64(k,c_copy(std.bytes.of_str(c_text(path))))
+store64(k + K_CALL,callback)
+store64(k + K_EVERY,if every == 0 { 1u64 } else { every.to_u64() })
+store64(k + K_HANDLE,h)
+store64(h + 96u64,k)
+start_handle(h)
+watch_stat(l,k)
+0i32
+} } }
+priv fn watch_stat(l: u64, k: u64) needs { std.Unsafe, Win } {
+    store64(k + K_STARTED,now_ns() / 1000000u64)
+    store64(k + K_BUSY,1u64)
+    if submit(l,k,WORK_WATCH) != 0 { store64(k + K_BUSY,0u64) }
+}
+/// Reads the file state on the pool.
+priv fn run_watch(k: u64) needs { std.Unsafe, Win } {
+    let req = k + K_REQ
+    store64(req + 136u64,0u64)
+    let path = to_wide(load64(k),c_len(load64(k)))
+    let status = stat_path(path.0,req + 160u64,true)
+    free_mem(path.0)
+    storel(req + 136u64,status.to_i64())
+}
+priv fn finish_watch(k: u64) needs { std.Unsafe, Win, Uv } {
+    let h = load64(k + K_HANDLE)
+    if h == 0 { free_mem(load64(k))
+free_mem(k)
+return }
+    let l = load64(h + U_LOOP)
+    let now = k + K_REQ + 160u64
+    let status = loadl(k + K_REQ + 136u64).to_i32()
+    let before = loadi(k + K_STATUS)
+    let changed = false
+    if status != 0 {
+        changed = before != status
+        if changed { let none = alloc(128u64)
+storei(k + K_STATUS,status)
+Uv.stats(load64(k + K_CALL),h,status,k + K_OLD,none)
+free_mem(none) }
+    } else {
+        // Zero means the first look, which only records the state.
+        if before != 0 {
+            changed = before < 0
+            for i in 0u64..16u64 { if i != 12 && i != 9 && load64(now + i * 8u64) != load64(k + K_OLD + i * 8u64) { changed = true } }
+            if changed { Uv.stats(load64(k + K_CALL),h,0i32,k + K_OLD,now) }
+        }
+        let _ = Win.copy(k + K_OLD,now,128u64)
+        storei(k + K_STATUS,1i32)
+    }
+    // The callback may have stopped the watcher. The busy mark kept the record alive.
+    if load64(k + K_HANDLE) == 0 { free_mem(load64(k))
+free_mem(k)
+return }
+    store64(k + K_BUSY,0u64)
+    let t = k + K_TIMER
+    let every = load64(k + K_EVERY)
+    let spent = now_ns() / 1000000u64 - load64(k + K_STARTED)
+    setup_handle(l,t,13u32)
+    mark(t,INTERNAL,true)
+    set_ref(t,false)
+    store64(t,k)
+    let _ = start_timer(t,own_proc(c"br_restat"),every - spent % every,0u64)
+}
+@export("br_restat") pub fn br_restat(t: u64) { provide { std.Unsafe } { provide { Win, Uv, Sock } {
+let k = load64(t)
+let l = load64(t + U_LOOP)
+drop_timer(t)
+if load64(k + K_HANDLE) != 0 { watch_stat(l,k) }
+} } }
+/// Removes an internal timer from the loop without a close callback.
+priv fn drop_timer(t: u64) needs { std.Unsafe } {
+    unlink_timer(t)
+    unlink_handle(t)
+    store64(t + U_LOOP,0u64)
+}
+priv fn stop_fs_poll(h: u64) needs { std.Unsafe, Win } {
+    let k = load64(h + 96u64)
+    if !has(h,ACTIVE) || k == 0 { return }
+    stop_handle(h)
+    store64(h + 96u64,0u64)
+    store64(k + K_HANDLE,0u64)
+    if load64(k + K_BUSY) != 0 { return }
+    if load64(k + K_TIMER + U_LOOP) != 0 { drop_timer(k + K_TIMER) }
+    free_mem(load64(k))
+    free_mem(k)
+}
+@export("uv_fs_poll_stop") pub fn uv_fs_poll_stop(h: u64) -> i32 { provide { std.Unsafe } { provide { Win, Uv, Sock } {
+stop_fs_poll(h)
+0i32
+} } }
+@export("uv_fs_poll_getpath") pub fn uv_fs_poll_getpath(h: u64, out: u64, size: u64) -> i32 { provide { std.Unsafe } { provide { Win, Uv, Sock } {
+if !has(h,ACTIVE) { return -4071 }
+sized_text(c_text(load64(load64(h + 96u64))),out,size)
+} } }

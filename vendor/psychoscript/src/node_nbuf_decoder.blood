@@ -1,0 +1,116 @@
+namespace ps
+
+// StringDecoder keeps only the bytes that cannot yet be emitted. The codec itself
+// is shared with Buffer, including lone UTF-16 surrogates and invalid UTF-8.
+priv fn nbuf_decoder_module(mut vm: Vm) -> Slot {
+    let exports = nd_obj(mut vm)
+    let ctor = nd_ctor(mut vm,"StringDecoder",1540u64,1u8)
+    let proto = nd_obj(mut vm)
+    nd_hide(mut vm,ctor,"prototype",proto)
+    nd_hide(mut vm,proto,"constructor",ctor)
+    for item in [("_tail",1541u64,1u8),("write",1542u64,1u8),("end",1543u64,1u8),("text",1544u64,2u8)] {
+        let f = nd_func(mut vm,item.0,item.1,item.2)
+        nd_hide(mut vm,proto,item.0,f)
+    }
+    for item in [("lastNeed",1545u64),("lastTotal",1546u64)] {
+        let getter = nd_func(mut vm,"get ${item.0}",item.1,0u8)
+        let acc = heap_alloc_accessor(mut vm.heap,getter,SLOT_UNDEF)
+        let key = str_intern(mut vm.strs,item.0)
+        obj_define_prop(mut vm.heap,val_as_id(proto),key,false,Slot { raw: acc.to_u64() },PROP_ACCESSOR)
+    }
+    nd_set(mut vm,exports,"StringDecoder",ctor)
+    exports
+}
+
+priv fn nbuf_store_tail(mut vm: Vm, target: Slot, move bytes: Vec<u8>) {
+    if bi_typed_new_buf(mut vm,move bytes) is .Some(id) {
+        nd_set(mut vm,target,"_kept",val_obj(id))
+    }
+}
+
+priv fn nbuf_decoder_new(mut vm: Vm, enc: Slot) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    let raw = if val_is_undef(enc) || val_is_null(enc) { "utf8" } else { nd_text(mut vm,enc) }
+    let code = bi_typed_encoding_code(raw)
+    if code > 6 {
+        bi_typed_buf_throw_coded(mut vm,"TypeError","Unknown encoding: $raw","ERR_UNKNOWN_ENCODING")
+        return SLOT_UNDEF
+    }
+    let exports = nd_load(mut vm,"string_decoder")
+    let ctor = nd_get(mut vm,exports,"StringDecoder")
+    let obj = vm_new_instance(mut vm,ctor)
+    if !val_is_obj(obj) { return SLOT_UNDEF }
+    vm.stack.push(obj)
+    let names = ["utf8","hex","base64","base64url","latin1","ascii","utf16le"]
+    let encoding = nd_str(mut vm,names[code.to_u64()])
+    nd_set(mut vm,obj,"encoding",encoding)
+    nbuf_store_tail(mut vm,obj,[])
+    obj
+}
+
+priv fn nbuf_width(b: u8) -> u64 {
+    if b >= 0xf0 && b < 0xf8 { 4u64 }
+    else if b >= 0xe0 && b < 0xf0 { 3u64 }
+    else if b >= 0xc0 && b < 0xe0 { 2u64 }
+    else { 1u64 }
+}
+
+priv fn nbuf_tail(bytes: [u8], code: u8) -> u64 {
+    let n = bytes.len()
+    if code == 6 {
+        if n % 2u64 != 0 { return 1 }
+        if n >= 2 && (bytes[n - 1u64] & 0xfcu8) == 0xd8u8 { return 2 }
+    }
+    if code == 2 || code == 3 { return n % 3u64 }
+    if code == 0 {
+        let k = 1u64
+        while k <= 3 && k <= n {
+            let c = bytes[n - k]
+            if (c & 0xc0u8) != 0x80u8 { return if nbuf_width(c) > k { k } else { 0u64 } }
+            k += 1u64
+        }
+    }
+    0
+}
+
+priv fn nbuf_decoder_call(mut vm: Vm, op: u64, receiver: Slot, args: Vec<Slot>, ctor: bool) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    let input = bi_core_arg(args,0u64)
+    if op == 1540 {
+        if !ctor { vm_throw_type(mut vm,"Class constructor StringDecoder cannot be invoked without 'new'"); return SLOT_UNDEF }
+        return nbuf_decoder_new(mut vm,input)
+    }
+    let enc = nd_get(mut vm,receiver,"encoding")
+    let code = bi_typed_encoding_code(nd_text(mut vm,enc))
+    if op == 1544 {
+        nbuf_store_tail(mut vm,receiver,[])
+        input = nd_invoke(mut vm,input,"subarray",[bi_core_arg(args,1u64)])
+        if vm.has_exception { return SLOT_UNDEF }
+    }
+    let kept = nd_get(mut vm,receiver,"_kept")
+    let bytes = bi_typed_input_bytes(vm,kept) ?? []
+    if op == 1545 || op == 1546 {
+        let total = if bytes.len() == 0 { 0u64 }
+            else if code == 6 { if bytes.len() == 1 { 2u64 } else { 4u64 } }
+            else if code == 2 || code == 3 { 3u64 }
+            else { nbuf_width(bytes[0u64]) }
+        return val_num(if op == 1546 { total.to_f64() } else { total.to_f64() - bytes.len().to_f64() })
+    }
+    if val_is_str(input) && op != 1543 { return input }
+    if !val_is_str(input) && !(op == 1543 && val_is_undef(input)) {
+        if !val_is_obj(input) || bi_typed_view_of(vm,val_as_id(input)) is .None {
+            return nbuf_bad_type(mut vm,"buf","an instance of Buffer, TypedArray, or DataView",input)
+        }
+        let chunk = bi_typed_view_all_bytes(vm,val_as_id(input))
+        if op == 1541 { return val_num(nbuf_tail(chunk,code).to_f64()) }
+        if bytes.len() == 0 { bytes = move chunk }
+        else { for byte in chunk { bytes.push(byte) } }
+    }
+    let n = bytes.len()
+    let k = if op == 1543 { 0u64 } else { nbuf_tail(bytes,code) }
+    let tail: Vec<u8> = []
+    for i in (n - k)..n { tail.push(bytes[i]) }
+    bytes.truncate(n - k)
+    nbuf_store_tail(mut vm,receiver,move tail)
+    let sid = bi_typed_decode_bytes(mut vm,bytes,code)
+    if val_is_str(input) { return val_str(str_concat(mut vm.strs,val_as_id(input),sid)) }
+    val_str(sid)
+}

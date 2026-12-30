@@ -1,0 +1,191 @@
+namespace ps
+
+priv fn nfdir_magic(s: str) -> bool {
+    for ch in ["*","?","[","]","!","+","@","(",")","{","}"] {
+        if s.contains(ch) { return true }
+    }
+    false
+}
+
+// A segment never crosses a path separator. Quoting is done before handing the result to RegExp.
+priv fn nfdir_segment(mut vm: Vm, s: str) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    let b = std.bytes.of_str(s)
+    let close: Vec<str> = []
+    let out = "^"
+    if s.starts_with("*") || s.starts_with("?") || s.starts_with("[") { out.push("(?!\\.)") }
+    let i = 0u64
+    while i < b.len() {
+        let ch = b[i]
+        i += 1u64
+        if i < b.len() && b[i] == '(' && (ch == '?' || ch == '*' || ch == '+' || ch == '@' || ch == '!') {
+            close.push(if ch == '?' { ")?" } else if ch == '*' { ")*" } else if ch == '+' { ")+" } else if ch == '!' { ")[^\\\\]*" } else { ")" })
+            out.push(if ch == '!' { "(?!" } else { "(?:" })
+            i += 1u64
+        } else if ch == ')' && close.len() != 0 {
+            let last = close.len() - 1u64
+            out.push(close[last])
+            close.truncate(last)
+        } else if ch == '|' && close.len() != 0 { out.push("|") }
+        else if ch == '*' {
+            while i < b.len() && b[i] == '*' { i += 1u64 }
+            out.push("[^\\\\]*")
+        } else if ch == '?' { out.push("[^\\\\]") }
+        else if ch == '[' {
+            let end = i + 1u64
+            while end < b.len() && b[end] != ']' { end += 1u64 }
+            if end >= b.len() { out.push("\\[") }
+            else {
+                out.push("[")
+                if b[i] == '!' { out.push("^"); i += 1u64 }
+                out.push(std.text.replace(s[i..end].clone(),"\\","\\\\"))
+                out.push("]")
+                i = end + 1u64
+            }
+        } else {
+            if ch == '.' || ch == '+' || ch == '^' || ch == '$' || ch == '{' || ch == '}' || ch == '(' || ch == ')' || ch == '|' || ch == '\\' || ch == ']' { out.push("\\") }
+            let first = i - 1u64
+            while i < b.len() && (b[i] & 192u8) == 128u8 { i += 1u64 }
+            out.push(s[first..i])
+        }
+    }
+    out.push("$")
+    let cls = nd_global(mut vm,"RegExp")
+    let pattern = nd_str(mut vm,out)
+    let flags = nd_str(mut vm,"i")
+    nd_new(mut vm,cls,[pattern,flags])
+}
+
+priv fn nfdir_number(s: str) -> Option<i64> {
+    let b = std.bytes.of_str(s)
+    let minus = s.starts_with("-")
+    let start = if minus { 1u64 } else { 0u64 }
+    if b.len() <= start { return .None }
+    let n = 0i64
+    for i in start..b.len() {
+        if b[i] < '0' || b[i] > '9' || n > 900719925474099i64 { return .None }
+        n = n * 10i64 + b[i].to_i64() - 48i64
+    }
+    .Some(if minus { -n } else { n })
+}
+
+priv fn nfdir_braces(mut vm: Vm, s: str, depth: u64, mut out: Vec<str>) needs { std.sys.Clock } {
+    if depth > 128 || out.len() >= 65536 { vm_throw_range(mut vm,"Too many glob expansions"); return }
+    if !vm_check_limits(mut vm,s.len() + 1u64) { return }
+    let b = std.bytes.of_str(s)
+    let level = 0u64
+    let start = 0u64
+    let last = 0u64
+    let parts: Vec<str> = []
+    for i in 0u64..b.len() {
+        if b[i] == '{' {
+            if level == 0 { start = i; last = i + 1u64; parts.clear() }
+            level += 1u64
+        } else if level == 1 && b[i] == ',' {
+            parts.push(s[last..i].clone())
+            last = i + 1u64
+        } else if b[i] == '}' && level != 0 {
+            level -= 1u64
+            if level != 0 { continue }
+            let before = s[0u64..start].clone()
+            let after = s[i + 1u64..s.len()].clone()
+            if parts.len() != 0 {
+                parts.push(s[last..i].clone())
+                for part in parts {
+                    nfdir_braces(mut vm,"$before$part$after",depth + 1u64,mut out)
+                    if vm.has_exception || vm.has_fatal { return }
+                }
+                return
+            }
+            for j in last..i {
+                if b[j] != '.' || j + 1u64 >= i || b[j + 1u64] != '.' { continue }
+                let .Some(a) = nfdir_number(s[last..j]) else { break }
+                let .Some(z) = nfdir_number(s[j + 2u64..i]) else { break }
+                let n = a
+                loop {
+                    nfdir_braces(mut vm,"$before$n$after",depth + 1u64,mut out)
+                    if n == z || vm.has_exception || vm.has_fatal { return }
+                    n += if a < z { 1i64 } else { -1i64 }
+                }
+            }
+        }
+    }
+    out.push(s.clone())
+}
+
+priv fn nfdir_parts(s: str, walk: bool, win: bool) -> Vec<str> {
+    let b = std.bytes.of_str(s)
+    let list: Vec<str> = []
+    let start = 0u64
+    let i = 0u64
+    while i <= b.len() {
+        if i == b.len() || b[i] == '/' || (win && b[i] == '\\') {
+            let part = s[start..i].clone()
+            if !walk || (part.len() != 0 && (part != "." || s == ".")) { list.push(part) }
+            while i + 1u64 < b.len() && (b[i + 1u64] == '/' || (win && b[i + 1u64] == '\\')) { i += 1u64 }
+            start = i + 1u64
+        }
+        i += 1u64
+    }
+    list
+}
+
+priv fn nfdir_compile(mut vm: Vm, pattern: str, walk: bool, win: bool) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    let list = nfdir_array(mut vm)
+    for part in nfdir_parts(pattern,walk,win) {
+        let value = if part == "**" { SLOT_NULL }
+            else if walk && !nfdir_magic(part) { nd_str(mut vm,part) }
+            else { nfdir_segment(mut vm,part) }
+        if vm.has_exception || vm.has_fatal { return SLOT_UNDEF }
+        bi_core_array_push(mut vm,val_as_id(list),value)
+    }
+    list
+}
+
+priv fn nfdir_matcher(mut vm: Vm, pattern: Slot) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    nfdir_matcher_for(mut vm,pattern,true)
+}
+
+priv fn nfdir_matcher_for(mut vm: Vm, pattern: Slot, win: bool) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    let text = nd_text(mut vm,pattern)
+    let expanded: Vec<str> = []
+    nfdir_braces(mut vm,text,0u64,mut expanded)
+    let alternatives = nfdir_array(mut vm)
+    for item in expanded {
+        let compiled = nfdir_compile(mut vm,item,false,win)
+        if vm.has_exception || vm.has_fatal { return SLOT_UNDEF }
+        bi_core_array_push(mut vm,val_as_id(alternatives),compiled)
+    }
+    nd_closure(mut vm,"",if win { 4032u64 } else { 7024u64 },1u8,alternatives)
+}
+
+// Remember the last globstar so matching a long path does not recurse for every path component.
+priv fn nfdir_match(mut vm: Vm, path: Slot, win: bool) -> bool needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    let alternatives = val_as_id(nd_env(vm))
+    let parts = nfdir_parts(nd_text(mut vm,path),false,win)
+    for k in 0u64..bi_core_array_len(vm,alternatives) {
+        let id = val_as_id(bi_core_array_get(vm,alternatives,k))
+        let n = bi_core_array_len(vm,id)
+        let i = 0u64
+        let j = 0u64
+        let star = n
+        let retry = 0u64
+        while j < parts.len() {
+            if !vm_check_limits(mut vm,1u64) { return false }
+            if i < n {
+                let re = bi_core_array_get(vm,id,i)
+                if val_is_null(re) { star = i; retry = j; i += 1u64; continue }
+                let arg = nd_str(mut vm,parts[j])
+                let hit = nd_invoke(mut vm,re,"test",[arg])
+                if vm.has_exception || vm.has_fatal { return false }
+                if ops_truthy(vm,hit) { i += 1u64; j += 1u64; continue }
+            }
+            if star == n || parts[retry].starts_with(".") { break }
+            retry += 1u64
+            i = star + 1u64
+            j = retry
+        }
+        while i < n && val_is_null(bi_core_array_get(vm,id,i)) { i += 1u64 }
+        if i == n && j == parts.len() { return true }
+    }
+    false
+}

@@ -1,0 +1,28 @@
+namespace ps
+
+// A distinct kind prevents the property and numeric inline caches from
+// bypassing traps. The hidden property keeps the dispatch closure GC-live.
+priv const KIND_PROXY: u8 = 28u8
+
+priv fn proxy_new(mut vm: Vm, callback: Slot) -> Slot {
+    if !ops_is_callable(vm,callback) { vm_throw_type(mut vm,"Expected a proxy callback"); return SLOT_UNDEF }
+    let id = heap_alloc_obj(mut vm.heap,KIND_PROXY,vm.protos.object_proto.to_i32(),0u32)
+    obj_define_prop(mut vm.heap,id,0x40000000u32,true,callback,PROP_FIXED)
+    val_obj(id)
+}
+
+priv fn is_proxy(vm: Vm, receiver: Slot) -> bool {
+    val_is_obj(receiver) && vm.heap.objs[val_as_id(receiver)].kind == KIND_PROXY
+}
+
+priv fn proxy_dispatch(mut vm: Vm, obj: Slot, name: str, key: u32, sym: bool, value: Slot) -> Option<Slot>
+    needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    let id = val_as_id(obj)
+    let .Some(p) = obj_get_own(vm.heap,id,0x40000000u32,true) else {
+        vm_throw_type(mut vm,"Invalid proxy")
+        return .None
+    }
+    let op = val_str(str_intern(mut vm.strs,name))
+    let k = if sym { val_sym(key) } else { val_str(key) }
+    vm_call(mut vm,p.val,SLOT_UNDEF,[op,k,value])
+}

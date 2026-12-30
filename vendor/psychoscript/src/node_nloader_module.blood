@@ -1,0 +1,173 @@
+namespace ps
+
+priv fn nl_freeze(mut vm: Vm, value: Slot) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    let object = nd_global(mut vm,"Object")
+    nd_invoke(mut vm,object,"freeze",[value])
+}
+priv fn nl_public(mut vm: Vm, loader: Slot) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    let f = nd_get(mut vm,loader,"Module")
+    let state = nl_state(vm)
+    for item in [("_cache","cache"),("_pathCache","pathCache"),("_extensions","handlers"),("isBuiltin","isBuiltin")] {
+        let value = nd_get(mut vm,loader,item.1)
+        nd_set(mut vm,f,item.0,value)
+    }
+    let paths = nl_list(mut vm,[])
+    nd_set(mut vm,f,"globalPaths",paths)
+    let head = nd_str(mut vm,"(function (exports, require, module, __filename, __dirname) { ")
+    let tail = nd_str(mut vm,"\n});")
+    let wrapper = nl_list(mut vm,[head,tail])
+    nd_set(mut vm,f,"wrapper",wrapper)
+    nd_set(mut vm,state,"wrapper",wrapper)
+    nd_set(mut vm,f,"Module",f)
+    let names = nl_strings(mut vm,nl_names())
+    let frozen = nl_freeze(mut vm,names)
+    nd_set(mut vm,f,"builtinModules",frozen)
+    for t in [("wrap",6450u64,1u8),("_stat",6451u64,1u8),("_readPackage",6452u64,1u8),
+              ("_findPath",6453u64,2u8),("_nodeModulePaths",6454u64,1u8),("_resolveLookupPaths",6455u64,2u8),
+              ("_resolveFilename",6456u64,4u8),("createRequire",6457u64,1u8),("register",6458u64,0u8),
+              ("registerHooks",6459u64,1u8),("enableCompileCache",6460u64,0u8),("findPackageJSON",6461u64,2u8),
+              ("stripTypeScriptTypes",6462u64,1u8),("findSourceMap",6463u64,1u8),("getSourceMapsSupport",6464u64,0u8),
+              ("setSourceMapsSupport",6465u64,1u8)] {
+        nd_method(mut vm,f,t.0,t.1,t.2)
+    }
+    for k in ["_debug","_initPaths","_preloadModules","syncBuiltinESMExports","runMain","flushCompileCache","getCompileCacheDir"] {
+        nd_method(mut vm,f,k,6429u64,0u8)
+    }
+    let native = nd_internal(mut vm,"canNative")
+    if ops_truthy(vm,native) {
+        let load = nd_func(mut vm,"_loadNative",6466u64,1u8)
+        nd_hide(mut vm,f,"_loadNative",load)
+    }
+    let status = nd_obj(mut vm)
+    let i = 0u64
+    for key in ["FAILED","ENABLED","ALREADY_ENABLED","DISABLED"] {
+        nd_set(mut vm,status,key,val_num(i.to_f64()))
+        i += 1u64
+    }
+    let constants = nd_obj(mut vm)
+    let values = nl_freeze(mut vm,status)
+    nd_set(mut vm,constants,"compileCacheStatus",values)
+    let sealed = nl_freeze(mut vm,constants)
+    nd_set(mut vm,f,"constants",sealed)
+    nl_setup_maps(mut vm,f,state)
+    f
+}
+priv fn nl_create_require(mut vm: Vm, input: Slot) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    let file = input
+    let is_url = false
+    if val_is_obj(input) {
+        let url = nd_global(mut vm,"URL")
+        is_url = ops_instanceof(mut vm,input,url) ?? false
+    }
+    if is_url || (val_is_str(input) && nl_file_url(nd_text(mut vm,input))) {
+        file = nl_from_url(mut vm,input)
+    }
+    if !val_is_str(file) || !nl_absolute(mut vm,file) {
+        return nl_bad(mut vm,"filename",input,"must be a file URL object, file URL string, or absolute path string")
+    }
+    let m = nl_file_module(mut vm,file,SLOT_UNDEF)
+    let s = nd_text(mut vm,file)
+    let at = if s.ends_with("/") || s.ends_with("\\") { nl_join(mut vm,file,"noop.js") } else { file }
+    nl_require_from(mut vm,at,m)
+}
+priv fn nl_as_path(mut vm: Vm, input: Slot) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    let text = nd_text(mut vm,input)
+    if text.starts_with("file:") { nl_from_url(mut vm,input) } else { nd_str(mut vm,text) }
+}
+priv fn nl_find_package(mut vm: Vm, name: Slot, base: Slot) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    let from = if val_is_undef(base) { nl_cwd(mut vm,"x") } else { nl_as_path(mut vm,base) }
+    let spec = nl_as_path(mut vm,name)
+    let dir = nl_path(mut vm,"dirname",[from])
+    if nl_relative(nd_text(mut vm,spec)) || nl_absolute(mut vm,spec) {
+        let x = nd_str(mut vm,"x")
+        let file = nl_path(mut vm,"resolve",[dir,spec,x])
+        let scope = nl_scope(mut vm,file)
+        if val_is_nullish(scope) { return SLOT_UNDEF }
+        let root = nd_get(mut vm,scope,"dir")
+        return nl_join(mut vm,root,"package.json")
+    }
+    let paths = nl_lookup(mut vm,dir)
+    let list: Vec<Slot> = bi_core_array_like(mut vm,paths) ?? []
+    let leaf = nd_str(mut vm,"package.json")
+    for path in list {
+        let file = nl_path(mut vm,"join",[path,spec,leaf])
+        let exists = nl_fs(mut vm,"existsSync",[file])
+        if ops_truthy(vm,exists) { return file }
+    }
+    SLOT_UNDEF
+}
+priv fn nl_public_call(mut vm: Vm, op: u64, a: Slot, b: Slot, d: Slot) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    if op == 6450 {
+        let wrapper = nl_field(mut vm,"wrapper")
+        let head = nl_text(mut vm,wrapper,"0")
+        let source = nd_text(mut vm,a)
+        let tail = nl_text(mut vm,wrapper,"1")
+        return nd_str(mut vm,"${head}${source}${tail}")
+    }
+    if op == 6451 { return val_num(nl_kind(mut vm,a,true).to_f64()-1.0f64) }
+    if op == 6452 {
+        let data = nl_manifest(mut vm,a)
+        let out = nd_obj(mut vm)
+        nd_set(mut vm,out,"exists",val_bool(ops_truthy(vm,data)))
+        if ops_truthy(vm,data) {
+            let file = nl_join(mut vm,a,"package.json")
+            nd_set(mut vm,out,"pjsonPath",file)
+            let _ = bi_core_object_assign(mut vm,[out,data])
+        }
+        return out
+    }
+    if op == 6453 {
+        let from = nl_cwd(mut vm,"x")
+        let file = nl_resolve(mut vm,a,from,SLOT_FALSE,b,0u64)
+        if vm.has_exception { let _ = nl_take(mut vm)
+            return SLOT_FALSE }
+        return file
+    }
+    if op == 6454 {
+        let dir = nl_path(mut vm,"resolve",[a])
+        return nl_lookup(mut vm,dir)
+    }
+    if op == 6455 {
+        let n = nd_text(mut vm,a)
+        if nl_builtin(n) { return SLOT_NULL }
+        if nl_relative(n) && n != "." && n != ".." {
+            let file = nl_opt(mut vm,b,"filename")
+            let dir = if ops_truthy(vm,file) { nl_path(mut vm,"dirname",[file]) } else { nd_str(mut vm,".") }
+            return nl_list(mut vm,[dir])
+        }
+        let paths = nl_opt(mut vm,b,"paths")
+        if val_is_nullish(paths) { return nl_list(mut vm,[]) }
+        return paths
+    }
+    if op == 6456 {
+        if nl_builtin(nd_text(mut vm,a)) { return a }
+        let from = nl_parent(mut vm,b,"x")
+        let paths = nl_paths(mut vm,d)
+        return nl_resolve(mut vm,a,from,SLOT_FALSE,paths,0u64)
+    }
+    if op == 6457 { return nl_create_require(mut vm,a) }
+    if op == 6458 { return nl_error(mut vm,"ERR_FEATURE_UNAVAILABLE","Asynchronous module hooks need a separate loader thread, which is not available") }
+    if op == 6459 { return nl_register(mut vm,a) }
+    if op == 6460 {
+        let out = nd_obj(mut vm)
+        nd_set(mut vm,out,"status",val_num(3.0f64))
+        nl_kv(mut vm,out,"message","Disabled")
+        return out
+    }
+    if op == 6461 { return nl_find_package(mut vm,a,b) }
+    if op == 6462 {
+        if !nl_check(mut vm,"string",a,"code") { return SLOT_UNDEF }
+        let code = nd_text(mut vm,a)
+        let result = ts_strip(code)
+        if !result.ok { return nl_fail(mut vm,"SyntaxError","ERR_INVALID_TYPESCRIPT_SYNTAX",result.error.message,SLOT_UNDEF) }
+        let url = nl_opt(mut vm,b,"sourceUrl")
+        if ops_truthy(vm,url) {
+            let s = nd_text(mut vm,url)
+            return nd_str(mut vm,"${result.js}\n\n//# sourceURL=${s}")
+        }
+        return nd_str(mut vm,result.js)
+    }
+    if op == 6466 { return nl_addon(mut vm,a) }
+    nl_maps(mut vm,op,a,b)
+}
+

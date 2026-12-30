@@ -1,0 +1,151 @@
+namespace ps
+
+priv fn nw_channel(mut vm: Vm) -> Slot
+    needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    let channel = nw_instance(mut vm,"MessageChannel","")
+    let state = nw_state(vm)
+    let ctor = nd_get(mut vm,state,"LocalPort")
+    let first = nd_new(mut vm,ctor,[])
+    let second = nd_new(mut vm,ctor,[])
+    nd_set(mut vm,channel,"port1",first)
+    nd_set(mut vm,channel,"port2",second)
+    nd_set(mut vm,first,"peer",second)
+    nd_set(mut vm,second,"peer",first)
+    channel
+}
+
+priv fn nw_flush(mut vm: Vm, port: Slot)
+    needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    let active = nd_get(mut vm,port,"active")
+    let pending = nd_get(mut vm,port,"pending")
+    if !ops_truthy(vm,active) || ops_truthy(vm,pending) || nw_closed(mut vm,port) { return }
+    nd_set(mut vm,port,"pending",SLOT_TRUE)
+    nw_schedule(mut vm,port,3628u64,-1.0)
+}
+
+priv fn nw_deliver(mut vm: Vm, port: Slot)
+    needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    nd_set(mut vm,port,"pending",SLOT_FALSE)
+    let msg = nd_str(mut vm,"message")
+    while !vm.has_exception && vm_check_limits(mut vm,1u64) && !nw_closed(mut vm,port) {
+        let mark = vm.stack.len()
+        let queue = nd_get(mut vm,port,"queue")
+        if bi_arr_len(mut vm,queue) == 0 { break }
+        let value = bi_arr_shift(mut vm,queue,[])
+        vm.stack.push(value)
+        let _ = nd_invoke(mut vm,port,"emit",[msg,value])
+        vm.stack.truncate(mark)
+    }
+}
+
+priv fn nw_local(mut vm: Vm, op: u64, port: Slot, args: Vec<Slot>) -> Slot
+    needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    let a = bi_core_arg(args,0u64)
+    if op == 3602 {
+        let local = nw_port(mut vm,"LocalPort",val_num(0.0))
+        let queue = nw_array(mut vm,[])
+        nd_set(mut vm,local,"queue",queue)
+        nd_set(mut vm,local,"active",SLOT_FALSE)
+        return local
+    }
+    if op == 3603 { return nw_channel(mut vm) }
+    if op == 3620 && !nw_closed(mut vm,port) {
+        let peer = nd_get(mut vm,port,"peer")
+        if !nw_closed(mut vm,peer) {
+            let queue = nd_get(mut vm,peer,"queue")
+            let packed = nw_pack(mut vm,a)
+            let value = nw_unpack(mut vm,packed)
+            if vm.has_exception || vm.has_fatal { return SLOT_UNDEF }
+            let _ = bi_arr_push(mut vm,queue,[value])
+            nw_flush(mut vm,peer)
+        }
+    }
+    if op == 3621 {
+        nd_set(mut vm,port,"active",SLOT_TRUE)
+        nw_flush(mut vm,port)
+    }
+    if op == 3622 {
+        if nw_on(mut vm,port,args) { let _ = nd_invoke(mut vm,port,"start",[]) }
+        return port
+    }
+    if op == 3623 { nw_flush(mut vm,port) }
+    if op == 3624 && !nw_closed(mut vm,port) {
+        nd_set(mut vm,port,"_closed",SLOT_TRUE)
+        let close = nd_str(mut vm,"close")
+        let _ = nd_invoke(mut vm,port,"emit",[close])
+        let peer = nd_get(mut vm,port,"peer")
+        let _ = nd_invoke(mut vm,peer,"close",[])
+    }
+    if op == 3625 {
+        let queue = nd_get(mut vm,a,"queue")
+        if val_is_nullish(queue) || bi_arr_len(mut vm,queue) == 0 { return SLOT_UNDEF }
+        let out = nd_obj(mut vm)
+        let value = bi_arr_shift(mut vm,queue,[])
+        nd_set(mut vm,out,"message",value)
+        return out
+    }
+    if op == 3628 {
+        let target = nd_env(vm)
+        nw_deliver(mut vm,target)
+    }
+    if op == 3604 || op == 3626 || op == 3627 || op == 3629 {
+        return nw_broadcast(mut vm,op,port,a)
+    }
+    SLOT_UNDEF
+}
+
+priv fn nw_broadcast(mut vm: Vm, op: u64, port: Slot, value: Slot) -> Slot
+    needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    let state = nw_state(vm)
+    let channels = nd_get(mut vm,state,"channels")
+    if op == 3604 {
+        let out = nw_instance(mut vm,"BroadcastChannel","target")
+        let text = nd_text(mut vm,value)
+        let name = nd_str(mut vm,text)
+        nd_set(mut vm,out,"name",name)
+        let _ = nd_invoke(mut vm,channels,"add",[out])
+        return out
+    }
+    if op == 3627 {
+        let _ = nd_invoke(mut vm,channels,"delete",[port])
+        return SLOT_UNDEF
+    }
+    if op == 3629 {
+        let env = nd_env(vm)
+        let target = nd_get(mut vm,env,"target")
+        let open = nd_invoke(mut vm,channels,"has",[target])
+        if !ops_truthy(vm,open) { return SLOT_UNDEF }
+        let packed = nd_get(mut vm,env,"packed")
+        let data = nw_unpack(mut vm,packed)
+        let init = nd_obj(mut vm)
+        nd_set(mut vm,init,"data",data)
+        let message = nd_str(mut vm,"message")
+        let ctor = nd_global(mut vm,"MessageEvent")
+        let event = nd_new(mut vm,ctor,[message,init])
+        let _ = nd_invoke(mut vm,target,"dispatchEvent",[event])
+        return SLOT_UNDEF
+    }
+    let open = nd_invoke(mut vm,channels,"has",[port])
+    if !ops_truthy(vm,open) {
+        nw_dom_error(mut vm,"Channel closed","InvalidStateError")
+        return SLOT_UNDEF
+    }
+    let packed = nw_pack(mut vm,value)
+    if vm.has_exception || vm.has_fatal { return SLOT_UNDEF }
+    let name = nd_get(mut vm,port,"name")
+    let array = nd_global(mut vm,"Array")
+    let list = nd_invoke(mut vm,array,"from",[channels])
+    let count = bi_arr_len(mut vm,list)
+    for i in 0u64..count {
+        let target = bi_arr_get(mut vm,list,i)
+        if target.raw == port.raw { continue }
+        let other = nd_get(mut vm,target,"name")
+        if !ops_strict_eq(vm,name,other) { continue }
+        let env = nd_obj(mut vm)
+        nd_hide(mut vm,env,"target",target)
+        nd_hide(mut vm,env,"packed",packed)
+        nw_schedule(mut vm,env,3629u64,-1.0)
+        if vm.has_exception || vm.has_fatal { return SLOT_UNDEF }
+    }
+    SLOT_UNDEF
+}

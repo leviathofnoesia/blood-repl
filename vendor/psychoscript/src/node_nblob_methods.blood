@@ -1,0 +1,200 @@
+namespace ps
+
+priv fn nblob_form_methods(mut vm: Vm, proto: Slot) {
+    nblob_method(mut vm,proto,"append",3720u64,3u8)
+    nblob_method(mut vm,proto,"set",3721u64,3u8)
+    nblob_method(mut vm,proto,"get",3722u64,1u8)
+    nblob_method(mut vm,proto,"getAll",3723u64,1u8)
+    nblob_method(mut vm,proto,"has",3724u64,1u8)
+    nblob_method(mut vm,proto,"delete",3725u64,1u8)
+    nblob_method(mut vm,proto,"forEach",3726u64,2u8)
+    nblob_method(mut vm,proto,"entries",3727u64,0u8)
+    nblob_method(mut vm,proto,"keys",3728u64,0u8)
+    nblob_method(mut vm,proto,"values",3729u64,0u8)
+    let iter = nd_func(mut vm,"[Symbol.iterator]",3730u64,0u8)
+    obj_define_prop(mut vm.heap,val_as_id(proto),SYM_ITERATOR,true,iter,PROP_HIDDEN)
+}
+
+priv fn nblob_form_value(mut vm: Vm, raw: Slot, filename: Slot, key: u32) -> Slot
+    needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    let data = nblob_data(vm,raw,key)
+    if val_is_undef(data) {
+        let text = nd_text(mut vm,raw)
+        return val_str(str_alloc(mut vm.strs,text))
+    }
+    let original = std_opt_field(mut vm,raw,"_name")
+    if val_is_undef(filename) && !val_is_undef(original) { return raw }
+    let label = if !val_is_nullish(filename) { filename } else if !val_is_undef(original) { original } else { nd_str(mut vm,"blob") }
+    let mime = nd_get(mut vm,raw,"type")
+    let modified = nd_get(mut vm,raw,"lastModified")
+    nblob_make(mut vm,key,data,mime,true,label,modified)
+}
+
+priv fn nblob_form_call(mut vm: Vm, op: u64, receiver: Slot, args: Vec<Slot>, key: u32) -> Slot
+    needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    let list = std_opt_field(mut vm,receiver,"_entries")
+    let .Some(ap) = std_fd_entries_arr(mut vm,receiver) else {
+        vm_throw_type(mut vm,"Illegal invocation")
+        return SLOT_UNDEF
+    }
+    vm.stack.push(list)
+    if op == 3722 { return std_op_fd_get(mut vm,receiver,args) }
+    if op == 3723 { return std_op_fd_get_all(mut vm,receiver,args) }
+    if op == 3724 { return std_op_fd_has(mut vm,receiver,args) }
+    if op == 3730 { return nd_invoke(mut vm,receiver,"entries",[]) }
+    if op >= 3727 { return std_op_fd_iter(mut vm,receiver,op.to_i64()-3727i64) }
+    let a = bi_core_arg(args,0u64)
+    let b = bi_core_arg(args,1u64)
+    if op == 3726 {
+        let i = 0u64
+        let mark = vm.stack.len()
+        while i < vm.heap.arrays[ap].len() {
+            let item = vm.heap.arrays[ap][i]
+            if std_fd_pair(vm,item) is .Some(pair) {
+                let name = val_str(str_alloc(mut vm.strs,pair.0))
+                let _ = nd_call(mut vm,a,b,[pair.1,name,receiver])
+                if vm.has_exception || vm.has_fatal { break }
+                vm.stack.truncate(mark)
+            }
+            i += 1u64
+        }
+        return SLOT_UNDEF
+    }
+    let name = nd_text(mut vm,a)
+    let entry = SLOT_UNDEF
+    if op != 3725 {
+        let value = nblob_form_value(mut vm,b,bi_core_arg(args,2u64),key)
+        if vm.has_exception || vm.has_fatal { return SLOT_UNDEF }
+        let id = bi_core_new_array(mut vm)
+        let k = val_str(str_alloc(mut vm.strs,name))
+        bi_core_array_push(mut vm,id,k)
+        bi_core_array_push(mut vm,id,value)
+        entry = val_obj(id)
+    }
+    if vm.has_exception || vm.has_fatal { return SLOT_UNDEF }
+    if op == 3720 {
+        bi_core_array_push(mut vm,val_as_id(list),entry)
+        return SLOT_UNDEF
+    }
+    let keep = bi_core_new_array(mut vm)
+    let found = false
+    for i in 0u64..vm.heap.arrays[ap].len() {
+        let item = vm.heap.arrays[ap][i]
+        if std_fd_pair(vm,item) is .Some(pair) && pair.0 == name {
+            if !found && op == 3721 {
+                vm.heap.arrays[ap][i] = entry
+                bi_core_array_push(mut vm,keep,entry)
+            }
+            found = true
+        } else { bi_core_array_push(mut vm,keep,item) }
+    }
+    if op == 3721 && !found { bi_core_array_push(mut vm,val_as_id(list),entry) }
+    else { nd_hide(mut vm,receiver,"_entries",val_obj(keep)) }
+    SLOT_UNDEF
+}
+
+priv fn nblob_pull(mut vm: Vm, controller: Slot) -> Slot
+    needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    let state = nd_env(vm)
+    let data = nd_get(mut vm,state,"data")
+    let offset = nd_get(mut vm,state,"at")
+    let size = nd_get(mut vm,data,"length")
+    if !val_is_num(offset) || !val_is_num(size) { return SLOT_UNDEF }
+    let at = val_as_num(offset)
+    let length = val_as_num(size)
+    if at >= length {
+        let _ = nd_invoke(mut vm,controller,"close",[])
+        let request = nd_get(mut vm,controller,"byobRequest")
+        if !val_is_nullish(request) { let _ = nd_invoke(mut vm,request,"respond",[val_num(0.0)]) }
+        return SLOT_UNDEF
+    }
+    let end = val_num(if at+65536.0 < length { at+65536.0 } else { length })
+    let view = nd_invoke(mut vm,data,"subarray",[offset,end])
+    let ctor = nd_global(mut vm,"Uint8Array")
+    let chunk = nd_new(mut vm,ctor,[view])
+    let _ = nd_invoke(mut vm,controller,"enqueue",[chunk])
+    if !vm.has_exception { nd_set(mut vm,state,"at",end) }
+    SLOT_UNDEF
+}
+
+priv fn nblob_read(mut vm: Vm, op: u64, data: Slot) -> Slot
+    needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    if op == 3714 {
+        let state = nd_obj(mut vm)
+        nd_set(mut vm,state,"data",data)
+        nd_set(mut vm,state,"at",val_num(0.0))
+        let source = nd_obj(mut vm)
+        let kind = nd_str(mut vm,"bytes")
+        let pull = nd_closure(mut vm,"pull",3718u64,1u8,state)
+        nd_set(mut vm,source,"type",kind)
+        nd_set(mut vm,source,"pull",pull)
+        let stream = nd_global(mut vm,"ReadableStream")
+        return nd_new(mut vm,stream,[source])
+    }
+    let result = if op == 3710 {
+        let utf8 = nd_str(mut vm,"utf8")
+        nd_invoke(mut vm,data,"toString",[utf8])
+    } else {
+        let ctor = nd_global(mut vm,"Uint8Array")
+        let view = nd_new(mut vm,ctor,[data])
+        if op == 3711 { nd_get(mut vm,view,"buffer") } else { view }
+    }
+    if vm.has_exception {
+        let err = vm.exception
+        vm.has_exception = false
+        vm.exception = SLOT_UNDEF
+        return std_reject_promise(mut vm,err)
+    }
+    std_resolve_promise(mut vm,result)
+}
+
+priv fn nblob_inspect(mut vm: Vm, file: bool, receiver: Slot, args: Vec<Slot>) -> Slot
+    needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    let obj = nd_obj(mut vm)
+    for field in ["size","type","name","lastModified"] {
+        if !file && field == "name" { break }
+        let value = nd_get(mut vm,receiver,field)
+        nd_set(mut vm,obj,field,value)
+    }
+    let display = nd_call(mut vm,bi_core_arg(args,2u64),SLOT_UNDEF,[obj,bi_core_arg(args,1u64)])
+    let prefix = if file { "File " } else { "Blob " }
+    let details = nd_text(mut vm,display)
+    let text = "${prefix}${details}"
+    val_str(str_alloc(mut vm.strs,text))
+}
+
+priv fn nblob_call(mut vm: Vm, op: u64, receiver: Slot, args: Vec<Slot>, ctor: bool) -> Slot
+    needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    if op >= 3750 { return nblob_nav_call(mut vm,op,receiver,args,ctor) }
+    let first = bi_core_arg(args,0u64)
+    if op == 3718 { return nblob_pull(mut vm,first) }
+    if op == 3706 { return std_opt_field(mut vm,receiver,"_type") }
+    if op == 3707 { return std_opt_field(mut vm,receiver,"_name") }
+    if op == 3708 { return std_opt_field(mut vm,receiver,"_time") }
+    if op == 3709 { return nd_str(mut vm,"") }
+    if op == 3716 || op == 3717 { return nblob_inspect(mut vm,op == 3717,receiver,args) }
+    if op == 3715 {
+        let stream = nd_invoke(mut vm,receiver,"stream",[])
+        let decoder = nd_global(mut vm,"TextDecoderStream")
+        let transform = nd_new(mut vm,decoder,[])
+        return nd_invoke(mut vm,stream,"pipeThrough",[transform])
+    }
+    let exports = nd_load(mut vm,"internal/blob")
+    let symbol = std_opt_field(mut vm,exports,"dataKey")
+    if !val_is_sym(symbol) { return SLOT_UNDEF }
+    let key = val_as_id(symbol)
+    if op <= 3702 {
+        if !ctor { vm_throw_type(mut vm,"Class constructor requires 'new'"); return SLOT_UNDEF }
+        return nblob_construct(mut vm,op,args,key)
+    }
+    if op >= 3720 { return nblob_form_call(mut vm,op,receiver,args,key) }
+    if op == 3703 { return nblob_buffer(mut vm,first,key,false) }
+    if op == 3704 { return nblob_data(vm,first,key) }
+    let data = nblob_data(vm,receiver,key)
+    if op == 3705 { return nd_get(mut vm,data,"length") }
+    if op == 3713 {
+        let bytes = nd_invoke(mut vm,data,"subarray",[first,bi_core_arg(args,1u64)])
+        return nblob_make(mut vm,key,bytes,bi_core_arg(args,2u64),false,SLOT_UNDEF,SLOT_UNDEF)
+    }
+    nblob_read(mut vm,op,data)
+}

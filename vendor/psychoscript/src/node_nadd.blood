@@ -1,0 +1,201 @@
+namespace ps
+
+// The host suspends its native fiber at each Node-API request. The current
+// VM owns all JavaScript values. Only primitive payloads and frame indexes
+// cross the host boundary.
+priv fn nadd_module(mut vm: Vm, _name: str) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    let state = nd_obj(mut vm)
+    let internal = vm.hooks[4u64]
+    nd_hide(mut vm,internal,"addonState",state)
+    let handles = val_obj(bi_core_new_array(mut vm))
+    nd_set(mut vm,state,"handles",handles)
+    nd_set(mut vm,state,"top",val_num(0.0))
+    for name in ["refs","deferreds","externals","wraps","tags","live"] {
+        let kind = if name == "live" { "Set" } else if name == "refs" || name == "deferreds" { "Map" } else { "WeakMap" }
+        let c = nd_global(mut vm,kind)
+        let map = nd_new(mut vm,c,[])
+        nd_set(mut vm,state,name,map)
+        if name == "externals" { nd_hide(mut vm,internal,name,map) }
+    }
+    let finalizer = nd_func(mut vm,"finalize",2702u64,1u8)
+    nd_set(mut vm,state,"finalize",finalizer)
+    let registry = nd_global(mut vm,"FinalizationRegistry")
+    let reg = nd_new(mut vm,registry,[finalizer])
+    nd_set(mut vm,state,"registry",reg)
+    let pump = nd_load(mut vm,"internal/loop")
+    nd_set(mut vm,state,"loop",pump)
+    nd_method(mut vm,pump,"run",2701u64,0u8)
+    nd_func(mut vm,"load",2700u64,1u8)
+}
+
+priv fn nadd_field(mut vm: Vm, obj: Slot, name: str) -> Slot {
+    if !val_is_obj(obj) { return SLOT_UNDEF }
+    let key = str_intern(mut vm.strs,name)
+    if obj_get_own(vm.heap,val_as_id(obj),key,false) is .Some(p) { return p.val }
+    SLOT_UNDEF
+}
+
+priv fn nadd_flag(b: bool) -> Slot { val_num(if b { 1.0 } else { 0.0 }) }
+priv fn nadd_at(vm: Vm, packet: Slot, i: u64) -> Slot { bi_core_array_get(vm,val_as_id(packet),i) }
+priv fn nadd_num(vm: Vm, packet: Slot, i: u64) -> u64 { val_as_num(nadd_at(vm,packet,i)).to_u64() }
+priv fn nadd_array(vm: Vm, v: Slot) -> bool { val_is_obj(v) && vm_obj_kind(vm,val_as_id(v)) == KIND_ARRAY }
+
+priv fn nadd_store(mut vm: Vm, handles: u32, at: u64, v: Slot) {
+    let idx = bi_core_array_store(vm,handles)
+    while vm.heap.arrays[idx].len() <= at { vm.heap.arrays[idx].push(SLOT_UNDEF) }
+    vm.heap.arrays[idx][at] = v
+}
+
+/// Translate a primitive, table reference or signed hexadecimal BigInt.
+priv fn nadd_take(mut vm: Vm, handles: u32, packet: Slot, i: u64) -> Slot {
+    let v = nadd_at(vm,packet,i)
+    if !nadd_array(vm,v) { return v }
+    if bi_core_array_len(vm,val_as_id(v)) == 1 { return bi_core_array_get(vm,handles,nadd_num(vm,v,0u64)) }
+    let hex = str_get_utf8(vm.strs,val_as_id(nadd_at(vm,v,0u64)))
+    let neg = hex.starts_with("-")
+    let digits = if neg { hex[1u64..hex.len()].clone() } else { hex.clone() }
+    let .Some(big) = big_parse_digits(digits,16u32,neg) else {
+        vm_throw_type(mut vm,"Invalid BigInt from native addon")
+        return SLOT_UNDEF
+    }
+    let made = val_big(heap_alloc_bigint(mut vm.heap,move big))
+    nd_root(mut vm,made)
+}
+
+/// Strong references stay here until the originating native frame returns.
+priv fn nadd_put(mut vm: Vm, state: Slot, handles: u32, value: Slot, at: u64) -> (Slot,Slot) needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    let zero = val_num(0.0)
+    if val_is_undef(value) { return (zero,zero) }
+    if val_is_null(value) { return (val_num(1.0),zero) }
+    if val_is_bool(value) { return (val_num(2.0),nadd_flag(val_as_bool(value))) }
+    if val_is_num(value) { return (val_num(3.0),value) }
+    if val_is_str(value) { return (val_num(4.0),value) }
+    if val_is_big(value) {
+        let text = big_to_str(vm.heap.bigints[val_as_id(value).to_u64()],16u32)
+        return (val_num(9.0),nd_str(mut vm,text))
+    }
+    nadd_store(mut vm,handles,at,value)
+    if val_is_sym(value) { return (val_num(5.0),zero) }
+    if ops_is_callable(vm,value) { return (val_num(7.0),zero) }
+    let externals = nadd_field(mut vm,state,"externals")
+    let data = nd_invoke(mut vm,externals,"get",[value])
+    if !val_is_undef(data) { return (val_num(8.0),data) }
+    (val_num(6.0),zero)
+}
+
+/// Both ordinary calls and constructor calls need the native function's
+/// environment. Preserve a constructor's new target, prototype and return rule.
+priv fn nadd_function(mut vm: Vm, packet: Slot) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    let env = nd_obj(mut vm)
+    let packed = ((val_as_id(env).to_u64() + 1u64) << 16u64) | 2703u64
+    let name = nd_text(mut vm,nadd_at(vm,packet,5u64))
+    let f = nd_ctor(mut vm,name,packed,0u8)
+    let proto = nd_obj(mut vm)
+    nd_hide(mut vm,proto,"constructor",f)
+    bi_core_def(mut vm,val_as_id(f),"prototype",proto,PROP_WRIT | PROP_FIXED)
+    for item in [("fp",2u64),("data",3u64),("env",4u64)] {
+        let v = nadd_at(vm,packet,item.1)
+        nd_set(mut vm,env,item.0,v)
+    }
+    nd_set(mut vm,env,"target",f)
+    f
+}
+
+priv fn nadd_call(mut vm: Vm, op: u64, receiver: Slot, args: Vec<Slot>, ctor: bool) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    let first = bi_core_arg(args,0u64)
+    if op == 2704 { vm_throw(mut vm,first); return SLOT_UNDEF }
+    let state = nd_internal(mut vm,"addonState")
+    let handles = val_as_id(nadd_field(mut vm,state,"handles"))
+    let base = val_as_num(nadd_field(mut vm,state,"top")).to_u64()
+    let this = receiver
+    let packet = SLOT_UNDEF
+    if op == 2700 {
+        packet = nd_host(mut vm,"addon.load",[first])
+    } else if op == 2701 {
+        packet = nd_host(mut vm,"addon.pump",[])
+    } else if op == 2702 {
+        let live = nadd_field(mut vm,state,"live")
+        let removed = nd_invoke(mut vm,live,"delete",[first])
+        if !ops_truthy(vm,removed) { return SLOT_UNDEF }
+        packet = nd_host(mut vm,"addon.finalize",[first])
+    } else {
+        let env = nd_env(vm)
+        let target = if ctor { nadd_field(mut vm,env,"target") } else { SLOT_UNDEF }
+        if ctor {
+            this = vm_new_instance(mut vm,target)
+            vm.stack.push(this)
+        }
+        let list: Vec<Slot> = []
+        for key in ["fp","data","env"] { list.push(nadd_field(mut vm,env,key)) }
+        for i in 0u64..(args.len() + 2u64) {
+            let v = if i == 0 { this } else if i == 1 { target } else { args[i - 2u64] }
+            let pair = nadd_put(mut vm,state,handles,v,base+i)
+            list.push(pair.0)
+            list.push(pair.1)
+        }
+        nd_set(mut vm,state,"top",val_num((base + args.len() + 2u64).to_f64()))
+        packet = nd_host(mut vm,"addon.call",list)
+    }
+    let result = nadd_drive(mut vm,state,handles,packet)
+    nd_set(mut vm,state,"top",val_num(base.to_f64()))
+    let store = bi_core_array_store(vm,handles)
+    if vm.heap.arrays[store].len() > base { vm.heap.arrays[store].truncate(base) }
+    if ctor && !val_is_obj(result) { this } else { result }
+}
+
+priv fn nadd_later(mut vm: Vm, f: Slot, data: Slot) needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    let timer = nd_global(mut vm,"setTimeout")
+    let _ = nd_call(mut vm,timer,SLOT_UNDEF,[f,val_num(0.0),data])
+}
+
+priv fn nadd_drive(mut vm: Vm, state: Slot, handles: u32, first: Slot) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    let packet = first
+    let err = SLOT_UNDEF
+    let mark = vm.stack.len()
+    while !vm.has_exception && !vm.has_fatal {
+        // Release temporary results of the previous request. Preserve a pending
+        // exception until the addon clears it, or raises it back to JavaScript.
+        vm.stack.truncate(mark)
+        vm.stack.push(packet)
+        vm.stack.push(err)
+        if !nadd_array(vm,packet) {
+            vm_throw_type(mut vm,"Invalid native addon response")
+            return SLOT_UNDEF
+        }
+        let code = val_as_num(nadd_at(vm,packet,0u64))
+        if code == -1.0 {
+            let result = nadd_take(mut vm,handles,packet,3u64)
+            if ops_truthy(vm,nadd_at(vm,packet,2u64)) {
+                let pump = nadd_field(mut vm,state,"loop")
+                let _ = nd_invoke(mut vm,pump,"wake",[val_num(0.0)])
+            }
+            if ops_truthy(vm,nadd_at(vm,packet,1u64)) { vm_throw(mut vm,err) }
+            return result
+        }
+        let op = code.to_u64()
+        let top = nadd_at(vm,packet,1u64)
+        nd_set(mut vm,state,"top",top)
+        let v = SLOT_UNDEF
+        if op == 79 { v = err; err = SLOT_UNDEF }
+        else if op == 82 {
+            let f = nd_func(mut vm,"report",2704u64,1u8)
+            nadd_later(mut vm,f,err)
+            err = SLOT_UNDEF
+        } else {
+            v = nadd_operation(mut vm,state,handles,packet,op)
+        }
+        let failed = vm.has_exception
+        if failed {
+            err = vm.exception
+            vm.stack.push(err)
+            vm.exception = SLOT_UNDEF
+            vm.has_exception = false
+            v = SLOT_UNDEF
+        }
+        if vm.has_fatal { return SLOT_UNDEF }
+        nd_set(mut vm,state,"top",top)
+        let pair = nadd_put(mut vm,state,handles,v,val_as_num(top).to_u64())
+        packet = nd_host(mut vm,"addon.reply",[nadd_flag(failed),pair.0,pair.1])
+    }
+    SLOT_UNDEF
+}

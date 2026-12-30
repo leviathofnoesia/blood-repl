@@ -1,0 +1,196 @@
+namespace ps
+
+// Global timer functions and the timers module share these exact callable objects.
+priv fn ntimer_globals(mut vm: Vm) -> Slot {
+    let mark = vm.stack.len()
+    let exports = nd_obj(mut vm)
+    let timers = nd_obj(mut vm)
+    nd_set(mut vm,exports,"timers",timers)
+    nd_method(mut vm,timers,"setTimeout",1420u64,2u8)
+    nd_method(mut vm,timers,"setInterval",1421u64,2u8)
+    nd_method(mut vm,timers,"setImmediate",1422u64,1u8)
+    nd_method(mut vm,timers,"clearTimeout",1423u64,1u8)
+    nd_method(mut vm,timers,"clearInterval",1423u64,1u8)
+    nd_method(mut vm,timers,"clearImmediate",1424u64,1u8)
+    for name in ["Timeout","Immediate"] {
+        let immediate = name == "Immediate"
+        let f = nd_ctor(mut vm,name,if immediate { 1426u64 } else { 1425u64 },if immediate { 2u8 } else { 4u8 })
+        let proto = nd_obj(mut vm)
+        nd_hide(mut vm,f,"prototype",proto)
+        nd_hide(mut vm,proto,"constructor",f)
+        let id = val_as_id(proto)
+        bi_core_method(mut vm,id,"ref",BI_GLOBAL_FN,1430i64,0u8)
+        bi_core_method(mut vm,id,"unref",BI_GLOBAL_FN,1431i64,0u8)
+        bi_core_method(mut vm,id,"hasRef",BI_GLOBAL_FN,1432i64,0u8)
+        let dispose = nd_func(mut vm,"[Symbol.dispose]",1433u64,0u8)
+        obj_define_prop(mut vm.heap,id,13u32,true,dispose,PROP_HIDDEN)
+        if !immediate {
+            bi_core_method(mut vm,id,"refresh",BI_GLOBAL_FN,1434i64,0u8)
+            bi_core_method(mut vm,id,"close",BI_GLOBAL_FN,1435i64,0u8)
+            let primitive = nd_func(mut vm,"[Symbol.toPrimitive]",1436u64,0u8)
+            obj_define_prop(mut vm.heap,id,SYM_TO_PRIMITIVE,true,primitive,PROP_HIDDEN)
+        }
+        nd_set(mut vm,exports,name,f)
+    }
+    let queue = nd_obj(mut vm)
+    vm.heap.objs[val_as_id(queue).to_u64()].proto = -1i32
+    let enqueue = ntimer_bind(mut vm,queue,1440u64)
+    nd_set(mut vm,exports,"nextTick",enqueue)
+    nd_method(mut vm,exports,"queueMicrotask",1442u64,1u8)
+    let drain = ntimer_bind(mut vm,queue,1441u64)
+    vm.hooks[3u64] = drain
+    vm.stack.truncate(mark)
+    nd_root(mut vm,exports)
+}
+
+priv fn ntimer_module(mut vm: Vm, name: str) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    let m = nd_obj(mut vm)
+    if name == "timers/promises" {
+        nd_method(mut vm,m,"setTimeout",1401u64,3u8)
+        nd_method(mut vm,m,"setImmediate",1402u64,2u8)
+        nd_method(mut vm,m,"setInterval",1403u64,2u8)
+        let scheduler = nd_obj(mut vm)
+        bi_core_method(mut vm,val_as_id(scheduler),"yield",BI_GLOBAL_FN,1404i64,0u8)
+        bi_core_method(mut vm,val_as_id(scheduler),"wait",BI_GLOBAL_FN,1405i64,2u8)
+        nd_set(mut vm,m,"scheduler",scheduler)
+        return m
+    }
+    let timers = nd_internal(mut vm,"timers")
+    let key = nd_str(mut vm,"nodejs.util.promisify.custom")
+    let custom = sym_call(mut vm,1i64,key)
+    if vm.has_exception { return SLOT_UNDEF }
+    for method in ["setTimeout","clearTimeout","setInterval","clearInterval","setImmediate","clearImmediate"] {
+        let f = nd_get(mut vm,timers,method)
+        nd_set(mut vm,m,method,f)
+        if method == "setTimeout" || method == "setImmediate" {
+            let op = if method == "setTimeout" { 1401u64 } else { 1402u64 }
+            let promisify = nd_func(mut vm,method,op,0u8)
+            if val_is_obj(f) { obj_define_prop(mut vm.heap,val_as_id(f),val_as_id(custom),true,promisify,PROP_HIDDEN) }
+        }
+    }
+    let getter = nd_func(mut vm,"get promises",1400u64,0u8)
+    let prop = str_intern(mut vm.strs,"promises")
+    vm_define_accessor(mut vm,m,prop,false,getter,false)
+    m
+}
+
+priv fn ntimer_bind(mut vm: Vm, state: Slot, op: u64) -> Slot {
+    let f = nd_func(mut vm,"",op,0u8)
+    let proto = vm.protos.function_proto.to_i32()
+    let bound = val_obj(heap_alloc_bound(mut vm.heap,proto,f,state,[]))
+    vm.stack.push(bound)
+    bound
+}
+
+priv fn ntimer_arm(mut vm: Vm, h: Slot, immediate: bool) needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    let ms = if immediate { val_num(-1.0) } else { nd_get(mut vm,h,"_idleTimeout") }
+    let repeat = !immediate && !val_is_null(nd_get(mut vm,h,"_repeat"))
+    let callback = ntimer_bind(mut vm,h,if immediate { 1438u64 } else { 1437u64 })
+    let id = timer_api(mut vm,if repeat { 18u64 } else { 17u64 },[callback,ms])
+    if !vm.has_exception { nd_hide(mut vm,h,"_id",id) }
+}
+
+priv fn ntimer_start(mut vm: Vm, op: u64, args: Vec<Slot>) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    let f = bi_core_arg(args,0u64)
+    if !ops_is_callable(vm,f) {
+        let bad = nd_internal(mut vm,"badType")
+        let key = nd_str(mut vm,"callback")
+        let expected = nd_str(mut vm,"of type function")
+        let err = nd_call(mut vm,bad,SLOT_UNDEF,[key,expected,f])
+        if !vm.has_exception { vm_throw(mut vm,err) }
+        return SLOT_UNDEF
+    }
+    let immediate = op == 1422 || op == 1426
+    let c = nd_internal(mut vm,if immediate { "Immediate" } else { "Timeout" })
+    let h = vm_new_instance(mut vm,c)
+    if vm.has_exception { return SLOT_UNDEF }
+    vm.stack.push(h)
+    let from = if immediate { 1u64 } else { 2u64 }
+    let argv = if op >= 1425 { bi_core_arg(args,from) } else if !immediate && args.len() <= from { SLOT_UNDEF } else { vm_args_array(mut vm,args,from) }
+    nd_set(mut vm,h,"_destroyed",SLOT_FALSE)
+    nd_hide(mut vm,h,"_ref",SLOT_TRUE)
+    if immediate {
+        nd_set(mut vm,h,"_onImmediate",f)
+        nd_set(mut vm,h,"_argv",argv)
+    } else {
+        nd_set(mut vm,h,"_onTimeout",f)
+        nd_set(mut vm,h,"_timerArgs",argv)
+        let ms = ops_to_number(mut vm,bi_core_arg(args,1u64)) ?? 1.0f64
+        if vm.has_exception { return SLOT_UNDEF }
+        let delay = val_num(if ms >= 1.0 && ms <= 2147483647.0 { ms.trunc() } else { 1.0 })
+        let repeat = op == 1421 || op == 1425 && ops_truthy(vm,bi_core_arg(args,3u64))
+        nd_set(mut vm,h,"_idleTimeout",delay)
+        nd_set(mut vm,h,"_repeat",if repeat { delay } else { SLOT_NULL })
+    }
+    ntimer_arm(mut vm,h,immediate)
+    h
+}
+
+priv fn ntimer_clear(mut vm: Vm, h: Slot, immediate: bool) needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    if !immediate && (val_is_num(h) || val_is_str(h)) {
+        let n = ops_to_number(mut vm,h) ?? 0.0f64
+        let _ = timer_api(mut vm,19u64,[val_num(n)])
+    } else if val_is_obj(h) {
+        let c = nd_internal(mut vm,if immediate { "Immediate" } else { "Timeout" })
+        if ops_instanceof(mut vm,h,c) ?? false {
+            let id = nd_get(mut vm,h,"_id")
+            let _ = timer_api(mut vm,19u64,[id])
+            nd_hide(mut vm,h,"_id",val_num(0.0))
+            nd_set(mut vm,h,"_destroyed",SLOT_TRUE)
+        }
+    }
+}
+
+priv fn ntimer_fire(mut vm: Vm, h: Slot, immediate: bool) needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    let once = immediate || val_is_null(nd_get(mut vm,h,"_repeat"))
+    if once { nd_hide(mut vm,h,"_id",val_num(0.0)) }
+    if immediate { nd_set(mut vm,h,"_destroyed",SLOT_TRUE) }
+    let f = nd_get(mut vm,h,if immediate { "_onImmediate" } else { "_onTimeout" })
+    let argv = nd_get(mut vm,h,if immediate { "_argv" } else { "_timerArgs" })
+    if bi_core_array_like(mut vm,argv) is .Some(items) { let _ = nd_call(mut vm,f,h,items) }
+    if once && !immediate && !vm.has_exception {
+        let id = nd_get(mut vm,h,"_id")
+        if !ops_truthy(vm,id) { nd_set(mut vm,h,"_destroyed",SLOT_TRUE) }
+    }
+}
+
+priv fn ntimer_call(mut vm: Vm, op: u64, receiver: Slot, args: Vec<Slot>, ctor: bool) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    if op >= 1440 { return ntimer_tick(mut vm,op,receiver,args) }
+    if op == 1400 { return nd_load(mut vm,"timers/promises") }
+    if op == 1403 { return ntimer_iterator(mut vm,args) }
+    if op < 1410 { return ntimer_later(mut vm,op,receiver,args) }
+    if op < 1420 { return ntimer_iter_call(mut vm,op,receiver,args) }
+    if op == 1423 || op == 1424 {
+        ntimer_clear(mut vm,bi_core_arg(args,0u64),op == 1424)
+        return SLOT_UNDEF
+    }
+    if op < 1430 {
+        if op >= 1425 && !ctor { vm_throw_type(mut vm,"Timer constructor requires new"); return SLOT_UNDEF }
+        return ntimer_start(mut vm,op,args)
+    }
+    if !val_is_obj(receiver) { vm_throw_type(mut vm,"Invalid timer receiver"); return SLOT_UNDEF }
+    if op == 1437 || op == 1438 {
+        ntimer_fire(mut vm,receiver,op == 1438)
+        return SLOT_UNDEF
+    }
+    if op == 1436 { return nd_get(mut vm,receiver,"_id") }
+    let destroyed = nd_get(mut vm,receiver,"_destroyed")
+    if op == 1432 {
+        if ops_truthy(vm,destroyed) { return SLOT_FALSE }
+        return nd_get(mut vm,receiver,"_ref")
+    }
+    if op == 1430 || op == 1431 {
+        nd_hide(mut vm,receiver,"_ref",val_bool(op == 1430))
+    } else if op == 1434 {
+        if !ops_truthy(vm,destroyed) {
+            let id = nd_get(mut vm,receiver,"_id")
+            let _ = timer_api(mut vm,19u64,[id])
+            ntimer_arm(mut vm,receiver,false)
+        }
+    } else {
+        let immediate = nd_get(mut vm,receiver,"_onImmediate")
+        ntimer_clear(mut vm,receiver,!val_is_undef(immediate))
+        if op == 1433 { return SLOT_UNDEF }
+    }
+    receiver
+}

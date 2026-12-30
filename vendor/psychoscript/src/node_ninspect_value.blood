@@ -1,0 +1,161 @@
+namespace ps
+
+priv struct NiContext {
+    state: Slot
+    opts: Slot
+    inspect: Slot
+    custom: Slot
+    proxy: Slot
+    stylize: Slot
+    plain: Slot
+    paint: Slot
+    getters: Slot
+    sorted: Slot
+    hidden: bool
+    colors: bool
+    separators: bool
+    show_proxy: bool
+    use_custom: bool
+    max_array: u64
+    max_string: u64
+    width: u64
+    depth: f64
+    unlimited: bool
+    compact: Slot
+    indent: u64
+    current: u64
+    seen: Vec<u32>
+    refs: Map<u32,u32>
+    calls: u64
+}
+
+priv fn ni_flag(mut vm: Vm, opts: Slot, key: str) -> bool needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    let v = nd_get(mut vm,opts,key)
+    ops_truthy(vm,v)
+}
+
+priv fn ni_limit(mut vm: Vm, opts: Slot, key: str) -> u64 needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    let v = nd_get(mut vm,opts,key)
+    let n = ops_to_number(mut vm,v) ?? 0.0
+    if n >= 4294967295.0 { return 4294967295u64 }
+    if n > 0.0 { n.to_u64() } else { 0u64 }
+}
+
+priv fn ni_inspect(mut vm: Vm, state: Slot, args: Vec<Slot>) -> str needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    let opts = nd_obj(mut vm)
+    let budget = nd_obj(mut vm)
+    let plain = nd_get(mut vm,state,"plain")
+    let paint = nd_get(mut vm,state,"paint")
+    nd_set(mut vm,opts,"budget",budget)
+    nd_set(mut vm,opts,"indentationLvl",val_num(0.0))
+    nd_set(mut vm,opts,"seen",SLOT_UNDEF)
+    nd_set(mut vm,opts,"currentDepth",val_num(0.0))
+    nd_set(mut vm,opts,"stylize",plain)
+    let defaults = nd_get(mut vm,state,"defaults")
+    let _copy = ops_object_spread(mut vm,opts,defaults)
+    if args.len() > 2 { nd_set(mut vm,opts,"depth",args[2u64]) }
+    if args.len() > 3 { nd_set(mut vm,opts,"colors",args[3u64]) }
+    let config = bi_core_arg(args,1u64)
+    if val_is_bool(config) { nd_set(mut vm,opts,"showHidden",config) }
+    else if val_is_obj(config) {
+        let src = config
+        let taken: Vec<u32> = []
+        while val_is_obj(src) && !vm.has_exception && !vm.has_fatal {
+            for k in ops_own_keys_full(mut vm,val_as_id(src),false,false) {
+                let key = str_get_utf8(vm.strs,k.key)
+                let found = key == "stylize"
+                for name in NI_OPTIONS { if key == name { found = true; break } }
+                if !found || bi_core_seen_has(taken,k.key) { continue }
+                taken.push(k.key)
+                let value = nd_get(mut vm,config,key)
+                nd_set(mut vm,opts,key,value)
+            }
+            src = bi_core_proto_slot(vm,val_as_id(src))
+        }
+    }
+    let colors = ni_flag(mut vm,opts,"colors")
+    let style = nd_get(mut vm,opts,"stylize")
+    if colors && style.raw == plain.raw { style = paint; nd_set(mut vm,opts,"stylize",style) }
+    for key in ["maxArrayLength","maxStringLength"] {
+        let v = nd_get(mut vm,opts,key)
+        if val_is_null(v) {
+            let infinity = nd_global(mut vm,"Infinity")
+            nd_set(mut vm,opts,key,infinity)
+        }
+    }
+    let depth = nd_get(mut vm,opts,"depth")
+    if val_is_undef(depth) { depth = val_num(2.0); nd_set(mut vm,opts,"depth",depth) }
+    let ctx = NiContext {
+        state: state, opts: opts, inspect: nd_get(mut vm,state,"inspect"),
+        custom: nd_get(mut vm,state,"custom"), proxy: nd_internal(mut vm,"proxyInfo"),
+        stylize: style, plain: plain, paint: paint, getters: nd_get(mut vm,opts,"getters"),
+        sorted: nd_get(mut vm,opts,"sorted"), hidden: ni_flag(mut vm,opts,"showHidden"),
+        colors: colors, separators: ni_flag(mut vm,opts,"numericSeparator"),
+        show_proxy: ni_flag(mut vm,opts,"showProxy"), use_custom: ni_flag(mut vm,opts,"customInspect"),
+        max_array: ni_limit(mut vm,opts,"maxArrayLength"), max_string: ni_limit(mut vm,opts,"maxStringLength"),
+        width: ni_limit(mut vm,opts,"breakLength"), depth: ops_to_number(mut vm,depth) ?? 2.0,
+        unlimited: val_is_null(depth), compact: nd_get(mut vm,opts,"compact"),
+        indent: 0u64, current: 0u64, seen: [], refs: Map.new(), calls: 0u64
+    }
+    ni_value(mut vm,mut ctx,bi_core_arg(args,0u64),0u64,false)
+}
+
+priv fn ni_value(mut vm: Vm, mut ctx: NiContext, v: Slot, level: u64, typed: bool) -> str needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    if vm.has_exception || vm.has_fatal { return "" }
+    if ctx.calls >= 256 {
+        return ni_style(mut vm,ctx,"[Object: Inspection interrupted prematurely. Maximum call stack size exceeded.]","special")
+    }
+    let mark = vm.stack.len()
+    ctx.calls += 1u64
+    let rendered = if val_is_obj(v) { ni_object(mut vm,mut ctx,v,level,typed) }
+        else { ni_primitive(mut vm,ctx,v,false) }
+    ctx.calls -= 1u64
+    vm.stack.truncate(mark)
+    rendered
+}
+
+priv fn ni_object(mut vm: Vm, mut ctx: NiContext, v: Slot, level: u64, typed: bool) -> str needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    let proxy = if val_is_obj(ctx.proxy) { nd_invoke(mut vm,ctx.proxy,"get",[v]) } else { SLOT_UNDEF }
+    let target = if val_is_obj(proxy) { nd_get(mut vm,proxy,"target") } else { v }
+    if val_is_obj(proxy) && ctx.show_proxy {
+        if !ctx.unlimited && level.to_f64() > ctx.depth { return ni_style(mut vm,ctx,"Proxy [Array]","special") }
+        let handler = nd_get(mut vm,proxy,"handler")
+        ctx.indent += 2u64
+        let a = ni_value(mut vm,mut ctx,target,level+1u64,false)
+        let b = ni_value(mut vm,mut ctx,if val_is_nullish(handler) { SLOT_NULL } else { handler },level+1u64,false)
+        ctx.indent -= 2u64
+        return ni_reduce(mut vm,ctx,[a,b],"","Proxy [","]",true,level,SLOT_UNDEF)
+    }
+    let kind = ops_obj_kind(vm,val_as_id(v))
+    if kind == KIND_PROMISE || kind == KIND_COMBINATOR { return "Promise { ... }" }
+    if !val_is_obj(target) { return "" }
+    if ctx.use_custom && val_is_sym(ctx.custom) {
+        let f = ops_get_prop(mut vm,target,val_as_id(ctx.custom),true) ?? SLOT_UNDEF
+        if ops_is_callable(vm,f) && f.raw != ctx.inspect.raw {
+            let _root = nd_root(mut vm,f)
+            let ctor = nd_get(mut vm,target,"constructor")
+            let proto = if ops_truthy(vm,ctor) { nd_get(mut vm,ctor,"prototype") } else { SLOT_UNDEF }
+            if proto.raw != target.raw {
+                let depth = if ctx.unlimited { SLOT_NULL } else { val_num(ctx.depth-level.to_f64()) }
+                let opts = nd_obj(mut vm)
+                let _copy = ops_object_spread(mut vm,opts,ctx.opts)
+                nd_set(mut vm,opts,"depth",depth)
+                nd_set(mut vm,opts,"currentDepth",val_num(ctx.current.to_f64()))
+                nd_set(mut vm,opts,"indentationLvl",val_num(ctx.indent.to_f64()))
+                let out = nd_call(mut vm,f,v,[depth,opts,ctx.inspect])
+                if out.raw != v.raw {
+                    if val_is_obj(out) && !ops_is_callable(vm,out) { return ni_value(mut vm,mut ctx,out,level,false) }
+                    let text = ni_string(mut vm,out)
+                    return std.text.replace(text,"\n","\n${ni_spaces(ctx.indent)}")
+                }
+            }
+        }
+    }
+    let id = val_as_id(target)
+    if bi_core_seen_has(ctx.seen,id) {
+        let number = ctx.refs.lookup(id) ?? (ctx.refs.len().to_u32()+1u32)
+        ctx.refs.insert(id,number)
+        return ni_style(mut vm,ctx,"[Circular *$number]","special")
+    }
+    ni_raw(mut vm,mut ctx,target,level,typed)
+}

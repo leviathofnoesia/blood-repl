@@ -1,0 +1,207 @@
+namespace ps
+
+priv fn nc_add(mut vm: Vm, ctx: Slot, n: f64) -> bool needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    let current = nd_get(mut vm,ctx,"count")
+    if !val_is_num(current) { return false }
+    let next = val_as_num(current) + n
+    nd_set(mut vm,ctx,"count",val_num(next))
+    next == 0.0
+}
+
+priv fn nc_track(mut vm: Vm, ctx: Slot, s: Slot, reading: bool, writing: bool, end: bool, proxy: bool) needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    let link = nd_obj(mut vm)
+    nd_set(mut vm,link,"stream",s)
+    nd_set(mut vm,link,"pipeline",ctx)
+    nd_set(mut vm,link,"proxy",val_bool(proxy))
+    if end {
+        let close = ns_bind(mut vm,link,5508u64)
+        nc_watch(mut vm,s,"on","close",close)
+        let ended = ns_bind(mut vm,link,5509u64)
+        let clean = nc_eos(mut vm,s,reading,writing,ended)
+        nd_set(mut vm,link,"cleanup",clean)
+        let tail = nd_get(mut vm,ctx,"tail")
+        if val_is_obj(tail) { nd_set(mut vm,tail,"next",link) }
+        else { nd_set(mut vm,ctx,"head",link) }
+        nd_set(mut vm,ctx,"tail",link)
+    }
+    if !proxy {
+        let on_error = ns_bind(mut vm,link,5510u64)
+        nc_watch(mut vm,s,"on","error",on_error)
+        nd_set(mut vm,link,"listener",on_error)
+    }
+    if !reading && (proxy || ns_read_node(mut vm,s)) { nd_set(mut vm,ctx,"last",link) }
+}
+
+priv fn nc_premature(mut vm: Vm, e: Slot) -> bool needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    let code = ns_opt(mut vm,e,"code")
+    val_is_str(code) && nd_text(mut vm,code) == "ERR_STREAM_PREMATURE_CLOSE"
+}
+
+priv fn nc_finish(mut vm: Vm, ctx: Slot, e: Slot, decrement: bool) needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    if ns_bool(mut vm,ctx,"done") { return }
+    let final = decrement && nc_add(mut vm,ctx,-1.0)
+    let err = nd_get(mut vm,ctx,"error")
+    if ops_truthy(vm,e) && (!ops_truthy(vm,err) || nc_premature(mut vm,err)) {
+        err = e
+        nd_set(mut vm,ctx,"error",err)
+    }
+    if !ops_truthy(vm,err) && !final { return }
+    if final { nd_set(mut vm,ctx,"done",SLOT_TRUE) }
+    let link = nd_get(mut vm,ctx,"head")
+    while val_is_obj(link) {
+        let next = nd_get(mut vm,link,"next")
+        nd_set(mut vm,ctx,"head",next)
+        if !ns_bool(mut vm,link,"done") {
+            nd_set(mut vm,link,"done",SLOT_TRUE)
+            let stream = nd_get(mut vm,link,"stream")
+            let why = err
+            if !ops_truthy(vm,why) {
+                why = if ns_bool(mut vm,link,"proxy") { ns_premature(mut vm) }
+                    else { ns_err(mut vm,"Error","ERR_STREAM_DESTROYED","Cannot call pipe after a stream was destroyed") }
+            }
+            nc_destroy(mut vm,stream,why)
+        }
+        link = nd_get(mut vm,ctx,"head")
+    }
+    let outer = nd_get(mut vm,ctx,"outer")
+    if ops_truthy(vm,outer) {
+        let abort = nd_get(mut vm,ctx,"abort")
+        nc_watch(mut vm,outer,"removeEventListener","abort",abort)
+    }
+    let control = nd_get(mut vm,ctx,"controller")
+    let _ = nd_invoke(mut vm,control,"abort",[])
+    if !final { return }
+    let last = nd_get(mut vm,ctx,"last")
+    if !ops_truthy(vm,err) && val_is_obj(last) {
+        let cleanup = nd_get(mut vm,last,"cleanup")
+        if ops_is_callable(vm,cleanup) { let _ = nd_call(mut vm,cleanup,SLOT_UNDEF,[]) }
+        let listener = nd_get(mut vm,last,"listener")
+        if ops_is_callable(vm,listener) {
+            let stream = nd_get(mut vm,last,"stream")
+            nc_watch(mut vm,stream,"removeListener","error",listener)
+        }
+        let pipe = nd_get(mut vm,last,"pipe")
+        if ops_is_callable(vm,pipe) { let _ = nd_call(mut vm,pipe,SLOT_UNDEF,[]) }
+    }
+    let notify = ns_bind(mut vm,ctx,5507u64)
+    ns_tick(mut vm,notify,[])
+}
+
+priv fn nc_pipe(mut vm: Vm, ctx: Slot, src: Slot, dst: Slot, end: bool, last: bool) needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    let _ = nc_add(mut vm,ctx,2.0)
+    let pair = nd_obj(mut vm)
+    nd_set(mut vm,pair,"pipeline",ctx)
+    nd_set(mut vm,pair,"src",src)
+    nd_set(mut vm,pair,"dst",dst)
+    let close = ns_bind(mut vm,pair,5511u64)
+    nc_watch(mut vm,dst,"on","close",close)
+    let options = nc_option(mut vm,"end",false)
+    let _ = nd_invoke(mut vm,src,"pipe",[dst,options])
+    if end {
+        let cb = ns_bind(mut vm,pair,5512u64)
+        if ns_ended(mut vm,src,true) { ns_tick(mut vm,cb,[]) }
+        else { nc_watch(mut vm,src,"once","end",cb) }
+    } else { nc_finish(mut vm,ctx,SLOT_UNDEF,true) }
+    let check = ns_bind(mut vm,pair,5513u64)
+    let _ = nc_eos(mut vm,src,true,false,check)
+    let finish = nd_get(mut vm,ctx,"finish")
+    let clean = nc_eos(mut vm,dst,false,true,finish)
+    if last && ns_read_node(mut vm,dst) {
+        let item = nd_get(mut vm,ctx,"last")
+        nd_set(mut vm,item,"pipe",clean)
+    }
+}
+
+priv fn nc_thenable(mut vm: Vm, x: Slot) -> bool needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    prom_is_promise(vm,x) || (!val_is_nullish(x) && ns_method(mut vm,x,"then"))
+}
+
+priv fn nc_destination(mut vm: Vm, ctx: Slot, ret: Slot, end: bool) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    if vm.has_exception || vm.has_fatal { return SLOT_UNDEF }
+    let ctor = nc_class(mut vm,"PassThrough")
+    let opt = nc_option(mut vm,"objectMode",true)
+    let pt = nd_new(mut vm,ctor,[opt])
+    if nc_thenable(mut vm,ret) {
+        let _ = nc_add(mut vm,ctx,1.0)
+        nd_set(mut vm,ctx,"output",pt)
+        nd_set(mut vm,ctx,"end",val_bool(end))
+        if prom_is_promise(vm,ret) { let _ = nc_then(mut vm,ctx,ret,5514u64,5515u64) }
+        else {
+            let done = ns_bind(mut vm,ctx,5514u64)
+            let fail = ns_bind(mut vm,ctx,5515u64)
+            let _ = nd_invoke(mut vm,ret,"then",[done,fail])
+        }
+    } else if nc_iterable(mut vm,ret,true) || ns_web(mut vm,ret,true) || nc_pair(mut vm,ret) {
+        let src = if nc_pair(mut vm,ret) { nd_get(mut vm,ret,"readable") } else { ret }
+        nc_pump(mut vm,ctx,src,pt,end,false)
+    } else { return nc_invalid(mut vm,"AsyncIterable or Promise","destination",ret) }
+    nc_track(mut vm,ctx,pt,false,true,true,true)
+    pt
+}
+
+priv fn nc_event(mut vm: Vm, ctx: Slot, op: u64, a: Slot) needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    if op <= 5505 {
+        let outer = nd_get(mut vm,ctx,"outer")
+        if op == 5505 || ns_bool(mut vm,outer,"aborted") {
+            let error = ns_abort(mut vm,outer)
+            nc_finish(mut vm,ctx,error,false)
+        } else if !ns_bool(mut vm,ctx,"done") {
+            let abort = nd_get(mut vm,ctx,"abort")
+            let once = nc_option(mut vm,"once",true)
+            let event = nd_str(mut vm,"abort")
+            let _ = nd_invoke(mut vm,outer,"addEventListener",[event,abort,once])
+        }
+        return
+    }
+    if op == 5506 { nc_finish(mut vm,ctx,a,true); return }
+    if op == 5507 {
+        let e = nd_get(mut vm,ctx,"error")
+        let v = nd_get(mut vm,ctx,"value")
+        let promise = nd_get(mut vm,ctx,"promise")
+        if val_is_obj(promise) {
+            if ops_truthy(vm,e) { prom_reject(mut vm,val_as_id(promise),e) }
+            else { prom_resolve(mut vm,val_as_id(promise),v) }
+        } else {
+            let cb = nd_get(mut vm,ctx,"callback")
+            let _ = nd_call(mut vm,cb,SLOT_UNDEF,[e,v])
+        }
+        return
+    }
+    if op <= 5509 { nd_set(mut vm,ctx,"done",val_bool(op == 5508 || !ops_truthy(vm,a))); return }
+    let state = nd_get(mut vm,ctx,"pipeline")
+    if op == 5510 {
+        let name = ns_opt(mut vm,a,"name")
+        if ops_truthy(vm,a) && nd_text(mut vm,name) != "AbortError" && !nc_premature(mut vm,a) {
+            nc_finish(mut vm,state,a,false)
+        }
+    } else if op == 5511 {
+        if !ns_bool(mut vm,ctx,"ended") {
+            let why = ns_premature(mut vm)
+            nc_finish(mut vm,state,why,false)
+        }
+    } else if op == 5512 {
+        nd_set(mut vm,ctx,"ended",SLOT_TRUE)
+        let dst = nd_get(mut vm,ctx,"dst")
+        let _ = nd_invoke(mut vm,dst,"end",[])
+    } else if op == 5513 {
+        let src = nd_get(mut vm,ctx,"src")
+        let r = nd_get(mut vm,src,"_readableState")
+        if nc_premature(mut vm,a) && ns_bool(mut vm,r,"ended") && !ns_bool(mut vm,r,"errored") && !ns_bool(mut vm,r,"errorEmitted") {
+            let done = nd_get(mut vm,state,"finish")
+            nc_watch(mut vm,src,"once","end",done)
+            nc_watch(mut vm,src,"once","error",done)
+        } else { nc_finish(mut vm,state,a,true) }
+    } else {
+        let pt = nd_get(mut vm,ctx,"output")
+        let done = nd_get(mut vm,ctx,"finish")
+        if op == 5514 {
+            nd_set(mut vm,ctx,"value",a)
+            if !val_is_nullish(a) { let _ = nd_invoke(mut vm,pt,"write",[a]) }
+            if ns_bool(mut vm,ctx,"end") { let _ = nd_invoke(mut vm,pt,"end",[]) }
+            ns_tick(mut vm,done,[])
+        } else {
+            let _ = nd_invoke(mut vm,pt,"destroy",[a])
+            ns_tick(mut vm,done,[a])
+        }
+    }
+}

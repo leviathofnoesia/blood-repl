@@ -1,0 +1,197 @@
+namespace ps
+
+// Readable operators consume their source lazily. Only the requested number of
+// predicates may run in parallel. The result queue preserves input order.
+priv fn ns_op_num(mut vm: Vm, state: Slot, key: str) -> f64 needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    let v = nd_get(mut vm,state,key)
+    if val_is_num(v) { val_as_num(v) } else { 0.0 }
+}
+priv fn ns_op_await(mut vm: Vm, value: Slot, ctx: Slot, yes: u64, no: u64) needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    if vm.has_exception || vm.has_fatal { return }
+    let ok = ns_bind(mut vm,ctx,yes)
+    let err = ns_bind(mut vm,ctx,no)
+    let pending = prom_static_resolve(mut vm,[value])
+    if !vm.has_exception && val_is_obj(pending) { let _ = prom_then(mut vm,val_as_id(pending),ok,err) }
+}
+priv fn ns_op_close(mut vm: Vm, ctx: Slot) needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    for key in ["inner","iterator"] {
+        let it = nd_get(mut vm,ctx,key)
+        if val_is_obj(it) && ns_method(mut vm,it,"return") {
+            let result = nd_invoke(mut vm,it,"return",[])
+            if prom_is_promise(vm,result) {
+                let noop = nd_func(mut vm,"",4329u64,0u8)
+                let _ = prom_then(mut vm,val_as_id(result),SLOT_UNDEF,noop)
+            }
+        }
+        nd_set(mut vm,ctx,key,SLOT_UNDEF)
+    }
+    nd_set(mut vm,ctx,"ended",SLOT_TRUE)
+}
+priv fn ns_op_reject(mut vm: Vm, ctx: Slot, err: Slot) needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    let pending = nd_get(mut vm,ctx,"pending")
+    if val_is_obj(pending) { prom_reject(mut vm,val_as_id(pending),err) }
+    nd_set(mut vm,ctx,"pending",SLOT_UNDEF)
+    ns_op_close(mut vm,ctx)
+    if vm.has_exception { let _ = ns_take(mut vm) }
+}
+priv fn ns_op_resolve(mut vm: Vm, ctx: Slot, value: Slot, end: bool) needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    let pending = nd_get(mut vm,ctx,"pending")
+    if !val_is_obj(pending) { return }
+    nd_set(mut vm,ctx,"pending",SLOT_UNDEF)
+    let v = if ns_op_num(mut vm,ctx,"mode") <= 4305.0 { iter_make_result(mut vm,value,end) } else { value }
+    prom_resolve(mut vm,val_as_id(pending),v)
+}
+priv fn ns_op_result(mut vm: Vm, ctx: Slot, mode: u64) needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    if mode == 4312 && !ns_bool(mut vm,ctx,"hasValue") {
+        let e = ns_err(mut vm,"TypeError","ERR_MISSING_ARGS","Reduce of an empty stream requires an initial value")
+        ns_op_reject(mut vm,ctx,e)
+        return
+    }
+    let value = if mode == 4308 || mode == 4312 { nd_get(mut vm,ctx,"result") }
+        else if mode == 4309 || mode == 4310 { val_bool(mode == 4310) } else { SLOT_UNDEF }
+    ns_op_resolve(mut vm,ctx,value,true)
+}
+priv fn ns_op_pump(mut vm: Vm, ctx: Slot) needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    if !ns_bool(mut vm,ctx,"pending") { return }
+    let signal = nd_get(mut vm,ctx,"signal")
+    if ns_bool(mut vm,signal,"aborted") {
+        let e = ns_abort(mut vm,signal)
+        ns_op_reject(mut vm,ctx,e)
+        return
+    }
+    let mode = ns_op_num(mut vm,ctx,"mode").to_u64()
+    let queue = nd_get(mut vm,ctx,"queue")
+    let limit = ns_op_num(mut vm,ctx,"limit")
+    let count = ns_op_num(mut vm,ctx,"capacity")
+    while !vm.has_exception && !vm.has_fatal {
+        if mode == 4305 && ns_op_num(mut vm,ctx,"left") <= 0.0 {
+            ns_op_close(mut vm,ctx)
+            ns_op_result(mut vm,ctx,mode)
+            return
+        }
+        if ns_bool(mut vm,ctx,"reading") { return }
+        let inner = nd_get(mut vm,ctx,"inner")
+        if val_is_obj(inner) {
+            nd_set(mut vm,ctx,"reading",SLOT_TRUE)
+            let step = nd_invoke(mut vm,inner,"next",[])
+            ns_op_await(mut vm,step,ctx,4327u64,4324u64)
+            return
+        }
+        let n = ns_op_num(mut vm,queue,"length")
+        let ended = ns_bool(mut vm,ctx,"ended")
+        if !ended && n < count && ns_op_num(mut vm,ctx,"running") < limit {
+            nd_set(mut vm,ctx,"reading",SLOT_TRUE)
+            let it = nd_get(mut vm,ctx,"iterator")
+            let step = nd_invoke(mut vm,it,"next",[])
+            ns_op_await(mut vm,step,ctx,4323u64,4324u64)
+            return
+        }
+        if n == 0.0 {
+            if ended { ns_op_result(mut vm,ctx,mode) }
+            return
+        }
+        let head = nd_get(mut vm,queue,"0")
+        if !ns_bool(mut vm,head,"ready") { return }
+        let _ = nd_invoke(mut vm,queue,"shift",[])
+        let answer = nd_get(mut vm,head,"answer")
+        if ns_bool(mut vm,head,"failed") { ns_op_reject(mut vm,ctx,answer); return }
+        let input = nd_get(mut vm,head,"input")
+        if mode == 4307 { continue }
+        if mode == 4312 {
+            nd_set(mut vm,ctx,"result",answer)
+            nd_set(mut vm,ctx,"hasValue",SLOT_TRUE)
+            continue
+        }
+        if mode == 4303 {
+            if iter_get_async(mut vm,answer) is .Some(nested) {
+                let next = iter_unwrap_custom(vm,nested)
+                nd_set(mut vm,ctx,"inner",next)
+            } else { return }
+            continue
+        }
+        if mode == 4302 && !ops_truthy(vm,answer) { continue }
+        if mode == 4309 || mode == 4310 || mode == 4311 {
+            if ops_truthy(vm,answer) == (mode == 4310) { continue }
+            ns_op_close(mut vm,ctx)
+            ns_op_resolve(mut vm,ctx,if mode == 4311 { input } else { val_bool(mode == 4309) },true)
+            return
+        }
+        ns_op_resolve(mut vm,ctx,if mode == 4302 { input } else { answer },false)
+        return
+    }
+}
+
+priv fn ns_op_receive(mut vm: Vm, ctx: Slot, step: Slot, inner: bool) needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    nd_set(mut vm,ctx,"reading",SLOT_FALSE)
+    if !ns_bool(mut vm,ctx,"pending") { return }
+    if !val_is_obj(step) { vm_throw_type(mut vm,"Iterator result must be an object"); return }
+    let mode = ns_op_num(mut vm,ctx,"mode").to_u64()
+    if ns_bool(mut vm,step,"done") {
+        if inner { nd_set(mut vm,ctx,"inner",SLOT_UNDEF) }
+        else {
+            nd_set(mut vm,ctx,"ended",SLOT_TRUE)
+            nd_set(mut vm,ctx,"iterator",SLOT_UNDEF)
+        }
+        ns_op_pump(mut vm,ctx)
+        return
+    }
+    let value = nd_get(mut vm,step,"value")
+    let signal = nd_get(mut vm,ctx,"signal")
+    if ns_bool(mut vm,signal,"aborted") {
+        let err = ns_abort(mut vm,signal)
+        ns_op_reject(mut vm,ctx,err)
+        return
+    }
+    if inner { ns_op_resolve(mut vm,ctx,value,false); return }
+    if mode == 4304 || mode == 4305 {
+        let left = ns_op_num(mut vm,ctx,"left")
+        nd_set(mut vm,ctx,"left",val_num(left-1.0))
+        if mode == 4304 && left > 0.0 { ns_op_pump(mut vm,ctx) }
+        else { ns_op_resolve(mut vm,ctx,value,false) }
+        return
+    }
+    if mode == 4308 {
+        let out = nd_get(mut vm,ctx,"result")
+        let _ = nd_invoke(mut vm,out,"push",[value])
+        ns_op_pump(mut vm,ctx)
+        return
+    }
+    if mode == 4312 && !ns_bool(mut vm,ctx,"hasValue") {
+        nd_set(mut vm,ctx,"result",value)
+        nd_set(mut vm,ctx,"hasValue",SLOT_TRUE)
+        ns_op_pump(mut vm,ctx)
+        return
+    }
+    let item = nd_obj(mut vm)
+    nd_set(mut vm,item,"owner",ctx)
+    nd_set(mut vm,item,"input",value)
+    let queue = nd_get(mut vm,ctx,"queue")
+    let _ = nd_invoke(mut vm,queue,"push",[item])
+    let active = ns_op_num(mut vm,ctx,"running")
+    nd_set(mut vm,ctx,"running",val_num(active+1.0))
+    let f = nd_get(mut vm,ctx,"fn")
+    let opts = nd_obj(mut vm)
+    nd_set(mut vm,opts,"signal",signal)
+    let argv: Vec<Slot> = []
+    if mode == 4312 { argv.push(nd_get(mut vm,ctx,"result")) }
+    argv.push(value)
+    argv.push(opts)
+    let result = nd_call(mut vm,f,SLOT_UNDEF,argv)
+    if vm.has_exception {
+        let reason = ns_take(mut vm)
+        ns_op_answer(mut vm,item,reason,true)
+        return
+    }
+    ns_op_await(mut vm,result,item,4325u64,4326u64)
+    ns_op_pump(mut vm,ctx)
+}
+
+priv fn ns_op_answer(mut vm: Vm, item: Slot, value: Slot, failed: bool) needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    let ctx = nd_get(mut vm,item,"owner")
+    let running = ns_op_num(mut vm,ctx,"running")
+    nd_set(mut vm,ctx,"running",val_num(running-1.0))
+    nd_set(mut vm,item,"failed",val_bool(failed))
+    nd_set(mut vm,item,"ready",SLOT_TRUE)
+    nd_set(mut vm,item,"answer",value)
+    ns_op_pump(mut vm,ctx)
+}

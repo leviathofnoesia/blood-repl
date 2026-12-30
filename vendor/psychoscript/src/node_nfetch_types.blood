@@ -1,0 +1,224 @@
+namespace ps
+
+priv fn nf_instance(mut vm: Vm, response: bool, fields: Slot, body: Slot) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    let module = nd_load(mut vm,"internal/fetch")
+    let ctor = nd_get(mut vm,module,if response { "Response" } else { "Request" })
+    let proto = nd_get(mut vm,ctor,"prototype")
+    if vm.has_exception || !val_is_obj(proto) { return SLOT_UNDEF }
+    let result = nd_obj(mut vm)
+    vm.heap.objs[val_as_id(result).to_u64()].proto = val_as_id(proto).to_i32()
+    nd_hide(mut vm,result,"!fetch",fields)
+    nd_hide(mut vm,result,"!body",body)
+    result
+}
+
+priv fn nf_option(mut vm: Vm, init: Slot, old: Slot, key: str) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    let value = nd_get(mut vm,init,key)
+    if !val_is_nullish(value) || val_is_nullish(old) { value } else { nd_get(mut vm,old,key) }
+}
+
+priv fn nf_default(mut vm: Vm, value: Slot, fallback: str) -> Slot {
+    if val_is_nullish(value) { nd_str(mut vm,fallback) } else { value }
+}
+
+priv fn nf_response(mut vm: Vm, body: Slot, init: Slot) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    let code = nd_get(mut vm,init,"status")
+    let n = if val_is_undef(code) { 200.0 } else { ops_to_number(mut vm,code) ?? 0.0 }
+    if !(n >= 200.0 && n <= 599.0 && n.to_u64().to_f64() == n) {
+        vm_throw_range(mut vm,"init[\"status\"] must be in the range of 200 to 599, inclusive.")
+        return SLOT_UNDEF
+    }
+    let source = nd_get(mut vm,init,"headers")
+    let headers = nf_new(mut vm,"Headers",[source])
+    let fields = nf_record(mut vm,"headers",headers)
+    let status = nd_get(mut vm,init,"statusText")
+    let text = if val_is_nullish(status) { "" } else { nd_text(mut vm,status) }
+    nf_string(mut vm,fields,"statusText",text)
+    nd_set(mut vm,fields,"status",val_num(n))
+    nd_set(mut vm,fields,"ok",val_bool(n < 300.0))
+    nd_set(mut vm,fields,"redirected",SLOT_FALSE)
+    nf_string(mut vm,fields,"url","")
+    nf_string(mut vm,fields,"type","default")
+    if !val_is_nullish(body) && (n == 204.0 || n == 205.0 || n == 304.0) {
+        let number = n.to_u64()
+        vm_throw_type(mut vm,"Response constructor: Invalid response status code $number")
+        return SLOT_UNDEF
+    }
+    let data = nf_extract(mut vm,body,headers)
+    nf_instance(mut vm,true,fields,data)
+}
+
+priv fn nf_request(mut vm: Vm, input: Slot, init: Slot) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    let from = nf_is(mut vm,input,"Request")
+    let old = if from { nd_get(mut vm,input,"!fetch") } else { SLOT_UNDEF }
+    let href = if from { nd_get(mut vm,input,"url") } else {
+        let spec = nd_text(mut vm,input)
+        let raw = nd_str(mut vm,spec)
+        let url = nf_new(mut vm,"URL",[raw])
+        if vm.has_exception {
+            let err = nf_take_error(mut vm)
+            return nf_reject(mut vm,"Failed to parse URL from $spec",err)
+        }
+        if nf_flag(mut vm,url,"username") || nf_flag(mut vm,url,"password") {
+            vm_throw_type(mut vm,"Request cannot be constructed from a URL that includes credentials: $spec")
+            return SLOT_UNDEF
+        }
+        nd_get(mut vm,url,"href")
+    }
+    let raw_method = nf_option(mut vm,init,old,"method")
+    let method = if val_is_nullish(raw_method) { "GET" } else { nd_text(mut vm,raw_method) }
+    if !bi_web_header_name_ok(method) {
+        vm_throw_type(mut vm,"'$method' is not a valid HTTP method.")
+        return SLOT_UNDEF
+    }
+    let lower = bi_web_lower_ascii(method)
+    if lower == "connect" || lower == "trace" || lower == "track" {
+        vm_throw_type(mut vm,"'$method' HTTP method is unsupported.")
+        return SLOT_UNDEF
+    }
+    let known = ["GET","HEAD","POST","PUT","DELETE","OPTIONS","PATCH"]
+    if method != "patch" {
+        for upper in known { if lower == bi_web_lower_ascii(upper) { method = upper.clone(); break } }
+    }
+    let signal = nd_get(mut vm,init,"signal")
+    if val_is_undef(signal) && from { signal = nd_get(mut vm,old,"signal") }
+    if !val_is_nullish(signal) && !nf_is(mut vm,signal,"AbortSignal") {
+        vm_throw_type(mut vm,"Failed to construct 'Request': member signal is not of type AbortSignal.")
+        return SLOT_UNDEF
+    }
+    if val_is_nullish(signal) {
+        let controller = nf_new(mut vm,"AbortController",[])
+        signal = nd_get(mut vm,controller,"signal")
+    }
+    let source = nf_option(mut vm,init,old,"headers")
+    let headers = nf_new(mut vm,"Headers",[source])
+    let fields = nf_record(mut vm,"url",href)
+    nf_string(mut vm,fields,"method",method)
+    nd_set(mut vm,fields,"headers",headers)
+    nd_set(mut vm,fields,"signal",signal)
+    nf_string(mut vm,fields,"destination","")
+    nf_string(mut vm,fields,"duplex","half")
+    nd_set(mut vm,fields,"attribute",SLOT_UNDEF)
+    nd_set(mut vm,fields,"isReloadNavigation",SLOT_FALSE)
+    nd_set(mut vm,fields,"isHistoryNavigation",SLOT_FALSE)
+    let keep = nf_option(mut vm,init,old,"keepalive")
+    let keepalive = val_bool(ops_truthy(vm,keep))
+    nd_set(mut vm,fields,"keepalive",keepalive)
+    let keys = ["referrer","referrerPolicy","mode","credentials","cache","redirect","integrity"]
+    let values = ["about:client","","cors","same-origin","default","follow",""]
+    for i in 0u64..keys.len() {
+        let raw = nf_option(mut vm,init,old,keys[i])
+        let v = nf_default(mut vm,raw,values[i])
+        nd_set(mut vm,fields,keys[i],v)
+    }
+    let mode = nd_get(mut vm,fields,"redirect")
+    let name = nd_text(mut vm,mode)
+    if !val_is_str(mode) || (name != "follow" && name != "manual" && name != "error") {
+        vm_throw_type(mut vm,"Request constructor: '$name' is not a valid value for redirect")
+        return SLOT_UNDEF
+    }
+    let raw = nd_get(mut vm,init,"body")
+    let body = SLOT_NULL
+    if !val_is_nullish(raw) {
+        if method == "GET" || method == "HEAD" {
+            vm_throw_type(mut vm,"Request with GET/HEAD method cannot have body.")
+            return SLOT_UNDEF
+        }
+        body = nf_extract(mut vm,raw,headers)
+        if nf_flag(mut vm,body,"stream") && !nf_flag(mut vm,body,"data") && val_is_undef(nd_get(mut vm,init,"duplex")) {
+            vm_throw_type(mut vm,"RequestInit: duplex option is required when sending a body.")
+            return SLOT_UNDEF
+        }
+    } else if from {
+        let prior = nd_get(mut vm,input,"!body")
+        if !val_is_nullish(prior) {
+            if nf_used(mut vm,input) {
+                vm_throw_type(mut vm,"Cannot construct a Request with a Request object that has already been used.")
+                return SLOT_UNDEF
+            }
+            body = nd_obj(mut vm)
+            let _ = ops_object_spread(mut vm,body,prior)
+            nd_set(mut vm,prior,"used",SLOT_TRUE)
+        }
+    }
+    nf_instance(mut vm,false,fields,body)
+}
+
+priv fn nf_clone(mut vm: Vm, obj: Slot, response: bool) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    let src = nd_get(mut vm,obj,"!body")
+    let body = SLOT_NULL
+    if !val_is_nullish(src) {
+        let stream = nf_stream(mut vm,obj)
+        if nf_used(mut vm,obj) || nf_flag(mut vm,stream,"locked") {
+            let kind = if response { "Response" } else { "Request" }
+            vm_throw_type(mut vm,"${kind}.clone: Body has already been consumed.")
+            return SLOT_UNDEF
+        }
+        let data = nd_get(mut vm,src,"data")
+        if !val_is_nullish(data) { body = nf_record(mut vm,"data",data) }
+        else {
+            let branches = nd_invoke(mut vm,stream,"tee",[])
+            let a = nd_get(mut vm,branches,"0")
+            let b = nd_get(mut vm,branches,"1")
+            nd_set(mut vm,src,"stream",a)
+            body = nf_record(mut vm,"stream",b)
+        }
+    }
+    let meta = nd_get(mut vm,obj,"!fetch")
+    let fields = nd_obj(mut vm)
+    let _ = ops_object_spread(mut vm,fields,meta)
+    let orig = nd_get(mut vm,obj,"headers")
+    let headers = nf_new(mut vm,"Headers",[orig])
+    nd_set(mut vm,fields,"headers",headers)
+    nf_instance(mut vm,response,fields,body)
+}
+
+priv fn nf_redirect(n: f64) -> bool {
+    n == 301.0 || n == 302.0 || n == 303.0 || n == 307.0 || n == 308.0
+}
+
+priv fn nf_static(mut vm: Vm, op: u64, value: Slot, options: Slot) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    let init = nd_obj(mut vm)
+    if op == 3805 {
+        let json = nd_global(mut vm,"JSON")
+        let text = nd_invoke(mut vm,json,"stringify",[value])
+        if val_is_undef(text) { vm_throw_type(mut vm,"Value is not JSON serializable"); return SLOT_UNDEF }
+        if !val_is_undef(options) { let _ = ops_object_spread(mut vm,init,options) }
+        let raw = nd_get(mut vm,init,"headers")
+        let h = nf_new(mut vm,"Headers",[raw])
+        nf_set_type(mut vm,h,"application/json")
+        nd_set(mut vm,init,"headers",h)
+        return nf_response(mut vm,text,init)
+    }
+    if op == 3806 {
+        let status = if val_is_undef(options) { val_num(302.0) } else { options }
+        if !val_is_num(status) || !nf_redirect(val_as_num(status)) {
+            let repr = nd_text(mut vm,status)
+            vm_throw_range(mut vm,"Invalid status code $repr")
+            return SLOT_UNDEF
+        }
+        let url = nf_new(mut vm,"URL",[value])
+        let href = nd_get(mut vm,url,"href")
+        let headers = nf_record(mut vm,"location",href)
+        nd_set(mut vm,init,"status",status)
+        nd_set(mut vm,init,"headers",headers)
+        return nf_response(mut vm,SLOT_NULL,init)
+    }
+    let r = nf_response(mut vm,SLOT_NULL,init)
+    let fields = nd_get(mut vm,r,"!fetch")
+    nf_string(mut vm,fields,"type","error")
+    nd_set(mut vm,fields,"status",val_num(0.0))
+    nd_set(mut vm,fields,"ok",SLOT_FALSE)
+    r
+}
+
+priv fn nf_inspect(mut vm: Vm, r: Slot, options: Slot, inspect: Slot) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    let obj = nd_obj(mut vm)
+    for k in ["status","statusText","headers","body","bodyUsed","ok","redirected","type","url"] {
+        let value = nd_get(mut vm,r,k)
+        nd_set(mut vm,obj,k,value)
+    }
+    let formatted = nd_call(mut vm,inspect,SLOT_UNDEF,[obj,options])
+    let text = nd_text(mut vm,formatted)
+    nd_str(mut vm,"Response $text")
+}

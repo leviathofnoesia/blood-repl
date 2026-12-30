@@ -1,0 +1,163 @@
+namespace ps
+
+priv fn ntty_class(mut vm: Vm, out: Slot, name: str, op: u64, base: Slot) -> Slot
+    needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    let ctor = nd_ctor(mut vm,name,op,1u8)
+    let proto = nd_obj(mut vm)
+    if val_is_obj(base) {
+        let parent = nd_get(mut vm,base,"prototype")
+        if val_is_obj(parent) { vm.heap.objs[val_as_id(proto)].proto = val_as_id(parent).to_i32() }
+        vm.heap.objs[val_as_id(ctor)].proto = val_as_id(base).to_i32()
+    }
+    nd_hide(mut vm,ctor,"prototype",proto)
+    nd_hide(mut vm,proto,"constructor",ctor)
+    nd_set(mut vm,out,name,ctor)
+    proto
+}
+
+priv fn ntty_size(mut vm: Vm, fd: Slot) -> Slot
+    needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    let process = nd_load(mut vm,"process")
+    let stream = if val_is_num(fd) && val_as_num(fd) == 0.0 { nd_get(mut vm,process,"stdin") } else if val_is_num(fd) && val_as_num(fd) == 2.0 { nd_get(mut vm,process,"stderr") } else { nd_get(mut vm,process,"stdout") }
+    let cols = nd_get(mut vm,stream,"columns")
+    let rows = nd_get(mut vm,stream,"rows")
+    let width = if val_is_num(cols) && val_as_num(cols) > 0.0 { cols } else { val_num(80.0) }
+    let height = if val_is_num(rows) && val_as_num(rows) > 0.0 { rows } else { val_num(24.0) }
+    as_array(mut vm,[width,height])
+}
+
+priv fn ntty_new(mut vm: Vm, fd: Slot, options: Slot, read: bool) -> Slot
+    needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    if !val_is_num(fd) || val_as_num(fd).trunc() != val_as_num(fd) || val_as_num(fd) < 0.0 {
+        vm_throw_type(mut vm,"fd must be a non-negative integer")
+        return SLOT_UNDEF
+    }
+    let object = nd_obj(mut vm)
+    let assign = nd_global(mut vm,"Object")
+    let opts = if val_is_obj(options) { nd_invoke(mut vm,assign,"assign",[object,options]) } else { object }
+    nd_set(mut vm,opts,"fd",fd)
+    let stream = nfrl_stream_new(mut vm,SLOT_UNDEF,opts,read)
+    if vm.has_exception || !val_is_obj(stream) { return SLOT_UNDEF }
+    let tty = nd_load(mut vm,"tty")
+    let ctor = nd_get(mut vm,tty,if read { "ReadStream" } else { "WriteStream" })
+    let proto = nd_get(mut vm,ctor,"prototype")
+    if val_is_obj(proto) { vm.heap.objs[val_as_id(stream)].proto = val_as_id(proto).to_i32() }
+    nd_set(mut vm,stream,"isTTY",SLOT_TRUE)
+    if read {
+        nd_set(mut vm,stream,"isRaw",SLOT_FALSE)
+    } else {
+        let size = ntty_size(mut vm,fd)
+        let columns = bi_core_array_get(vm,val_as_id(size),0u64)
+        let rows = bi_core_array_get(vm,val_as_id(size),1u64)
+        nd_set(mut vm,stream,"columns",columns)
+        nd_set(mut vm,stream,"rows",rows)
+    }
+    stream
+}
+
+priv fn ntty_write(mut vm: Vm, output: Slot, text: str, callback: Slot) -> Slot
+    needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    let write = nd_get(mut vm,output,"write")
+    if !ops_is_callable(vm,write) { return SLOT_FALSE }
+    let value = nd_str(mut vm,text)
+    let result = nd_call(mut vm,write,output,[value])
+    if ops_is_callable(vm,callback) { nfrl_next(mut vm,[callback]) }
+    result
+}
+
+priv fn ntty_control(mut vm: Vm, output: Slot, op: u64, args: Vec<Slot>) -> Slot
+    needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    let callback = if args.len() > 0 && ops_is_callable(vm,args[args.len()-1u64]) { args[args.len()-1u64] } else { SLOT_UNDEF }
+    if op == 7903 {
+        let dir = ops_to_number(mut vm,bi_core_arg(args,0u64)) ?? 0.0
+        if dir < -1.0 || dir > 1.0 { vm_throw_range(mut vm,"direction must be -1, 0, or 1"); return SLOT_FALSE }
+        return ntty_write(mut vm,output,if dir < 0.0 { "\x1b[1K" } else if dir > 0.0 { "\x1b[0K" } else { "\x1b[2K" },callback)
+    }
+    if op == 7904 { return ntty_write(mut vm,output,"\x1b[0J",callback) }
+    if op == 7905 {
+        let x = ops_to_number(mut vm,bi_core_arg(args,0u64)) ?? 0.0
+        let y = ops_to_number(mut vm,bi_core_arg(args,1u64))
+        if x < 0.0 || (y is .Some(row) && row < 0.0) { vm_throw_range(mut vm,"cursor position must be non-negative"); return SLOT_FALSE }
+        let seq = if y is .Some(row) { "\x1b[${row.to_i64()+1i64};${x.to_i64()+1i64}H" } else { "\x1b[${x.to_i64()+1i64}G" }
+        return ntty_write(mut vm,output,seq,callback)
+    }
+    let dx = ops_to_number(mut vm,bi_core_arg(args,0u64)) ?? 0.0
+    let dy = ops_to_number(mut vm,bi_core_arg(args,1u64)) ?? 0.0
+    let horizontal = if dx > 0.0 { "\x1b[${dx.to_i64()}C" } else if dx < 0.0 { "\x1b[${(-dx).to_i64()}D" } else { "" }
+    let vertical = if dy > 0.0 { "\x1b[${dy.to_i64()}B" } else if dy < 0.0 { "\x1b[${(-dy).to_i64()}A" } else { "" }
+    ntty_write(mut vm,output,"${horizontal}${vertical}",callback)
+}
+
+priv fn ntty_isatty(mut vm: Vm, fd: Slot) -> Slot
+    needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    if !val_is_num(fd) || val_as_num(fd).trunc() != val_as_num(fd) { vm_throw_type(mut vm,"fd must be an integer"); return SLOT_FALSE }
+    let process = nd_load(mut vm,"process")
+    let stream = if val_as_num(fd) == 0.0 { nd_get(mut vm,process,"stdin") } else if val_as_num(fd) == 1.0 { nd_get(mut vm,process,"stdout") } else if val_as_num(fd) == 2.0 { nd_get(mut vm,process,"stderr") } else { SLOT_UNDEF }
+    let is_tty = if val_is_nullish(stream) { SLOT_FALSE } else { nd_get(mut vm,stream,"isTTY") }
+    val_bool(!val_is_nullish(stream) && ops_truthy(vm,is_tty))
+}
+
+priv fn ntty_depth(mut vm: Vm, output: Slot, env: Slot) -> Slot
+    needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    let process = nd_load(mut vm,"process")
+    let source = if val_is_obj(env) { env } else { nd_get(mut vm,process,"env") }
+    let force = nd_get(mut vm,source,"FORCE_COLOR")
+    if val_is_num(force) {
+        let level = val_as_num(force)
+        return val_num(if level <= 0.0 { 1.0 } else if level == 1.0 { 4.0 } else if level == 2.0 { 8.0 } else { 24.0 })
+    }
+    if val_is_str(force) {
+        let text = nd_text(mut vm,force)
+        if text == "0" || text == "false" { return val_num(1.0) }
+        if text == "true" { return val_num(4.0) }
+        if text == "1" { return val_num(4.0) }
+        if text == "2" { return val_num(8.0) }
+        if text == "3" { return val_num(24.0) }
+    }
+    let is_tty = nd_get(mut vm,output,"isTTY")
+    if ops_truthy(vm,is_tty) { val_num(8.0) } else { val_num(1.0) }
+}
+
+priv fn ntty_module(mut vm: Vm, _name: str) -> Slot
+    needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    let out = nd_obj(mut vm)
+    let streams = nd_load(mut vm,"internal/fs_streams")
+    let read_base = nd_get(mut vm,streams,"ReadStream")
+    let write_base = nd_get(mut vm,streams,"WriteStream")
+    let read = ntty_class(mut vm,out,"ReadStream",7900u64,read_base)
+    let write = ntty_class(mut vm,out,"WriteStream",7901u64,write_base)
+    nd_method(mut vm,read,"setRawMode",7911u64,1u8)
+    for item in [("clearLine",7903u64,2u8),("clearScreenDown",7904u64,1u8),("cursorTo",7905u64,3u8),("moveCursor",7906u64,3u8),("getColorDepth",7907u64,1u8),("hasColors",7908u64,2u8),("getWindowSize",7909u64,0u8),("refreshSize",7910u64,0u8)] {
+        nd_method(mut vm,write,item.0,item.1,item.2)
+    }
+    nd_method(mut vm,out,"isatty",7912u64,1u8)
+    nd_method(mut vm,out,"getWindowSize",7913u64,1u8)
+    out
+}
+
+priv fn ntty_call(mut vm: Vm, op: u64, receiver: Slot, args: Vec<Slot>, ctor: bool) -> Slot
+    needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    let a = bi_core_arg(args,0u64)
+    let b = bi_core_arg(args,1u64)
+    if (op == 7900u64 || op == 7901u64) && !ctor { vm_throw_type(mut vm,"Constructor requires new"); return SLOT_UNDEF }
+    if op == 7900u64 { return ntty_new(mut vm,a,b,true) }
+    if op == 7901u64 { return ntty_new(mut vm,a,b,false) }
+    if op >= 7903u64 && op <= 7906u64 { return ntty_control(mut vm,receiver,op,args) }
+    if op == 7907u64 { return ntty_depth(mut vm,receiver,a) }
+    if op == 7908u64 { let depth = ntty_depth(mut vm,receiver,b); let count = ops_to_number(mut vm,a) ?? 16.0; return val_bool(val_as_num(depth) >= if count <= 2.0 { 4.0 } else if count <= 16.0 { 8.0 } else { 24.0 }) }
+    if op == 7909u64 { let fd = nd_get(mut vm,receiver,"fd"); return ntty_size(mut vm,fd) }
+    if op == 7910u64 {
+        let fd = nd_get(mut vm,receiver,"fd")
+        let size = ntty_size(mut vm,fd)
+        let columns = bi_core_array_get(vm,val_as_id(size),0u64)
+        let rows = bi_core_array_get(vm,val_as_id(size),1u64)
+        nd_set(mut vm,receiver,"columns",columns)
+        nd_set(mut vm,receiver,"rows",rows)
+        nfrl_emit(mut vm,receiver,"resize",[])
+        return SLOT_UNDEF
+    }
+    if op == 7911u64 { nd_set(mut vm,receiver,"isRaw",val_bool(ops_truthy(vm,a))); return receiver }
+    if op == 7912u64 { return ntty_isatty(mut vm,a) }
+    if op == 7913u64 { return ntty_size(mut vm,a) }
+    SLOT_UNDEF
+}

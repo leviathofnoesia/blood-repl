@@ -1,0 +1,198 @@
+namespace ps
+
+// Legacy Url fields remain writable, unlike URL's computed properties.
+priv fn nmime_legacy(mut vm: Vm) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    let obj = nmime_instance(mut vm,"url","Url")
+    for k in ["protocol","slashes","auth","host","port","hostname","hash","search","query","pathname","path","href"] {
+        nd_set(mut vm,obj,k,SLOT_NULL)
+    }
+    obj
+}
+priv fn nmime_is_legacy(mut vm: Vm, value: Slot) -> bool needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    if !val_is_obj(value) { return false }
+    let m = nd_load(mut vm,"url")
+    let cls = nd_get(mut vm,m,"Url")
+    ops_instanceof(mut vm,value,cls) ?? false
+}
+priv fn nmime_source(mut vm: Vm, value: Slot) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    if nmime_is_legacy(mut vm,value) { return value }
+    let obj = nmime_legacy(mut vm)
+    nmime_parse(mut vm,obj,value,false,true)
+}
+priv fn nmime_slashed(proto: str) -> bool {
+    proto == "http:" || proto == "https:" || proto == "file:" || proto == "ftp:" || proto == "gopher:" || proto == "ws:" || proto == "wss:"
+}
+priv fn nmime_prefix(text: str, stop: str) -> u64 {
+    for i in 0u64..text.len() {
+        if bi_web_find_byte(stop,text.byte(i),0u64) >= 0 { return i }
+    }
+    text.len()
+}
+priv fn nmime_scheme(text: str) -> str {
+    for i in 0u64..text.len() {
+        let c = text.byte(i)
+        if c == 58u8 && i > 0 { return bi_web_lower_ascii(text[0u64..(i+1u64)].clone()) }
+        if !bi_web_is_alpha(c) && !bi_web_is_digit(c) && c != 46u8 && c != 43u8 && c != 45u8 { break }
+    }
+    ""
+}
+priv fn nmime_escape(text: str, chars: str) -> str {
+    let result = std.text.with_capacity(text.len())
+    let i = 0u64
+    while i < text.len() {
+        let c = text.byte(i)
+        if bi_web_find_byte(chars,c,0u64) >= 0 {
+            bi_web_push_pct(mut result,c)
+            i += 1u64
+        } else { i = bi_re_copy_scalar(text,i,mut result) }
+    }
+    result
+}
+
+priv fn nmime_authority(mut vm: Vm, obj: Slot, input: Slot, rest: str) -> str needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    let end = nmime_prefix(rest,"/?#")
+    let at = bi_web_find_last(rest[0u64..end],64u8)
+    let start = 0u64
+    if at >= 0 {
+        let .Some(auth) = bi_web_uri_decode(mut vm,rest[0u64..at.to_u64()].clone(),false) else { return "" }
+        nmime_put(mut vm,obj,"auth",auth)
+        start = at.to_u64()+1u64
+    }
+    let raw = rest[start..end].clone()
+    let limit = nmime_prefix(raw," \t\r\n\"%';<>\\^`{}|")
+    if !raw.starts_with("[") { end = start + limit }
+    let host = rest[start..end].clone()
+    let colon = bi_web_find_last(host,58u8)
+    if colon >= 0 {
+        let digits = host[(colon.to_u64()+1u64)..host.len()].clone()
+        let numeric = for i in 0u64..digits.len() {
+            if !bi_web_is_digit(digits.byte(i)) { break false }
+        } else { true }
+        if numeric {
+            if digits != "" { nmime_put(mut vm,obj,"port",digits) }
+            host = host[0u64..colon.to_u64()].clone()
+        }
+    }
+    if nmime_prefix(host,"\x00\t\n\r #%/<>?@\\^|") < host.len() || (host.contains(":") && !host.starts_with("[")) {
+        let err = std_make_coded_error(mut vm,"TypeError","Invalid URL","ERR_INVALID_URL")
+        nd_set(mut vm,err,"input",input)
+        vm_throw(mut vm,err)
+        return ""
+    }
+    let v6 = host.starts_with("[") && host.ends_with("]")
+    host = bi_web_lower_ascii(host)
+    if !v6 && host != "" {
+        let puny = nd_load(mut vm,"punycode")
+        let key = nd_str(mut vm,host)
+        let converted = nd_invoke(mut vm,puny,"toASCII",[key])
+        host = nd_text(mut vm,converted)
+    }
+    let port = nmime_field(mut vm,obj,"port")
+    nmime_put(mut vm,obj,"host",if port != "" { "$host:$port" } else { host.clone() })
+    if v6 { host = host[1u64..(host.len()-1u64)].clone() }
+    nmime_put(mut vm,obj,"hostname",host)
+    let path = rest[end..rest.len()].clone()
+    if limit < raw.len() && !path.starts_with("/") { "/$path" } else { path }
+}
+
+priv fn nmime_parse(mut vm: Vm, obj: Slot, input: Slot, query: bool, no_host: bool) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    if !val_is_str(input) { return nmime_argument(mut vm,"url","of type string",input) }
+    let text = std.text.trim(nd_text(mut vm,input))
+    let cut = nmime_prefix(text,"?#")
+    let rest = std.text.replace(text[0u64..cut].clone(),"\\","/")
+    rest.push(text[cut..text.len()])
+    let proto = nmime_scheme(rest)
+    if proto != "" {
+        nmime_put(mut vm,obj,"protocol",proto)
+        rest = rest[proto.len()..rest.len()].clone()
+    }
+    if proto != "javascript:" {
+        if rest.starts_with("//") && (proto != "" || no_host) {
+            nd_set(mut vm,obj,"slashes",SLOT_TRUE)
+            rest = nmime_authority(mut vm,obj,input,rest[2u64..rest.len()].clone())
+            if vm.has_exception { return SLOT_UNDEF }
+        }
+        rest = nmime_escape(rest,"\t\n\r \"'<>\\^`{|}")
+    }
+    let hash = bi_web_find_byte(rest,35u8,0u64)
+    if hash >= 0 {
+        nmime_put(mut vm,obj,"hash",rest[hash.to_u64()..rest.len()].clone())
+        rest = rest[0u64..hash.to_u64()].clone()
+    }
+    let q = bi_web_find_byte(rest,63u8,0u64)
+    if q >= 0 {
+        nmime_put(mut vm,obj,"search",rest[q.to_u64()..rest.len()].clone())
+        let value = nd_str(mut vm,rest[(q.to_u64()+1u64)..rest.len()].clone())
+        if query {
+            let qs = nd_load(mut vm,"querystring")
+            value = nd_invoke(mut vm,qs,"parse",[value])
+        }
+        nd_set(mut vm,obj,"query",value)
+        rest = rest[0u64..q.to_u64()].clone()
+    } else if query {
+        let empty = nd_obj(mut vm)
+        vm.heap.objs[val_as_id(empty).to_u64()].proto = -1i32
+        nd_set(mut vm,obj,"query",empty)
+        nd_set(mut vm,obj,"search",SLOT_NULL)
+    }
+    if rest != "" { nmime_put(mut vm,obj,"pathname",rest) }
+    if nmime_slashed(proto) && !val_is_nullish(nd_get(mut vm,obj,"hostname")) && nmime_field(mut vm,obj,"pathname") == "" {
+        nmime_put(mut vm,obj,"pathname","/")
+    }
+    nmime_complete(mut vm,obj)
+}
+
+priv fn nmime_complete(mut vm: Vm, obj: Slot) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    let path = nmime_field(mut vm,obj,"pathname")
+    let search = nmime_field(mut vm,obj,"search")
+    if path != "" || search != "" { nmime_put(mut vm,obj,"path","$path$search") }
+    else { nd_set(mut vm,obj,"path",SLOT_NULL) }
+    let href = nmime_format(mut vm,obj)
+    nmime_put(mut vm,obj,"href",href)
+    obj
+}
+
+priv fn nmime_format(mut vm: Vm, obj: Slot) -> str needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    let auth = nmime_field(mut vm,obj,"auth")
+    if auth != "" {
+        auth = bi_web_uri_encode(auth,true)
+        if std_find_subslice(auth,"%3A",0u64) is .Some(i) {
+            let left = auth[0u64..i].clone()
+            let right = auth[(i+3u64)..auth.len()].clone()
+            auth = "$left:$right"
+        }
+        auth.push("@")
+    }
+    let host = nmime_field(mut vm,obj,"host")
+    if host == "" {
+        host = nmime_field(mut vm,obj,"hostname")
+        if host != "" {
+            if host.contains(":") && !host.starts_with("[") { host = "[$host]" }
+            let port = nmime_field(mut vm,obj,"port")
+            if port != "" { host.push(":"); host.push(port) }
+        }
+    }
+    if host != "" { host = "$auth$host" }
+    let search = nmime_field(mut vm,obj,"search")
+    if search == "" {
+        let q = nd_get(mut vm,obj,"query")
+        if val_is_obj(q) {
+            let qs = nd_load(mut vm,"querystring")
+            let v = nd_invoke(mut vm,qs,"stringify",[q])
+            search = nd_text(mut vm,v)
+        }
+    }
+    let proto = nmime_field(mut vm,obj,"protocol")
+    if proto != "" && !proto.ends_with(":") { proto.push(":") }
+    let path = nmime_escape(nmime_field(mut vm,obj,"pathname"),"?#")
+    let slashes = nmime_option(mut vm,obj,"slashes",false)
+    if slashes || (nmime_slashed(proto) && host != "") {
+        if path != "" && !path.starts_with("/") { path = "/$path" }
+        host = "//$host"
+    } else if proto == "file:" && path.len() >= 3 && path.starts_with("/") && bi_web_is_alpha(path.byte(1u64)) && path.byte(2u64) == 58u8 { host = "//" }
+    let hash = nmime_field(mut vm,obj,"hash")
+    if hash != "" && !hash.starts_with("#") { hash = "#$hash" }
+    if search != "" && !search.starts_with("?") { search = "?$search" }
+    search = std.text.replace(search,"#","%23")
+    "$proto$host$path$search$hash"
+}

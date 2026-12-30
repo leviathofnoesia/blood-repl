@@ -1,0 +1,144 @@
+namespace ps
+
+priv fn ni_constructor(mut vm: Vm, ctx: NiContext, v: Slot, level: u64) -> str needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    let first = bi_core_proto_slot(vm,val_as_id(v))
+    let p = v
+    let key = str_intern(mut vm.strs,"constructor")
+    while val_is_obj(p) && !vm.has_exception && !vm.has_fatal {
+        if obj_get_own(vm.heap,val_as_id(p),key,false) is .Some(d) {
+            if (d.flags & PROP_ACCESSOR) == 0 && ops_is_callable(vm,d.val) {
+                let name = nd_get(mut vm,d.val,"name")
+                let label = ni_string(mut vm,name)
+                if label.len() > 0 && (ops_instanceof(mut vm,v,d.val) ?? false) { return label }
+            }
+        }
+        p = bi_core_proto_slot(vm,val_as_id(p))
+    }
+    if !val_is_obj(first) { return "" }
+    let kind = ops_obj_kind(vm,val_as_id(v))
+    let base = if kind == KIND_MAP { "Map" } else if kind == KIND_SET { "Set" }
+        else if kind == KIND_ARRAY { "Array" } else { "Object" }
+    if (!ctx.unlimited && level.to_f64() > ctx.depth) || vm.has_exception { return "$base <[Object]>" }
+    let opts = nd_obj(mut vm)
+    let _copy = ops_object_spread(mut vm,opts,ctx.opts)
+    nd_set(mut vm,opts,"customInspect",SLOT_FALSE)
+    nd_set(mut vm,opts,"depth",val_num(-1.0))
+    let text = ni_inspect(mut vm,ctx.state,[first,opts])
+    "$base <$text>"
+}
+
+priv fn ni_tag(mut vm: Vm, v: Slot, name: str, hidden: bool) -> str needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    let tag = ops_get_prop(mut vm,v,SYM_TO_STRING_TAG,true) ?? SLOT_UNDEF
+    if vm.has_exception { let _ = ni_catch(mut vm); return "" }
+    if !val_is_str(tag) { return "" }
+    let text = str_get_utf8(vm.strs,val_as_id(tag))
+    if name == text && (name == "Object" || (hidden && bi_core_has_own(vm,v,SYM_TO_STRING_TAG,true)) ||
+        bi_core_is_enumerable(vm,v,SYM_TO_STRING_TAG,true)) { return "" }
+    text
+}
+
+priv fn ni_prefix(name: str, tag: str, fallback: str, count: Option<u64>) -> str {
+    let size = if count is .Some(n) { "($n)" } else { "" }
+    let label = if name == "" { "[$fallback$size: null prototype]" } else { "$name$size" }
+    if tag != "" && tag != (if name == "" { fallback } else { name }) { label.push(" [$tag]") }
+    label.push(" ")
+    label
+}
+
+priv fn ni_proto_text(mut vm: Vm, ctor: str, v: Slot) -> str needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    let f = nd_global(mut vm,ctor)
+    let p = nd_get(mut vm,f,"prototype")
+    let stringify = nd_get(mut vm,p,"toString")
+    let result = nd_call(mut vm,stringify,v,[])
+    nd_text(mut vm,result)
+}
+
+priv fn ni_function(mut vm: Vm, ctx: NiContext, v: Slot, name: str, tag: str) -> str needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    let text = ni_proto_text(mut vm,"Function",v)
+    let label = nd_get(mut vm,v,"name")
+    let title = if val_is_str(label) { nd_text(mut vm,label) } else { ni_inspect(mut vm,ctx.state,[label]) }
+    if text.starts_with("class") && text.ends_with("}") {
+        let key = str_intern(mut vm.strs,"name")
+        let own = bi_core_has_own(vm,v,key,false)
+        let base = if own && title != "" { "[class $title" } else { "[class (anonymous)" }
+        if name != "Function" && name != "" { base.push(" [$name]") }
+        if tag != "" && tag != name { base.push(" [$tag]") }
+        if name == "" { base.push(" extends [null prototype]") }
+        else {
+            let proto = bi_core_proto_slot(vm,val_as_id(v))
+            let parent = nd_get(mut vm,proto,"name")
+            if ops_truthy(vm,parent) { base.push(" extends "); base.push(nd_text(mut vm,parent)) }
+        }
+        base.push("]")
+        return base
+    }
+    let typ = ""
+    let id = val_as_id(v)
+    if ops_obj_kind(vm,id) == KIND_CLOSURE {
+        let p = vm.heap.objs[id.to_u64()].payload.to_u64()
+        let proto = vm.heap.closures[p].proto_id.to_u64()
+        if vm.program.protos[proto].is_async { typ.push("Async") }
+        if vm.program.protos[proto].is_generator { typ.push("Generator") }
+    }
+    typ.push("Function")
+    let base = "[$typ"
+    if name == "" { base.push(" (null prototype)") }
+    if title == "" { base.push(" (anonymous)]") } else { base.push(": $title]") }
+    if name != typ && name != "" && name != "Function" && name != "AsyncFunction" &&
+       name != "GeneratorFunction" && name != "AsyncGeneratorFunction" { base.push(" $name") }
+    if tag != "" && tag != name && tag != typ { base.push(" [$tag]") }
+    base
+}
+
+priv fn ni_error(mut vm: Vm, ctx: NiContext, v: Slot, name: str, mut keys: Vec<PropKey>) -> str needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    let value = nd_get(mut vm,v,"stack")
+    if vm.has_exception { let _ = ni_catch(mut vm) }
+    let stack = if ops_truthy(vm,value) { ni_string(mut vm,value) } else { ni_proto_text(mut vm,"Error",v) }
+    let extra: Vec<PropKey> = []
+    for k in keys {
+        if !k.is_sym {
+            let key = str_get_utf8(vm.strs,k.key)
+            if key == "name" || key == "message" || key == "stack" {
+                let s = nd_get(mut vm,v,key)
+                if !val_is_str(s) || stack.contains(str_get_utf8(vm.strs,val_as_id(s))) { continue }
+            }
+        }
+        extra.push(k)
+    }
+    for prop in ["cause","errors"] {
+        let key = str_intern(mut vm.strs,prop)
+        if !bi_core_has_own(vm,v,key,false) { continue }
+        if prop == "errors" {
+            let errors = nd_get(mut vm,v,prop)
+            if !val_is_obj(errors) || ops_obj_kind(vm,val_as_id(errors)) != KIND_ARRAY { continue }
+        }
+        let seen = false
+        for k in extra { if !k.is_sym && k.key == key { seen = true } }
+        if !seen { extra.push(PropKey { key: key, is_sym: false }) }
+    }
+    keys = move extra
+    let errname = nd_get(mut vm,v,"name")
+    let first = if val_is_nullish(errname) { "Error" } else { ni_string(mut vm,errname) }
+    if stack.starts_with(first) {
+        if name == "" { stack = "[$first: null prototype]${stack[first.len()..stack.len()]}" }
+        else if !stack.contains(name) && first.ends_with("Error") && name != first && name != "Error" {
+            let replacement = if name.contains(first) { name.clone() } else { "$name [$first]" }
+            stack = "$replacement${stack[first.len()..stack.len()]}"
+        }
+    }
+    let code = nd_get(mut vm,v,"code")
+    if val_is_str(code) && stack.starts_with("$first:") {
+        let label = str_get_utf8(vm.strs,val_as_id(code))
+        if label.starts_with("ERR_") || label.ends_with("_ERR") { stack = "$first [$label]${stack[first.len()..stack.len()]}" }
+    }
+    let message = nd_get(mut vm,v,"message")
+    let start = 0u64
+    if ops_truthy(vm,message) {
+        let text = nd_text(mut vm,message)
+        let at = std.bytes.find(stack,0u64,stack.len(),text)
+        if at < stack.len() { start = at+text.len() }
+    }
+    if !stack[start..stack.len()].contains("\n    at") { stack = "[$stack]" }
+    if ctx.indent != 0 { stack = std.text.replace(stack,"\n","\n${ni_spaces(ctx.indent)}") }
+    stack
+}

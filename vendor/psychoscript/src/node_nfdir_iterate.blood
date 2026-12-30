@@ -1,0 +1,145 @@
+namespace ps
+
+priv fn nfdir_iter_error(mut vm: Vm, signal: Slot) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    let make = nd_internal(mut vm,"abortError")
+    nd_call(mut vm,make,SLOT_UNDEF,[signal])
+}
+
+priv fn nfdir_iter_start(mut vm: Vm, it: Slot) needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    let opts = nd_get(mut vm,it,"options")
+    let signal = nfdir_option(mut vm,opts,"signal")
+    if nfdir_bool(mut vm,signal,"aborted") {
+        let reason = nfdir_iter_error(mut vm,signal)
+        vm_throw(mut vm,reason)
+        return
+    }
+    let path = nd_get(mut vm,it,"path")
+    let settings = nfdir_options(mut vm,opts)
+    nd_set(mut vm,settings,"signal",SLOT_UNDEF)
+    let change = nd_closure(mut vm,"",4122u64,2u8,it)
+    let w = nfdir_watch(mut vm,path,settings,change)
+    if vm.has_exception { return }
+    nd_hide(mut vm,it,"watcher",w)
+    let error = nd_str(mut vm,"error")
+    let fail = nd_closure(mut vm,"",4123u64,1u8,it)
+    let _ = nd_invoke(mut vm,w,"on",[error,fail])
+    if !val_is_nullish(signal) {
+        let abort = nd_closure(mut vm,"",4124u64,0u8,it)
+        nd_hide(mut vm,it,"signal",signal)
+        nd_hide(mut vm,it,"abort",abort)
+        nfdir_listener(mut vm,signal,abort,false)
+    }
+}
+
+priv fn nfdir_iter_close(mut vm: Vm, it: Slot) needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    if nfdir_bool(mut vm,it,"closed") { return }
+    nd_hide(mut vm,it,"closed",SLOT_TRUE)
+    let signal = nd_get(mut vm,it,"signal")
+    if !val_is_nullish(signal) {
+        let abort = nd_get(mut vm,it,"abort")
+        nfdir_listener(mut vm,signal,abort,true)
+    }
+    let w = nd_get(mut vm,it,"watcher")
+    if !val_is_nullish(w) { let _ = nd_invoke(mut vm,w,"close",[]) }
+    nd_hide(mut vm,it,"watcher",SLOT_NULL)
+    nd_hide(mut vm,it,"queue",SLOT_NULL)
+    let pending = nd_get(mut vm,it,"pending")
+    while !vm.has_exception && !vm.has_fatal && bi_core_array_len(vm,val_as_id(pending)) != 0 {
+        let p = nd_invoke(mut vm,pending,"shift",[])
+        let result = nfdir_result(mut vm,SLOT_UNDEF,true)
+        if prom_is_promise(vm,p) { prom_resolve(mut vm,val_as_id(p),result) }
+    }
+}
+
+// Each outstanding next() owns a promise. Keep it reachable until an event, abort,
+// or return() settles it, even when the caller requests several results at once.
+priv fn nfdir_iter_call(mut vm: Vm, op: u64, receiver: Slot, a: Slot, b: Slot) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    if op == 4101 {
+        let it = nd_obj(mut vm)
+        nd_hide(mut vm,it,"path",a)
+        nd_hide(mut vm,it,"options",b)
+        let queue = nfdir_array(mut vm)
+        let pending = nfdir_array(mut vm)
+        nd_hide(mut vm,it,"queue",queue)
+        nd_hide(mut vm,it,"pending",pending)
+        let stream = nd_obj(mut vm)
+        let advance = nd_closure(mut vm,"next",4120u64,0u8,it)
+        let finish = nd_closure(mut vm,"return",4121u64,1u8,it)
+        nd_hide(mut vm,stream,"next",advance)
+        nd_hide(mut vm,stream,"return",finish)
+        nfdir_symbol(mut vm,stream,SYM_ASYNC_ITERATOR,4012u64)
+        return stream
+    }
+    let it = nd_env(vm)
+    let closed = nfdir_bool(mut vm,it,"closed")
+    if op == 4121 || closed {
+        if op >= 4122 { return SLOT_UNDEF }
+        if !closed { nfdir_iter_close(mut vm,it) }
+        let result = nfdir_result(mut vm,if op == 4121 { a } else { SLOT_UNDEF },true)
+        return nfs_settle(mut vm,result,false)
+    }
+    let queue = nd_get(mut vm,it,"queue")
+    let pending = nd_get(mut vm,it,"pending")
+    if !bi_arr_is_array(vm,queue) || !bi_arr_is_array(vm,pending) {
+        vm_throw_type(mut vm,"Invalid watch iterator")
+        return nfs_settle(mut vm,SLOT_UNDEF,false)
+    }
+    if op == 4120 {
+        let w = nd_get(mut vm,it,"watcher")
+        if val_is_undef(w) { nfdir_iter_start(mut vm,it) }
+        if vm.has_exception {
+            let err = nfs_error(mut vm)
+            nfdir_iter_close(mut vm,it)
+            vm_throw(mut vm,err)
+            return nfs_settle(mut vm,SLOT_UNDEF,false)
+        }
+        if bi_core_array_len(vm,val_as_id(queue)) != 0 {
+            let value = nd_invoke(mut vm,queue,"shift",[])
+            let result = nfdir_result(mut vm,value,false)
+            return nfs_settle(mut vm,result,false)
+        }
+        let err = nd_get(mut vm,it,"error")
+        if !val_is_undef(err) {
+            nfdir_iter_close(mut vm,it)
+            vm_throw(mut vm,err)
+            return nfs_settle(mut vm,SLOT_UNDEF,false)
+        }
+        let pid = prom_new(mut vm)
+        if pid == PROM_BAD { return SLOT_UNDEF }
+        let p = nd_root(mut vm,val_obj(pid))
+        bi_core_array_push(mut vm,val_as_id(pending),p)
+        return p
+    }
+    let waiting = bi_core_array_len(vm,val_as_id(pending)) != 0
+    if op == 4122 {
+        let opts = nd_get(mut vm,it,"options")
+        let limit = nfdir_option(mut vm,opts,"maxQueue")
+        if val_is_nullish(limit) { limit = val_num(2048.0) }
+        if !val_is_num(limit) {
+            let number = nd_global(mut vm,"Number")
+            limit = nd_call(mut vm,number,SLOT_UNDEF,[limit])
+        }
+        if !val_is_num(limit) || !(bi_core_array_len(vm,val_as_id(queue)).to_f64() < val_as_num(limit)) { return SLOT_UNDEF }
+        let value = nd_obj(mut vm)
+        nd_set(mut vm,value,"eventType",a)
+        nd_set(mut vm,value,"filename",b)
+        if waiting {
+            let p = nd_invoke(mut vm,pending,"shift",[])
+            let result = nfdir_result(mut vm,value,false)
+            if prom_is_promise(vm,p) { prom_resolve(mut vm,val_as_id(p),result) }
+        } else { bi_core_array_push(mut vm,val_as_id(queue),value) }
+        return SLOT_UNDEF
+    }
+    let err = a
+    if op == 4124 {
+        let signal = nd_get(mut vm,it,"signal")
+        err = nfdir_iter_error(mut vm,signal)
+    }
+    nd_hide(mut vm,it,"error",err)
+    if waiting {
+        let p = nd_invoke(mut vm,pending,"shift",[])
+        nfdir_iter_close(mut vm,it)
+        if prom_is_promise(vm,p) { prom_reject(mut vm,val_as_id(p),err) }
+    }
+    SLOT_UNDEF
+}

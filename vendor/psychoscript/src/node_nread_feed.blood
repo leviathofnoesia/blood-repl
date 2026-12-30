@@ -1,0 +1,155 @@
+namespace ps
+
+// Stage the tail before emitting any lines. A listener may synchronously
+// submit another chunk or close the interface while this one is delivered.
+priv fn nfrl_feed(mut vm: Vm, obj: Slot, text: Slot) needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    if !val_is_str(text) { vm_throw_type(mut vm,"Expected a string"); return }
+    let prev = nd_get(mut vm,obj,"_tail")
+    if !val_is_str(prev) { return }
+    let id = val_as_id(text)
+    let size = str_len_utf16(vm.strs,id)
+    if size > 0 && nfrl_flag(mut vm,obj,"_cr") && str_unit(vm.strs,id,0u64) == 10 {
+        id = str_slice_utf16(mut vm.strs,id,1u64,size)
+    }
+    nd_set(mut vm,obj,"_cr",val_bool(size > 0 && str_unit(vm.strs,val_as_id(text),size-1u64) == 13))
+    let joined = str_concat(mut vm.strs,val_as_id(prev),id)
+    vm.stack.push(val_str(joined))
+    let units = str_to_utf16(vm.strs,joined)
+    let lines: Vec<Slot> = []
+    let start = 0u64
+    let i = 0u64
+    while i < units.len() {
+        if units[i] == 13 || units[i] == 10 {
+            let line = val_str(str_slice_utf16(mut vm.strs,joined,start,i))
+            vm.stack.push(line)
+            lines.push(line)
+            if units[i] == 13 && i+1u64 < units.len() && units[i+1u64] == 10 { i += 1u64 }
+            start = i+1u64
+        }
+        i += 1u64
+    }
+    let tail = val_str(str_slice_utf16(mut vm.strs,joined,start,units.len()))
+    nd_set(mut vm,obj,"_tail",tail)
+    nd_set(mut vm,obj,"line",tail)
+    for line in lines {
+        if vm.has_exception || nfrl_flag(mut vm,obj,"closed") { break }
+        let _ = nd_invoke(mut vm,obj,"_line",[line])
+    }
+}
+
+priv fn nfrl_line(mut vm: Vm, obj: Slot, line: Slot) needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    nfrl_history(mut vm,obj,line)
+    let answer = nd_get(mut vm,obj,"_answer")
+    if ops_truthy(vm,answer) {
+        nd_set(mut vm,obj,"_answer",SLOT_NULL)
+        let _ = nd_call(mut vm,answer,SLOT_UNDEF,[line])
+        return
+    }
+    let waiting = nd_get(mut vm,obj,"_waiters")
+    if val_is_obj(waiting) && bi_core_array_len(vm,val_as_id(waiting)) > 0 {
+        let promise = nd_invoke(mut vm,waiting,"shift",[])
+        let result = nevt_result(mut vm,line,false)
+        let _ = nevt_settle(mut vm,promise,result,false)
+    } else if nfrl_flag(mut vm,obj,"_iterating") {
+        let lines = nd_get(mut vm,obj,"_lines")
+        if val_is_obj(lines) { bi_core_array_push(mut vm,val_as_id(lines),line) }
+    }
+    nfrl_emit(mut vm,obj,"line",[line])
+}
+
+priv fn nfrl_line_done(mut vm: Vm) -> Slot {
+    let result = nd_obj(mut vm)
+    nd_set(mut vm,result,"done",SLOT_TRUE)
+    result
+}
+
+priv fn nfrl_line_next(mut vm: Vm, obj: Slot, stop: bool) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    let lines = nd_get(mut vm,obj,"_lines")
+    if stop { let _ = nd_invoke(mut vm,obj,"close",[]) }
+    else if val_is_obj(lines) && bi_core_array_len(vm,val_as_id(lines)) > 0 {
+        let line = nd_invoke(mut vm,lines,"shift",[])
+        return nevt_ready(mut vm,line,false)
+    }
+    let promise = nevt_promise(mut vm)
+    if stop || nfrl_flag(mut vm,obj,"closed") {
+        let result = nfrl_line_done(mut vm)
+        return nevt_settle(mut vm,promise,result,false)
+    }
+    let waiting = nd_get(mut vm,obj,"_waiters")
+    if val_is_obj(waiting) { bi_core_array_push(mut vm,val_as_id(waiting),promise) }
+    promise
+}
+
+priv fn nfrl_line_close(mut vm: Vm, obj: Slot) needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    if nfrl_flag(mut vm,obj,"closed") { return }
+    nd_set(mut vm,obj,"closed",SLOT_TRUE)
+    nfrl_line_listen(mut vm,obj,false)
+    let waiting = nd_get(mut vm,obj,"_waiters")
+    for promise in nevt_items(vm,waiting) {
+        let result = nfrl_line_done(mut vm)
+        let _ = nevt_settle(mut vm,promise,result,false)
+    }
+    let empty = nevt_array(mut vm,[])
+    nd_set(mut vm,obj,"_waiters",empty)
+    nfrl_emit(mut vm,obj,"close",[])
+}
+
+priv fn nfrl_prompt(mut vm: Vm, obj: Slot, query: Slot) needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    let output = nd_get(mut vm,obj,"output")
+    if !val_is_nullish(output) { let _ = nd_invoke(mut vm,output,"write",[query]) }
+    let _ = nd_invoke(mut vm,obj,"resume",[])
+}
+
+priv fn nfrl_question(mut vm: Vm, obj: Slot, query: Slot, cb: Slot) needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    if nfrl_flag(mut vm,obj,"closed") { vm_throw_err(mut vm,"Error","Interface is closed"); return }
+    nd_set(mut vm,obj,"_answer",cb)
+    nfrl_prompt(mut vm,obj,query)
+}
+
+priv fn nfrl_question_promise(mut vm: Vm, obj: Slot, query: Slot, opts: Slot) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    let promise = nevt_promise(mut vm)
+    let ctx = nfrl_context(mut vm,obj,promise)
+    let signal = nfrl_option(mut vm,opts,"signal",SLOT_UNDEF)
+    if !val_is_nullish(signal) {
+        nd_set(mut vm,ctx,"signal",signal)
+        if nfrl_flag(mut vm,signal,"aborted") {
+            nfrl_answer(mut vm,ctx,SLOT_UNDEF,true)
+            return promise
+        }
+        let abort = nd_closure(mut vm,"abort",4818u64,0u8,ctx)
+        nd_set(mut vm,ctx,"abort",abort)
+        let options = nd_obj(mut vm)
+        nd_set(mut vm,options,"once",SLOT_TRUE)
+        let key = nd_str(mut vm,"abort")
+        let _ = nd_invoke(mut vm,signal,"addEventListener",[key,abort,options])
+    }
+    if !vm.has_exception {
+        let answer = nd_closure(mut vm,"",4817u64,1u8,ctx)
+        nfrl_question(mut vm,obj,query,answer)
+    }
+    if vm.has_exception {
+        let err = nfs_error(mut vm)
+        let _ = nevt_settle(mut vm,promise,err,true)
+    }
+    promise
+}
+
+priv fn nfrl_answer(mut vm: Vm, ctx: Slot, line: Slot, aborted: bool) needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    let obj = nd_get(mut vm,ctx,"stream")
+    let promise = nd_get(mut vm,ctx,"cb")
+    let signal = nd_get(mut vm,ctx,"signal")
+    if aborted {
+        nd_set(mut vm,obj,"_answer",SLOT_NULL)
+        let exception = nd_global(mut vm,"DOMException")
+        let msg = nd_str(mut vm,"The operation was aborted")
+        let name = nd_str(mut vm,"AbortError")
+        let err = nd_new(mut vm,exception,[msg,name])
+        let _ = nevt_settle(mut vm,promise,err,true)
+    } else {
+        if !val_is_nullish(signal) {
+            let abort = nd_get(mut vm,ctx,"abort")
+            nfrl_event(mut vm,signal,"removeEventListener","abort",abort)
+        }
+        let _ = nevt_settle(mut vm,promise,line,false)
+    }
+}

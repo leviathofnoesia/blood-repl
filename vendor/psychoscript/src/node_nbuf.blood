@@ -1,0 +1,181 @@
+namespace ps
+
+priv const NBUF_CODECS: [str; 7] = ["ascii","base64","base64url","latin1","hex","ucs2","utf8"]
+
+priv fn nbuf_bad_type(mut vm: Vm, name: str, wanted: str, value: Slot) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    let bad = nd_internal(mut vm,"badType")
+    let label = nd_str(mut vm,name)
+    let kind = nd_str(mut vm,wanted)
+    let err = nd_call(mut vm,bad,SLOT_UNDEF,[label,kind,value])
+    if !vm.has_exception { vm_throw(mut vm,err) }
+    SLOT_UNDEF
+}
+
+priv fn nbuf_module(mut vm: Vm, name: str) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    if name == "string_decoder" { return nbuf_decoder_module(mut vm) }
+    let exports = nd_obj(mut vm)
+    let state = nd_obj(mut vm)
+    nd_set(mut vm,state,"shown",val_num(50.0))
+    let buffer = nd_global(mut vm,"Buffer")
+    let proto = val_obj(vm.protos.buffer_proto)
+    for i in 0u64..NBUF_CODECS.len() {
+        let e = NBUF_CODECS[i]
+        let slice = nd_func(mut vm,"${e}Slice",1510u64+i,2u8)
+        let write = nd_func(mut vm,"${e}Write",1520u64+i,3u8)
+        nd_hide(mut vm,proto,"${e}Slice",slice)
+        nd_hide(mut vm,proto,"${e}Write",write)
+    }
+    for item in [("parent",1504u64),("offset",1505u64)] {
+        let getter = nd_func(mut vm,item.0,item.1,0u8)
+        let key = str_intern(mut vm.strs,item.0)
+        vm_define_accessor(mut vm,proto,key,false,getter,false)
+    }
+    let inspect = nd_closure(mut vm,"inspect",1506u64,2u8,state)
+    let custom = nd_str(mut vm,"nodejs.util.inspect.custom")
+    let symbol = sym_call(mut vm,1i64,custom)
+    if val_is_sym(symbol) { obj_define_prop(mut vm.heap,val_as_id(proto),val_as_id(symbol),true,inspect,PROP_HIDDEN) }
+    nd_hide(mut vm,proto,"inspect",inspect)
+    let text = nd_get(mut vm,proto,"toString")
+    nd_hide(mut vm,proto,"toLocaleString",text)
+    let url = nd_global(mut vm,"URL")
+    for item in [("createObjectURL",1507u64),("revokeObjectURL",1508u64)] {
+        let f = nd_closure(mut vm,item.0,item.1,1u8,state)
+        nd_hide(mut vm,url,item.0,f)
+    }
+    nd_set(mut vm,exports,"Buffer",buffer)
+    nd_method(mut vm,exports,"transcode",1500u64,3u8)
+    nd_method(mut vm,exports,"isUtf8",1501u64,1u8)
+    nd_method(mut vm,exports,"isAscii",1502u64,1u8)
+    nd_method(mut vm,exports,"isLatin1",1503u64,1u8)
+    let max_bytes = val_num(9007199254740991.0)
+    let max_chars = val_num(536870888.0)
+    nd_set(mut vm,exports,"kMaxLength",max_bytes)
+    nd_set(mut vm,exports,"kStringMaxLength",max_chars)
+    for key in ["btoa","atob"] {
+        let f = nd_global(mut vm,key)
+        nd_set(mut vm,exports,key,f)
+    }
+    let limits = nd_obj(mut vm)
+    nd_set(mut vm,limits,"MAX_LENGTH",max_bytes)
+    nd_set(mut vm,limits,"MAX_STRING_LENGTH",max_chars)
+    nd_set(mut vm,exports,"constants",limits)
+    let key = str_intern(mut vm.strs,"INSPECT_MAX_BYTES")
+    let getter = nd_closure(mut vm,"get INSPECT_MAX_BYTES",1530u64,0u8,state)
+    let setter = nd_closure(mut vm,"set INSPECT_MAX_BYTES",1531u64,1u8,state)
+    vm_define_accessor(mut vm,exports,key,false,getter,false)
+    vm_define_accessor(mut vm,exports,key,false,setter,true)
+    let blobs = nd_load(mut vm,"internal/blob")
+    let blob = nd_get(mut vm,blobs,"Blob")
+    let file = nd_get(mut vm,blobs,"File")
+    nd_set(mut vm,state,"Blob",blob)
+    nd_set(mut vm,exports,"Blob",blob)
+    let resolve = nd_closure(mut vm,"resolveObjectURL",1509u64,1u8,state)
+    nd_set(mut vm,exports,"resolveObjectURL",resolve)
+    nd_set(mut vm,exports,"File",file)
+    exports
+}
+
+priv fn nbuf_call(mut vm: Vm, op: u64, receiver: Slot, args: Vec<Slot>, ctor: bool) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    if op >= 1540 { return nbuf_decoder_call(mut vm,op,receiver,args,ctor) }
+    let a = bi_core_arg(args,0u64)
+    if op == 1500 { return nbuf_transcode(mut vm,args) }
+    if op <= 1503 { return nbuf_validate(mut vm,op,a) }
+    if op == 1504 || op == 1505 {
+        if !bi_typed_is_buffer(vm,receiver) { return SLOT_UNDEF }
+        return nd_get(mut vm,receiver,if op == 1504 { "buffer" } else { "byteOffset" })
+    }
+    if op >= 1510 && op < 1527 {
+        let index = op % 10u64
+        if index >= NBUF_CODECS.len() { return SLOT_UNDEF }
+        let enc = nd_str(mut vm,NBUF_CODECS[index])
+        let at = bi_core_arg(args,1u64)
+        if op < 1520 { return bi_typed_buf_to_string(mut vm,receiver,[enc,a,at]) }
+        let n = bi_core_arg(args,2u64)
+        if val_is_null(at) || val_is_undef(at) { at = val_num(0.0) }
+        if val_is_null(n) { n = SLOT_UNDEF }
+        return bi_typed_buf_write(mut vm,receiver,[a,at,n,enc])
+    }
+    let state = nd_env(vm)
+    if op == 1506 { return nbuf_inspect(mut vm,state,receiver,bi_core_arg(args,1u64)) }
+    if op == 1530 { return nd_get(mut vm,state,"shown") }
+    if op == 1531 {
+        let need = nd_internal(mut vm,"need")
+        let key = nd_str(mut vm,"INSPECT_MAX_BYTES")
+        let _ = nd_invoke(mut vm,need,"number",[a,key,val_num(0.0)])
+        if !vm.has_exception { nd_set(mut vm,state,"shown",a) }
+        return SLOT_UNDEF
+    }
+    if op == 1507 {
+        let blob = nd_get(mut vm,state,"Blob")
+        if !(ops_instanceof(mut vm,a,blob) ?? false) {
+            return nbuf_bad_type(mut vm,"obj","an instance of Blob",a)
+        }
+        let crypto = nd_load(mut vm,"crypto")
+        let uuid = nd_invoke(mut vm,crypto,"randomUUID",[])
+        if vm.has_exception { return SLOT_UNDEF }
+        let url = "blob:nodedata:${nd_text(mut vm,uuid)}"
+        nd_set(mut vm,state,url,a)
+        return nd_str(mut vm,url)
+    }
+    let url = nd_text(mut vm,a)
+    if !url.starts_with("blob:nodedata:") { return SLOT_UNDEF }
+    let key = str_intern(mut vm.strs,url)
+    if op == 1508 { let _ = obj_delete_prop(mut vm.heap,val_as_id(state),key,false) }
+    else if obj_get_own(vm.heap,val_as_id(state),key,false) is .Some(p) { return p.val }
+    SLOT_UNDEF
+}
+
+priv fn nbuf_validate(mut vm: Vm, op: u64, input: Slot) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    if val_is_obj(input) && bi_typed_input_bytes(vm,input) is .Some(bytes) {
+        if op == 1502 {
+            for byte in bytes { if byte > 127 { return val_bool(false) } }
+        } else if op == 1501 {
+            let i = 0u64
+            while i < bytes.len() {
+                let step = bi_typed_utf8_seq(bytes,i)
+                if !step.2 { return val_bool(false) }
+                i += step.1
+            }
+        }
+        return val_bool(true)
+    }
+    if op == 1501 { return val_bool(false) }
+    nbuf_bad_type(mut vm,"input","an instance of ArrayBuffer, Buffer, or TypedArray",input)
+}
+
+priv fn nbuf_transcode(mut vm: Vm, args: Vec<Slot>) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    let input = bi_core_arg(args,0u64)
+    if !val_is_obj(input) || bi_typed_view_of(vm,val_as_id(input)) is .None {
+        return nbuf_bad_type(mut vm,"source","an instance of Buffer or Uint8Array",input)
+    }
+    let .Some(src) = bi_typed_enc_arg(mut vm,args,1u64) else { return SLOT_UNDEF }
+    let .Some(dst) = bi_typed_enc_arg(mut vm,args,2u64) else { return SLOT_UNDEF }
+    if (src != 0 && (src < 4 || src > 6)) || (dst != 0 && (dst < 4 || dst > 6)) {
+        let err = vm_make_error(mut vm,"Error","Unable to transcode Buffer [U_ILLEGAL_ARGUMENT_ERROR]")
+        let code = nd_str(mut vm,"U_ILLEGAL_ARGUMENT_ERROR")
+        nd_set(mut vm,err,"code",code)
+        nd_set(mut vm,err,"errno",val_num(1.0))
+        vm_throw(mut vm,err)
+        return SLOT_UNDEF
+    }
+    let bytes = bi_typed_view_all_bytes(vm,val_as_id(input))
+    let text = bi_typed_decode_bytes(mut vm,bytes,src)
+    let out: Vec<u8> = []
+    if dst == 4 || dst == 5 {
+        // Emit one substitution per Unicode scalar, even for a surrogate pair.
+        let limit = if dst == 4 { 255u16 } else { 127u16 }
+        let units = str_to_utf16(vm.strs,text)
+        let i = 0u64
+        while i < units.len() {
+            let c = units[i]
+            i += 1u64
+            if (c & 0xfc00u16) == 0xd800u16 && i < units.len() && (units[i] & 0xfc00u16) == 0xdc00u16 { i += 1u64 }
+            out.push(if c > limit { 63u8 } else { c.to_u8() })
+        }
+    } else {
+        let .Some(encoded) = bi_typed_encode_str(mut vm,text,dst) else { return SLOT_UNDEF }
+        out = move encoded
+    }
+    let .Some(id) = bi_typed_new_buf(mut vm,move out) else { return SLOT_UNDEF }
+    val_obj(id)
+}

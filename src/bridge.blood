@@ -1,0 +1,509 @@
+namespace blood_repl
+
+// Node-API over live JavaScript values.
+//
+// Native code runs on its own fiber. When it needs the VM it stores a request in its frame and
+// switches back. The JS loop in `lib_internal_addon.blood` performs the request and resumes the fiber,
+// so a native function can call JavaScript that calls native code again without VM re-entry.
+//
+// Primitives live in handle records here. Objects live in the JS table `T`, and their record
+// holds the table index. `G_JS` is the next free table index and the JS side mirrors it.
+
+// Process state behind `br_state`.
+priv const G_MAIN: u64 = 0u64
+priv const G_FRAME: u64 = 8u64
+priv const G_ARENA: u64 = 16u64
+priv const G_USED: u64 = 24u64
+priv const G_COMMITTED: u64 = 32u64
+priv const G_IDLE: u64 = 40u64
+priv const G_DEAD: u64 = 48u64
+priv const G_ENVS: u64 = 56u64
+priv const G_QUEUES: u64 = 64u64
+priv const G_WORKS: u64 = 72u64
+priv const G_ASYNC_HOOKS: u64 = 80u64
+priv const G_REGISTERED: u64 = 88u64
+priv const G_LOCK: u64 = 96u64
+priv const G_JS: u64 = 104u64
+priv const G_LOOP: u64 = 112u64
+priv const G_THREAD: u64 = 120u64
+priv const G_FINALIZERS: u64 = 128u64
+priv const G_MODULES: u64 = 136u64
+priv const G_WAKE: u64 = 144u64
+priv const G_ID: u64 = 152u64
+priv const G_VERSION: u64 = 160u64
+priv const G_STRINGS: u64 = 168u64
+priv const G_SOCKETS: u64 = 176u64
+priv const G_SIGNALS: u64 = 184u64
+priv const G_VTERM: u64 = 192u64
+priv const G_CONSOLE: u64 = 200u64
+priv const G_TITLE: u64 = 208u64
+priv const G_VTSTATE: u64 = 216u64
+priv const G_JOB: u64 = 232u64
+priv const G_SELF: u64 = 240u64
+
+// A frame is one native call and the fiber that runs it.
+priv const F_FIBER: u64 = 0u64
+priv const F_CALLER: u64 = 8u64
+priv const F_JOB: u64 = 16u64
+priv const F_FN: u64 = 24u64
+priv const F_DATA: u64 = 32u64
+priv const F_ENV: u64 = 40u64
+priv const F_ARGC: u64 = 48u64
+priv const F_ARGS: u64 = 56u64
+priv const F_RESULT: u64 = 64u64
+priv const F_THREW: u64 = 72u64
+priv const F_DONE: u64 = 80u64
+priv const F_USED: u64 = 88u64
+priv const F_JS: u64 = 96u64
+priv const F_OP: u64 = 104u64
+priv const F_NUMS: u64 = 112u64
+priv const F_TEXT: u64 = 136u64
+priv const F_SIZE: u64 = 144u64
+priv const F_VALUES: u64 = 152u64
+priv const F_LIST: u64 = 176u64
+priv const F_COUNT: u64 = 184u64
+priv const F_BAD: u64 = 192u64
+priv const F_KIND: u64 = 200u64
+priv const F_NUM: u64 = 208u64
+priv const F_REPLY: u64 = 216u64
+priv const F_REPLY_SIZE: u64 = 224u64
+priv const F_SIGN: u64 = 232u64
+
+priv const JOB_CALL: u64 = 1u64
+priv const JOB_LOAD: u64 = 2u64
+priv const JOB_FINALIZE: u64 = 3u64
+priv const JOB_PUMP: u64 = 4u64
+
+// Handle records are 32 bytes: kind, sign, number or table index, pointer, length.
+priv const H_SIGN: u64 = 4u64
+priv const H_NUM: u64 = 8u64
+priv const H_PTR: u64 = 16u64
+priv const H_LEN: u64 = 24u64
+priv const MAX_HANDLES: u64 = 33554432u64
+
+// Environments hold per-module state. The error record is a napi_extended_error_info.
+priv const E_NEXT: u64 = 0u64
+priv const E_DATA: u64 = 8u64
+priv const E_FINAL: u64 = 16u64
+priv const E_HINT: u64 = 24u64
+priv const E_HOOKS: u64 = 32u64
+priv const E_FILE: u64 = 40u64
+priv const E_ERROR: u64 = 48u64
+priv const E_CODE: u64 = 68u64
+priv const E_EXTERNAL: u64 = 72u64
+
+// napi_status
+priv const OK: i32 = 0i32
+priv const BAD_ARG: i32 = 1i32
+priv const FAILED: i32 = 9i32
+priv const PENDING: i32 = 10i32
+
+// Requests at or above this number still work while an exception is pending.
+priv const OP_UNGUARDED: u32 = 64u32
+
+/// What a request to the VM carries. Zero handles read as undefined in JavaScript.
+priv struct Ask {
+    n0: f64 = 0.0
+    n1: f64 = 0.0
+    n2: f64 = 0.0
+    text: u64 = 0u64
+    size: u64 = 0u64
+    v0: u64 = 0u64
+    v1: u64 = 0u64
+    v2: u64 = 0u64
+    list: u64 = 0u64
+    count: u64 = 0u64
+}
+
+priv fn put_handle(at: u64, kind: u32, num: u64, ptr: u64, len: u64) needs { std.Unsafe } {
+    store32(at,kind)
+    store32(at + H_SIGN,0u32)
+    store64(at + H_NUM,num)
+    store64(at + H_PTR,ptr)
+    store64(at + H_LEN,len)
+}
+
+/// A new handle in the current scope, or 0 when the table is full.
+priv fn new_handle(kind: u32, num: u64, ptr: u64, len: u64) -> u64 needs { std.Unsafe, Win } {
+    let g = process_state()
+    let at = load64(g + G_USED)
+    if at >= load64(g + G_COMMITTED) {
+        if at >= MAX_HANDLES || Win.virtual_alloc(load64(g + G_ARENA) + at * 32u64,1048576u64,4096u32,4u32) == 0 { return 0 }
+        store64(g + G_COMMITTED,at + 32768u64)
+    }
+    store64(g + G_USED,at + 1u64)
+    let h = load64(g + G_ARENA) + at * 32u64
+    put_handle(h,kind,num,ptr,len)
+    h
+}
+
+priv fn drop_handles(to: u64) needs { std.Unsafe, Win } {
+    let g = process_state()
+    let at = load64(g + G_USED)
+    while at > to {
+        at -= 1u64
+        free_mem(load64(load64(g + G_ARENA) + at * 32u64 + H_PTR))
+    }
+    store64(g + G_USED,to)
+}
+
+/// Prepares the thread and the four constant handles: undefined, null, false and true.
+priv fn bridge_start() -> u64 needs { std.Unsafe, Win } {
+    let g = process_state()
+    if load64(g + G_MAIN) == 0 {
+        store64(g + G_MAIN,Win.to_fiber(0u64))
+        store64(g + G_ARENA,Win.virtual_alloc(0u64,MAX_HANDLES * 32u64,8192u32,4u32))
+        store64(g + G_WAKE,Win.new_event(0u64,0i32,0i32,0u64))
+    }
+    store64(g + G_THREAD,Win.thread_id().to_u64())
+    if load64(g + G_USED) == 0 {
+        for i in 0u32..4u32 {
+            let _ = new_handle(if i < 2 { i } else { 2u32 },if i == 3 { 1u64 } else { 0u64 },0u64,0u64)
+        }
+    }
+    g
+}
+priv fn constant(index: u64) -> u64 needs { std.Unsafe, Win } { load64(process_state() + G_ARENA) + index * 32u64 }
+
+priv fn words_hex(at: u64, count: u64, negative: bool) -> str needs { std.Unsafe } {
+    let out = if negative { "-" } else { "" }
+    let digits = "0123456789abcdef"
+    let started = false
+    let i = count * 16u64
+    while i > 0 {
+        i -= 1u64
+        let d = (load64(at + (i / 16u64) * 8u64) >> ((i % 16u64) * 4u64)) & 15u64
+        if d != 0 || started || i == 0 {
+            started = true
+            out.push(digits[d..d + 1u64])
+        }
+    }
+    if !started { out.push("0") }
+    out
+}
+
+/// How a handle crosses into JavaScript. Arrays mark table entries and BigInts.
+priv fn value_of(h: u64) -> ps.Value needs { std.Unsafe, Win } {
+    if h == 0 { return .Undefined }
+    let kind = load32(h)
+    if kind == 0 { return .Undefined }
+    if kind == 1 { return .Null }
+    if kind == 2 { return .Bool { value: load64(h + H_NUM) != 0 } }
+    if kind == 3 { return .Number { value: loadf(h + H_NUM) } }
+    if kind == 4 { return string_value(text_at(load64(h + H_PTR),load64(h + H_LEN))) }
+    if kind == 9 {
+        return .Array { items: [string_value(words_hex(load64(h + H_PTR),load64(h + H_LEN),load32(h + H_SIGN) != 0)),.Null] }
+    }
+    .Array { items: [.Number { value: load64(h + H_NUM).to_f64() }] }
+}
+
+/// Reads one `kind, payload` pair sent by JavaScript. `js` is the value's table index.
+priv fn import_value(kind: u32, payload: ps.Value, js: u64) -> u64 needs { std.Unsafe, Win } {
+    if kind < 2 { return constant(kind.to_u64()) }
+    if payload is .Str { value, .. } {
+        if kind == 4 { return new_handle(4u32,0u64,c_copy(std.bytes.of_str(value)),value.len()) }
+        // BigInt text is signed hexadecimal.
+        let start = if value.starts_with("-") { 1u64 } else { 0u64 }
+        let words = if value == "0" { 0u64 } else { (value.len() - start + 15u64) / 16u64 }
+        let at = alloc(words * 8u64 + 8u64)
+        for i in 0u64..(value.len() - start) {
+            let c = value.byte(value.len() - 1u64 - i)
+            let d = if c >= 'a' { c - 'a' + 10u8 } else { c - '0' }
+            if words > 0 { store64(at + (i / 16u64) * 8u64,load64(at + (i / 16u64) * 8u64) | (d.to_u64() << ((i % 16u64) * 4u64))) }
+        }
+        let h = new_handle(9u32,0u64,at,words)
+        if h != 0 { store32(h + H_SIGN,start.to_u32()) }
+        return h
+    }
+    let n = if payload is .Number { value } { value } else { 0.0 }
+    if kind == 2 { return constant(if n != 0.0 { 3u64 } else { 2u64 }) }
+    if kind == 3 { return new_handle(3u32,n.to_bits(),0u64,0u64) }
+    // An external keeps its record address in the length field, which nothing releases.
+    new_handle(kind,js,0u64,n.to_u64())
+}
+
+/// Sends a request to JavaScript and waits for the reply. Returns a napi_status.
+priv fn ask(op: u32, a: Ask) -> i32 needs { std.Unsafe, Win } {
+    let g = process_state()
+    if load64(g + G_DEAD) != 0 { return 23 }
+    let f = load64(g + G_FRAME)
+    if f == 0 || Win.thread_id().to_u64() != load64(g + G_THREAD) { return FAILED }
+    if op < OP_UNGUARDED && load64(f + F_THREW) != 0 { return PENDING }
+    store64(f + F_OP,op.to_u64())
+    storef(f + F_NUMS,a.n0)
+    storef(f + F_NUMS + 8u64,a.n1)
+    storef(f + F_NUMS + 16u64,a.n2)
+    store64(f + F_TEXT,a.text)
+    store64(f + F_SIZE,a.size)
+    store64(f + F_VALUES,a.v0)
+    store64(f + F_VALUES + 8u64,a.v1)
+    store64(f + F_VALUES + 16u64,a.v2)
+    store64(f + F_LIST,a.list)
+    store64(f + F_COUNT,a.count)
+    Win.switch(load64(g + G_MAIN))
+    if load64(f + F_BAD) == 0 { return OK }
+    store64(f + F_THREW,1u64)
+    PENDING
+}
+
+/// The last reply as a handle in the current scope.
+priv fn answer() -> u64 needs { std.Unsafe, Win } {
+    let g = process_state()
+    let f = load64(g + G_FRAME)
+    let kind = load64(f + F_KIND).to_u32()
+    if kind < 2 { return constant(kind.to_u64()) }
+    if kind == 2 { return constant(if loadf(f + F_NUM) != 0.0 { 3u64 } else { 2u64 }) }
+    if kind == 3 { return new_handle(3u32,load64(f + F_NUM),0u64,0u64) }
+    let js = load64(g + G_JS)
+    if kind == 4 || kind == 9 {
+        let h = new_handle(kind,0u64,load64(f + F_REPLY),load64(f + F_REPLY_SIZE))
+        if h != 0 { store32(h + H_SIGN,load64(f + F_SIGN).to_u32()) }
+        store64(f + F_REPLY,0u64)
+        return h
+    }
+    store64(g + G_JS,js + 1u64)
+    new_handle(kind,js,0u64,loadf(f + F_NUM).to_u64())
+}
+priv fn answer_number() -> f64 needs { std.Unsafe, Win } { loadf(load64(process_state() + G_FRAME) + F_NUM) }
+
+/// Records the status for napi_get_last_error_info and returns it.
+priv fn finish_call(e: u64, status: i32) -> i32 needs { std.Unsafe } {
+    if e != 0 { store32(e + E_CODE,status.to_u32()) }
+    status
+}
+
+/// Runs a frame until it finishes or needs JavaScript, then describes which one happened.
+priv fn step(f: u64) -> ps.Return needs { std.Unsafe, Win } {
+    let g = process_state()
+    Win.switch(load64(f + F_FIBER))
+    let js = load64(g + G_JS)
+    if load64(f + F_DONE) == 0 {
+        let items: Vec<ps.Value> = [.Number { value: load64(f + F_OP).to_f64() },.Number { value: js.to_f64() }]
+        for i in 0u64..3u64 { items.push(.Number { value: loadf(f + F_NUMS + i * 8u64) }) }
+        items.push(string_value(text_at(load64(f + F_TEXT),load64(f + F_SIZE))))
+        for i in 0u64..3u64 { items.push(value_of(load64(f + F_VALUES + i * 8u64))) }
+        for i in 0u64..load64(f + F_COUNT) { items.push(value_of(load64(load64(f + F_LIST) + i * 8u64))) }
+        return .Value { value: .Array { items: move items } }
+    }
+    let result = value_of(load64(f + F_RESULT))
+    let base = load64(f + F_JS)
+    drop_handles(load64(f + F_USED))
+    store64(g + G_JS,base)
+    store64(g + G_FRAME,load64(f + F_CALLER))
+    store64(f + F_CALLER,load64(g + G_IDLE))
+    store64(g + G_IDLE,f)
+    .Value { value: .Array { items: [.Number { value: -1.0 },.Bool { value: load64(f + F_THREW) != 0 },.Bool { value: native_active() },result] } }
+}
+
+/// Starts a native job on a pooled fiber.
+priv fn enter(job: u64, fp: u64, data: u64, env: u64, args: Vec<ps.Value>, skip: u64) -> ps.Return needs { std.Unsafe, Win } {
+    let g = bridge_start()
+    let f = load64(g + G_IDLE)
+    if f == 0 {
+        f = alloc(256u64)
+        if f == 0 { return fault("Out of memory") }
+        // Fibers are reused and never deleted. Deleting one would run native thread-exit callbacks.
+        let fiber = Win.new_fiber(65536u64,8388608u64,1u32,own_proc(c"br_fiber"),f)
+        if fiber == 0 { free_mem(f)
+return fault("Cannot create a native call stack") }
+        store64(f + F_FIBER,fiber)
+    } else { store64(g + G_IDLE,load64(f + F_CALLER)) }
+    store64(f + F_CALLER,load64(g + G_FRAME))
+    store64(g + G_FRAME,f)
+    store64(f + F_JOB,job)
+    store64(f + F_FN,fp)
+    store64(f + F_DATA,data)
+    store64(f + F_ENV,env)
+    store64(f + F_RESULT,0u64)
+    store64(f + F_THREW,0u64)
+    store64(f + F_DONE,0u64)
+    let js = load64(g + G_JS)
+    store64(f + F_JS,js)
+    store64(f + F_USED,load64(g + G_USED))
+    let count = (args.len() - skip) / 2u64
+    // Argument handles need consecutive addresses, so constants are copied into the frame's scope.
+    store64(f + F_ARGS,load64(g + G_ARENA) + load64(g + G_USED) * 32u64)
+    store64(f + F_ARGC,count)
+    for i in 0u64..count {
+        let kind = number_arg(args,skip + i * 2u64).to_u32()
+        if kind < 3 {
+            let n = number_arg(args,skip + i * 2u64 + 1u64)
+            if new_handle(kind,if kind == 2 && n != 0.0 { 1u64 } else { 0u64 },0u64,0u64) == 0 { return fault("Too many native values") }
+        } else if import_value(kind,args[skip + i * 2u64 + 1u64],js + i) == 0 { return fault("Too many native values") }
+    }
+    store64(g + G_JS,js + count)
+    step(f)
+}
+
+/// Host operations behind the JS side of the bridge.
+priv fn addon_call(op: str, args: Vec<ps.Value>) -> ps.Return needs { std.Unsafe, Win } {
+    let first = number_arg(args,0).to_u64()
+    if op == "addon.call" { return enter(JOB_CALL,first,number_arg(args,1).to_u64(),number_arg(args,2).to_u64(),args,3u64) }
+    if op == "addon.active" { return .Value { value: .Bool { value: native_active() } } }
+    if op == "addon.pump" { return enter(JOB_PUMP,0u64,0u64,0u64,[],0u64) }
+    if op == "addon.finalize" { return enter(JOB_FINALIZE,first,0u64,0u64,[],0u64) }
+    if op == "addon.load" {
+        let path = arg_text(args,0)
+        if !absolute(path) || !path.ends_with(".node") || path.contains("\x00") { return fault("Expected absolute .node path") }
+        return enter(JOB_LOAD,c_copy(std.bytes.of_str(path)),0u64,0u64,[],0u64)
+    }
+    if op != "addon.reply" || args.len() != 3 { return fault("Invalid addon operation") }
+    let f = load64(process_state() + G_FRAME)
+    if f == 0 { return fault("No native call is waiting") }
+    let kind = number_arg(args,1)
+    store64(f + F_BAD,first)
+    store64(f + F_KIND,kind.to_u64())
+    free_mem(load64(f + F_REPLY))
+    store64(f + F_REPLY,0u64)
+    if kind == 4.0 || kind == 9.0 {
+        // Build the record in the caller's scope, then lend its memory to the frame.
+        let h = import_value(kind.to_u32(),args[2u64],0u64)
+        if h == 0 { return fault("Too many native values") }
+        store64(f + F_REPLY,load64(h + H_PTR))
+        store64(f + F_REPLY_SIZE,load64(h + H_LEN))
+        store64(f + F_SIGN,load32(h + H_SIGN).to_u64())
+        store64(h + H_PTR,0u64)
+        store64(process_state() + G_USED,load64(process_state() + G_USED) - 1u64)
+    } else { storef(f + F_NUM,number_arg(args,2)) }
+    step(f)
+}
+
+/// Reports an exception that escaped an asynchronous callback, then clears it.
+priv fn report_escaped(f: u64) needs { std.Unsafe, Win } {
+    if load64(f + F_THREW) == 0 { return }
+    store64(f + F_THREW,0u64)
+    let _ = ask(82u32,.{})
+}
+
+priv fn load_module(f: u64) needs { std.Unsafe, Win, Uv } {
+    let g = process_state()
+    let path = load64(f + F_FN)
+    let wide = to_wide(path,c_len(path))
+    store64(g + G_REGISTERED,0u64)
+    let dll = Win.load_library(wide.0,0u64,4352u32)
+    let code = Win.last_error()
+    free_mem(wide.0)
+    if dll == 0 {
+        raise(0.0,if code == 127 { "This addon imports functions Blood does not provide, such as the V8 C++ API (Windows error 127)" } else { "Windows loader error $code" })
+        free_mem(path)
+        return
+    }
+    // A DLL registers through its constructor only once, so remember what it registered. The
+    // library stays loaded because its threads can outlive a session.
+    let m = load64(g + G_MODULES)
+    while m != 0 && load64(m + 8u64) != dll { m = load64(m) }
+    if m == 0 {
+        m = alloc(24u64)
+        store64(m,load64(g + G_MODULES))
+        store64(m + 8u64,dll)
+        store64(m + 16u64,load64(g + G_REGISTERED))
+        store64(g + G_MODULES,m)
+    }
+    let init = Win.proc(dll,c"napi_register_module_v1")
+    if init == 0 { init = load64(m + 16u64) }
+    if init == 0 { raise(0.0,"Missing Node-API registration entry point")
+free_mem(path)
+return }
+    let e = alloc(128u64)
+    store64(e + E_NEXT,load64(g + G_ENVS))
+    store64(g + G_ENVS,e)
+    let url = "file:///"
+    for c in text_at(path,c_len(path)).chars() {
+        if c == '\\' { url.push("/") } else if c == ' ' { url.push("%20") } else if c == '%' { url.push("%25") } else if c == '#' { url.push("%23") } else { url.push(std.text.from_scalar(c)) }
+    }
+    free_mem(path)
+    store64(e + E_FILE,c_copy(std.bytes.of_str(url)))
+    store64(f + F_ENV,e)
+    if ask(64u32,.{}) != OK { return }
+    let exports = answer()
+    let out = Uv.module(init,e,exports)
+    store64(f + F_RESULT,if out == 0 { exports } else { out })
+}
+
+// Finalizer records: next, previous, environment, function, data, hint.
+priv const N_ENV: u64 = 16u64
+priv const N_FN: u64 = 24u64
+priv const N_DATA: u64 = 32u64
+priv const N_HINT: u64 = 40u64
+
+priv fn new_finalizer(e: u64, data: u64, fp: u64, hint: u64) -> u64 needs { std.Unsafe, Win } {
+    let g = process_state()
+    let n = alloc(48u64)
+    if n == 0 { return 0 }
+    store64(n + N_ENV,e)
+    store64(n + N_FN,fp)
+    store64(n + N_DATA,data)
+    store64(n + N_HINT,hint)
+    let next = load64(g + G_FINALIZERS)
+    store64(n,next)
+    if next != 0 { store64(next + 8u64,n) }
+    store64(g + G_FINALIZERS,n)
+    n
+}
+priv fn unlink_finalizer(n: u64) needs { std.Unsafe, Win } {
+    let next = load64(n)
+    let previous = load64(n + 8u64)
+    if next != 0 { store64(next + 8u64,previous) }
+    if previous != 0 { store64(previous,next) } else { store64(process_state() + G_FINALIZERS,next) }
+}
+priv fn drop_finalizer(n: u64) needs { std.Unsafe, Win } {
+    unlink_finalizer(n)
+    free_mem(n)
+}
+priv fn run_finalizer(n: u64) needs { std.Unsafe, Win, Uv } {
+    unlink_finalizer(n)
+    if load64(n + N_FN) != 0 { Uv.finalizer(load64(n + N_FN),load64(n + N_ENV),load64(n + N_DATA),load64(n + N_HINT)) }
+    free_mem(n)
+}
+
+/// The body of every native fiber. It serves one job at a time and never returns.
+@export("br_fiber") pub fn br_fiber(f: u64) { provide { std.Unsafe } { provide { Win, Uv, Sock } {
+    while true {
+        let job = load64(f + F_JOB)
+        if job == JOB_CALL { store64(f + F_RESULT,Uv.module(load64(f + F_FN),load64(f + F_ENV),f)) }
+        else if job == JOB_LOAD { load_module(f) }
+        else if job == JOB_FINALIZE { run_finalizer(load64(f + F_FN))
+report_escaped(f) }
+        else { pump_native(f) }
+        store64(f + F_DONE,1u64)
+        Win.switch(load64(process_state() + G_MAIN))
+    }
+} } }
+
+/// Tears down every environment. JavaScript is unavailable while hooks and finalizers run.
+priv fn native_reset() needs { std.Unsafe, Win } {
+    let g = process_state()
+    if load64(g + G_MAIN) == 0 { return }
+    store64(g + G_DEAD,1u64)
+    // Frames suspended by a timeout cannot unwind. Abandon them with their stacks.
+    store64(g + G_FRAME,0u64)
+    let _ = enter(JOB_CALL,own_proc(c"br_teardown"),0u64,0u64,[],0u64)
+    drop_handles(0u64)
+    store64(g + G_JS,0u64)
+    store64(g + G_DEAD,0u64)
+}
+
+@export("br_teardown") pub fn br_teardown(_e: u64, _info: u64) -> u64 { provide { std.Unsafe } { provide { Win, Uv, Sock } {
+    let g = process_state()
+    teardown_async()
+    let e = load64(g + G_ENVS)
+    while e != 0 {
+        while load64(e + E_HOOKS) != 0 {
+            let h = load64(e + E_HOOKS)
+            store64(e + E_HOOKS,load64(h))
+            Uv.hook(load64(h + 8u64),load64(h + 16u64))
+            free_mem(h)
+        }
+        e = load64(e + E_NEXT)
+    }
+    teardown_loop()
+    while load64(g + G_FINALIZERS) != 0 { run_finalizer(load64(g + G_FINALIZERS)) }
+    e = load64(g + G_ENVS)
+    while e != 0 {
+        if load64(e + E_FINAL) != 0 { Uv.finalizer(load64(e + E_FINAL),e,load64(e + E_DATA),load64(e + E_HINT)) }
+        e = load64(e + E_NEXT)
+    }
+    // Late native threads may still hold an environment pointer, so the records stay allocated.
+    store64(g + G_ENVS,0u64)
+    0
+} } }

@@ -1,0 +1,202 @@
+namespace ps
+
+@derive(Copy)
+priv struct NaCompare {
+    strict: bool,
+    partial: bool,
+    skip_proto: bool,
+}
+
+priv fn na_same(mut vm: Vm, a: Slot, b: Slot, strict: bool) -> bool needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    if bi_core_same_value(vm,a,b) { return true }
+    if strict { return false }
+    ops_loose_eq(mut vm,a,b) ?? false
+}
+
+priv fn na_obj(vm: Vm, value: Slot) -> bool { val_is_obj(value) && !ops_is_callable(vm,value) }
+priv fn na_kind(vm: Vm, v: Slot, kind: u8) -> bool { val_is_obj(v) && vm_obj_kind(vm,val_as_id(v)) == kind }
+
+priv fn na_deep(mut vm: Vm, a: Slot, b: Slot, strict: bool, partial: bool, loose: bool) -> bool needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    let path: Vec<(u32,u32)> = []
+    let mode = NaCompare { strict: strict, partial: partial, skip_proto: loose || partial }
+    na_compare(mut vm,a,b,mode,mut path)
+}
+
+// Track pairs on the active recursion path. Two equal objects need not have
+// identical sharing, but each cycle must return to the same peer.
+priv fn na_compare(mut vm: Vm, a: Slot, b: Slot, mode: NaCompare, mut path: Vec<(u32,u32)>) -> bool needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    if vm.has_exception || vm.has_fatal { return false }
+    if bi_core_same_value(vm,a,b) { return true }
+    if !na_obj(vm,a) || !na_obj(vm,b) {
+        if mode.strict || na_obj(vm,a) || na_obj(vm,b) { return false }
+        return na_same(mut vm,a,b,false)
+    }
+    let x = val_as_id(a)
+    let y = val_as_id(b)
+    if mode.strict && !mode.skip_proto && vm.heap.objs[x.to_u64()].proto != vm.heap.objs[y.to_u64()].proto { return false }
+    for pair in path {
+        if pair.0 == x || pair.1 == y { return pair.0 == x && pair.1 == y }
+    }
+    let depth = path.len()
+    if depth >= 256 { vm_throw_range(mut vm,"Maximum call stack size exceeded"); return false }
+    let mark = vm.stack.len()
+    path.push((x,y))
+    let result = na_compare_objects(mut vm,a,b,mode,mut path)
+    path.truncate(depth)
+    vm.stack.truncate(mark)
+    result
+}
+
+priv fn na_compare_objects(mut vm: Vm, a: Slot, b: Slot, mode: NaCompare, mut path: Vec<(u32,u32)>) -> bool needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    let x = val_as_id(a)
+    let y = val_as_id(b)
+    let kind = vm_obj_kind(vm,x)
+    let other = vm_obj_kind(vm,y)
+    let tag = bi_core_class_tag(mut vm,a)
+    if tag != bi_core_class_tag(mut vm,b) { return false }
+    if kind != other && (kind == KIND_ARRAY || other == KIND_ARRAY || kind == KIND_ERROR || other == KIND_ERROR ||
+        kind == KIND_MAP || kind == KIND_SET || kind == KIND_TYPED_VIEW || kind == KIND_STORAGE) { return false }
+    if kind == KIND_ARRAY {
+        let n = na_array_len(mut vm,a)
+        let m = na_array_len(mut vm,b)
+        if n < m || (!mode.partial && n != m) { return false }
+        if mode.partial {
+            let i = 0u64
+            for j in 0u64..m {
+                let wanted = nd_get(mut vm,b,"$j")
+                let found = false
+                while i < n {
+                    if !vm_budget_point(mut vm,i) { return false }
+                    let candidate = nd_get(mut vm,a,"$i")
+                    i += 1u64
+                    if na_compare(mut vm,candidate,wanted,mode,mut path) { found = true; break }
+                }
+                if !found { return false }
+            }
+            return true
+        }
+    } else if kind == KIND_WEAKMAP || kind == KIND_WEAKSET || kind == KIND_PROMISE || kind == KIND_COMBINATOR {
+        return false
+    } else if kind == KIND_DATE {
+        let .Some(left) = bi_date_time_of(vm,a) else { return false }
+        let .Some(right) = bi_date_time_of(vm,b) else { return false }
+        if !val_same_value_num(left,right) { return false }
+    } else if kind == KIND_REGEXP {
+        let left = nd_text(mut vm,a)
+        if other != KIND_REGEXP || left != nd_text(mut vm,b) { return false }
+        let l = nd_get(mut vm,a,"lastIndex")
+        let r = nd_get(mut vm,b,"lastIndex")
+        if !ops_strict_eq(vm,l,r) { return false }
+    } else if kind == KIND_ERROR {
+        for field in ["message","name","cause","errors"] {
+            let key = str_intern(mut vm.strs,field)
+            let is_extra = field == "cause" || field == "errors"
+            if is_extra {
+                let own = bi_core_has_own(vm,a,key,false)
+                if own != bi_core_has_own(vm,b,key,false) { return false }
+                if !own { continue }
+            }
+            let left = nd_get(mut vm,a,field)
+            let right = nd_get(mut vm,b,field)
+            if is_extra {
+                if !na_compare(mut vm,left,right,mode,mut path) { return false }
+            } else if !ops_strict_eq(vm,left,right) { return false }
+        }
+    } else if kind == KIND_BOXED_PRIM {
+        if other != KIND_BOXED_PRIM || !bi_core_same_value(vm,ops_boxed_inner(vm,x),ops_boxed_inner(vm,y)) { return false }
+    } else if kind == KIND_TYPED_VIEW || kind == KIND_STORAGE {
+        if !na_binary(vm,x,y,mode.strict) { return false }
+    } else if kind == KIND_SET || kind == KIND_MAP {
+        if !na_collection(mut vm,a,b,kind == KIND_MAP,mode,mut path) { return false }
+    }
+    let symbols = mode.strict && kind != KIND_TYPED_VIEW
+    let left_keys = na_keys(mut vm,a,symbols)
+    let right_keys = na_keys(mut vm,b,symbols)
+    if (!mode.partial || kind == KIND_TYPED_VIEW) && left_keys.len() != right_keys.len() { return false }
+    for key in right_keys {
+        if !bi_core_is_enumerable(vm,a,key.key,key.is_sym) { return false }
+        let l = ops_get_prop(mut vm,a,key.key,key.is_sym) ?? SLOT_UNDEF
+        let _ = nd_root(mut vm,l)
+        let r = ops_get_prop(mut vm,b,key.key,key.is_sym) ?? SLOT_UNDEF
+        let _ = nd_root(mut vm,r)
+        if !na_compare(mut vm,l,r,mode,mut path) { return false }
+    }
+    !vm.has_exception
+}
+
+priv fn na_keys(mut vm: Vm, value: Slot, symbols: bool) -> Vec<PropKey> needs { ps.OsAbi, std.sys.Clock } {
+    let keys = bi_core_own_keys_vec(mut vm,value,false,symbols) ?? []
+    let typed = na_kind(vm,value,KIND_TYPED_VIEW)
+    let out: Vec<PropKey> = []
+    for k in keys {
+        if typed && !k.is_sym && str_parse_array_index(vm.strs,k.key) is .Some(_) { continue }
+        vm.stack.push(bi_core_key_slot(k))
+        out.push(k)
+    }
+    out
+}
+
+priv fn na_binary(vm: Vm, x: u32, y: u32, strict: bool) -> bool {
+    if vm_obj_kind(vm,x) == KIND_STORAGE {
+        let l = vm.heap.objs[x.to_u64()].payload.to_u64()
+        let r = vm.heap.objs[y.to_u64()].payload.to_u64()
+        return bi_typed_bytes_cmp(vm.heap.storages[l].data,vm.heap.storages[r].data) == 0
+    }
+    let .Some(a) = bi_typed_view_of(vm,x) else { return false }
+    let .Some(b) = bi_typed_view_of(vm,y) else { return false }
+    if a.elem_kind != b.elem_kind || a.byte_len != b.byte_len { return false }
+    if !strict && (a.elem_kind == ELEM_F16 || a.elem_kind == ELEM_F32 || a.elem_kind == ELEM_F64) {
+        for i in 0u64..a.elem_len {
+            let .Some(l) = bi_typed_get_elem(vm,x,i) else { return false }
+            let .Some(r) = bi_typed_get_elem(vm,y,i) else { return false }
+            if !ops_strict_eq(vm,l,r) { return false }
+        }
+        return true
+    }
+    if !bi_typed_view_fits(vm,a) || !bi_typed_view_fits(vm,b) { return false }
+    let left = vm.heap.storages[a.store_id.to_u64()].data.view_of()[a.byte_offset..(a.byte_offset+a.byte_len)]
+    let right = vm.heap.storages[b.store_id.to_u64()].data.view_of()[b.byte_offset..(b.byte_offset+b.byte_len)]
+    bi_typed_slice_cmp(left,right) == 0
+}
+
+priv fn na_array_len(mut vm: Vm, obj: Slot) -> u64 needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    let length = nd_get(mut vm,obj,"length")
+    if val_is_num(length) { val_as_num(length).to_u64() } else { 0u64 }
+}
+
+priv fn na_collection(mut vm: Vm, a: Slot, b: Slot, map: bool, mode: NaCompare, mut path: Vec<(u32,u32)>) -> bool needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    let array = nd_global(mut vm,"Array")
+    let left = nd_invoke(mut vm,array,"from",[a])
+    let right = nd_invoke(mut vm,array,"from",[b])
+    let n = na_array_len(mut vm,left)
+    let m = na_array_len(mut vm,right)
+    if n < m || (!mode.partial && n != m) { return false }
+    let used = Vec.filled<bool>(n,false)
+    for i in 0u64..m {
+        let target = nd_get(mut vm,right,"$i")
+        let key = if map { nd_get(mut vm,target,"0") } else { target }
+        let val = if map { nd_get(mut vm,target,"1") } else { SLOT_UNDEF }
+        let found = false
+        // Prefer identical keys before trying structural matches for other objects.
+        for pass in 0u64..2u64 {
+            if found { break }
+            if pass == 1 && mode.strict && !na_obj(vm,key) { return false }
+            for j in 0u64..n {
+                if !vm_budget_point(mut vm,j) { return false }
+                if used[j] { continue }
+                let mark = vm.stack.len()
+                let entry = nd_get(mut vm,left,"$j")
+                let candidate = if map { nd_get(mut vm,entry,"0") } else { entry }
+                let equal = if pass == 0 { bi_arr_same_zero(vm,candidate,key) } else { na_compare(mut vm,candidate,key,mode,mut path) }
+                if equal && map {
+                    let value = nd_get(mut vm,entry,"1")
+                    equal = na_compare(mut vm,value,val,mode,mut path)
+                }
+                vm.stack.truncate(mark)
+                if equal { used[j] = true; found = true; break }
+            }
+        }
+        if !found { return false }
+    }
+    true
+}

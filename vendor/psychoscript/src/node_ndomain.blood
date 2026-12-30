@@ -1,0 +1,111 @@
+namespace ps
+
+priv fn ndomain_module(mut vm: Vm, _name: str) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    let api = nd_obj(mut vm)
+    let stack = nl_list(mut vm,[])
+    let cls = nd_ctor(mut vm,"Domain",9200,0)
+    let events = nd_load(mut vm,"events")
+    let parent = nd_get(mut vm,events,"prototype")
+    let proto = nd_obj(mut vm)
+    vm.heap.objs[val_as_id(proto)].proto = val_as_id(parent).to_i32()
+    nd_hide(mut vm,cls,"prototype",proto)
+    nd_hide(mut vm,proto,"constructor",cls)
+    let create = nd_func(mut vm,"createDomain",9200,0)
+    nd_set(mut vm,api,"Domain",cls)
+    nd_set(mut vm,api,"create",create)
+    nd_set(mut vm,api,"createDomain",create)
+    nd_set(mut vm,api,"active",SLOT_NULL)
+    nd_set(mut vm,api,"_stack",stack)
+    nd_set(mut vm,events,"usingDomains",SLOT_TRUE)
+    for item in [("enter",9201u64,0u8),("exit",9202u64,0u8),("add",9203u64,1u8),
+                 ("remove",9204u64,1u8),("run",9205u64,1u8),("bind",9206u64,1u8),("intercept",9207u64,1u8)] {
+        nd_method(mut vm,proto,item.0,item.1,item.2)
+    }
+    api
+}
+
+priv fn ndomain_focus(mut vm: Vm, domain: Slot, enter: bool) needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    let api = nd_load(mut vm,"domain")
+    let stack = nd_get(mut vm,api,"_stack")
+    if enter { let _ = nd_invoke(mut vm,stack,"push",[domain]) }
+    else {
+        let index = nd_invoke(mut vm,stack,"lastIndexOf",[domain])
+        if val_is_num(index) && val_as_num(index) >= 0.0 { let _ = nd_invoke(mut vm,stack,"splice",[index]) }
+    }
+    let active = nd_invoke(mut vm,stack,"at",[val_num(-1.0)])
+    let process = nd_load(mut vm,"process")
+    nd_set(mut vm,api,"active",active)
+    nd_set(mut vm,process,"domain",active)
+}
+
+priv fn ndomain_call(mut vm: Vm, op: u64, receiver: Slot, args: Vec<Slot>, _ctor: bool) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    let a = bi_core_arg(args,0u64)
+    if op == 9200 {
+        let api = nd_load(mut vm,"domain")
+        let cls = nd_get(mut vm,api,"Domain")
+        let proto = nd_get(mut vm,cls,"prototype")
+        let events = nd_load(mut vm,"events")
+        let d = nd_new(mut vm,events,[])
+        if !val_is_obj(d) { return SLOT_UNDEF }
+        vm.heap.objs[val_as_id(d)].proto = val_as_id(proto).to_i32()
+        let members = nl_list(mut vm,[])
+        nd_set(mut vm,d,"members",members)
+        return d
+    }
+    if op <= 9202 {
+        ndomain_focus(mut vm,receiver,op == 9201)
+        return SLOT_UNDEF
+    }
+    if op <= 9204 {
+        if !val_is_obj(a) || a.raw == receiver.raw { return SLOT_UNDEF }
+        let old = nd_get(mut vm,a,"domain")
+        let members = nd_get(mut vm,receiver,"members")
+        if op == 9203 {
+            if old.raw == receiver.raw { return SLOT_UNDEF }
+            if val_is_obj(old) { let _ = nd_invoke(mut vm,old,"remove",[a]) }
+            nd_hide(mut vm,a,"domain",receiver)
+            let _ = nd_invoke(mut vm,members,"push",[a])
+        } else if old.raw == receiver.raw {
+            nd_hide(mut vm,a,"domain",SLOT_NULL)
+            let at = nd_invoke(mut vm,members,"indexOf",[a])
+            if val_is_num(at) && val_as_num(at) >= 0.0 { let _ = nd_invoke(mut vm,members,"splice",[at,val_num(1.0)]) }
+        }
+        return SLOT_UNDEF
+    }
+    if op <= 9207 && !ops_is_callable(vm,a) {
+        vm_throw_type(mut vm,"Expected a function")
+        return SLOT_UNDEF
+    }
+    if op == 9206 || op == 9207 {
+        let env = nd_obj(mut vm)
+        nd_set(mut vm,env,"domain",receiver)
+        nd_set(mut vm,env,"fn",a)
+        let f = nd_closure(mut vm,"runBound",op+2u64,0u8,env)
+        nd_set(mut vm,f,"domain",receiver)
+        return f
+    }
+    let d = receiver
+    let f = a
+    if op >= 9208 {
+        let env = nd_env(vm)
+        d = nd_get(mut vm,env,"domain")
+        f = nd_get(mut vm,env,"fn")
+    }
+    if op == 9209 && ops_truthy(vm,a) {
+        let event = nd_str(mut vm,"error")
+        let _ = nd_invoke(mut vm,d,"emit",[event,a])
+        return SLOT_UNDEF
+    }
+    let params: Vec<Slot> = []
+    for i in 0u64..args.len() { if op == 9208 || i != 0 { params.push(args[i]) } }
+    ndomain_focus(mut vm,d,true)
+    let value = nd_call(mut vm,f,receiver,params)
+    if vm.has_fatal { return SLOT_UNDEF }
+    let thrown = vm.has_exception
+    let err = vm.exception
+    vm.has_exception = false
+    vm.exception = SLOT_UNDEF
+    ndomain_focus(mut vm,d,false)
+    if thrown { vm_throw(mut vm,err) }
+    value
+}

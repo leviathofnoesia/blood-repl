@@ -1,0 +1,88 @@
+namespace ps
+
+priv fn nmime_format_url(mut vm: Vm, obj: Slot, opts: Slot) -> str needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    let out = nmime_field(mut vm,obj,"protocol")
+    let host = nmime_field(mut vm,obj,"host")
+    if host != "" || out == "file:" { out.push("//") }
+    if nmime_option(mut vm,opts,"auth",true) {
+        let user = nmime_field(mut vm,obj,"username")
+        let pass = nmime_field(mut vm,obj,"password")
+        if user != "" || pass != "" {
+            out.push(user)
+            if pass != "" { out.push(":"); out.push(pass) }
+            out.push("@")
+        }
+    }
+    if nmime_option(mut vm,opts,"unicode",false) {
+        let name = nmime_field(mut vm,obj,"hostname")
+        out.push(nmime_domain(mut vm,name,true))
+        let port = nmime_field(mut vm,obj,"port")
+        if port != "" { out.push(":"); out.push(port) }
+    } else { out.push(host) }
+    out.push(nmime_field(mut vm,obj,"pathname"))
+    if nmime_option(mut vm,opts,"search",true) { out.push(nmime_field(mut vm,obj,"search")) }
+    if nmime_option(mut vm,opts,"fragment",true) { out.push(nmime_field(mut vm,obj,"hash")) }
+    out
+}
+
+// Preserve empty path segments while resolving relative dot components.
+priv fn nmime_clean(path: str, rooted: bool) -> str {
+    let parts = bi_web_split(path,47u8)
+    let out: Vec<str> = []
+    if rooted && !path.starts_with("/") { out.push("") }
+    let floor = if rooted { 1u64 } else { 0u64 }
+    for part in parts {
+        if part == "." { continue }
+        if part == ".." {
+            if out.len() > floor && out[out.len()-1u64] != ".." { out.truncate(out.len()-1u64) }
+            else if !rooted { out.push("..") }
+        } else { out.push(part.clone()) }
+    }
+    if path == "." || path == ".." || path.ends_with("/.") || path.ends_with("/..") {
+        if out.len() > 0 && (out[out.len()-1u64] != "" || (rooted && out.len() == 1)) { out.push("") }
+    }
+    bi_web_join(out,"/")
+}
+
+priv fn nmime_resolve(mut vm: Vm, source: Slot, input: Slot) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    if vm.has_exception { return SLOT_UNDEF }
+    let rel = if val_is_str(input) { nmime_source(mut vm,input) } else { input }
+    if vm.has_exception { return SLOT_UNDEF }
+    let out = nmime_legacy(mut vm)
+    let _ = bi_core_object_assign(mut vm,[out,source])
+    let hash = nd_get(mut vm,rel,"hash")
+    nd_set(mut vm,out,"hash",hash)
+    let href = nd_get(mut vm,rel,"href")
+    if val_is_str(href) && nd_text(mut vm,href) == "" { return nmime_complete(mut vm,out) }
+    let proto = nmime_field(mut vm,rel,"protocol")
+    let orig = nmime_field(mut vm,source,"protocol")
+    let path = nmime_field(mut vm,rel,"pathname")
+    if (proto != "" && proto != orig) || nmime_option(mut vm,rel,"slashes",false) {
+        let _ = bi_core_object_assign(mut vm,[out,rel])
+        if proto == "" {
+            let v = nd_get(mut vm,source,"protocol")
+            nd_set(mut vm,out,"protocol",v)
+        }
+        if !val_is_nullish(nd_get(mut vm,out,"host")) {
+            let clean = nmime_clean(path,true)
+            if clean != "" { nmime_put(mut vm,out,"pathname",clean) }
+            else if nmime_slashed(nmime_field(mut vm,out,"protocol")) { nmime_put(mut vm,out,"pathname","/") }
+        }
+    } else {
+        if path != "" {
+            let base = nmime_field(mut vm,source,"pathname")
+            let host = nmime_field(mut vm,out,"host") != ""
+            let slash = bi_web_find_last(base,47u8)
+            let dir = if slash >= 0 { base[0u64..(slash.to_u64()+1u64)].clone() } else if host { "/" } else { "" }
+            let full = if path.starts_with("/") { path.clone() } else { "$dir$path" }
+            nmime_put(mut vm,out,"pathname",nmime_clean(full,host || full.starts_with("/")))
+        }
+        let search = nd_get(mut vm,rel,"search")
+        if path != "" || !val_is_nullish(search) {
+            nd_set(mut vm,out,"search",search)
+            let query = nd_get(mut vm,rel,"query")
+            nd_set(mut vm,out,"query",query)
+        }
+    }
+    nmime_complete(mut vm,out)
+}

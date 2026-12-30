@@ -1,0 +1,241 @@
+namespace ps
+
+// Socket methods receive the socket as this. Asynchronous callbacks bind the
+// same receiver and keep their arguments alive until the completion is delivered.
+priv fn nn_bind(mut vm: Vm, socket: Slot, op: u64, move captures: Vec<Slot>) -> Slot {
+    let f = nd_func(mut vm,"",op,0u8)
+    let fp = vm.protos.function_proto.to_i32()
+    let result = val_obj(heap_alloc_bound(mut vm.heap,fp,f,socket,move captures))
+    nd_root(mut vm,result)
+}
+
+priv fn nn_list(mut vm: Vm, move values: Vec<Slot>) -> Slot {
+    let out = as_array(mut vm,move values)
+    nd_root(mut vm,out)
+}
+
+priv fn nn_class(mut vm: Vm, out: Slot, name: str, op: u64, base: Slot) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    let f = nd_ctor(mut vm,name,op,if op == 3006 { 2u8 } else { 0u8 })
+    let p = nd_obj(mut vm)
+    let inherited = nd_get(mut vm,base,"prototype")
+    let _ = bi_core_set_proto_of(mut vm,[p,inherited])
+    let _ = bi_core_set_proto_of(mut vm,[f,base])
+    nd_hide(mut vm,f,"prototype",p)
+    nd_hide(mut vm,p,"constructor",f)
+    nd_set(mut vm,out,name,f)
+    p
+}
+
+priv fn nn_async_dispose(mut vm: Vm, p: Slot, op: u64) needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    let symbol = nd_global(mut vm,"Symbol")
+    let key = nd_get(mut vm,symbol,"asyncDispose")
+    let method = nd_func(mut vm,"[Symbol.asyncDispose]",op,0u8)
+    bi_core_def_sym(mut vm,val_as_id(p),val_as_id(key),method,PROP_HIDDEN)
+}
+
+priv fn nnet_module(mut vm: Vm, name: str) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    let out = nd_obj(mut vm)
+    let emitter = nd_load(mut vm,"events")
+    if name == "dgram" {
+        let p = nn_class(mut vm,out,"Socket",3006u64,emitter)
+        nn_udp_methods(mut vm,p)
+        nd_method(mut vm,out,"createSocket",3007u64,2u8)
+        return out
+    }
+    let stream = nd_load(mut vm,"stream")
+    let duplex = nd_get(mut vm,stream,"Duplex")
+    let p = nn_class(mut vm,out,"Socket",3000u64,duplex)
+    let socket = nd_get(mut vm,out,"Socket")
+    nd_set(mut vm,out,"Stream",socket)
+    let create = nd_func(mut vm,"connect",3001u64,0u8)
+    nd_set(mut vm,out,"connect",create)
+    nd_set(mut vm,out,"createConnection",create)
+    nd_method(mut vm,out,"_normalizeArgs",9511,1)
+    let internal = nd_load(mut vm,"internal/socket")
+    let ip = nd_get(mut vm,internal,"isIP")
+    nd_set(mut vm,out,"isIP",ip)
+    nd_method(mut vm,out,"isIPv4",3004u64,1u8)
+    nd_method(mut vm,out,"isIPv6",3005u64,1u8)
+    for m in [("_attach",3010i64,2u8),("connect",3011i64,0u8),("_read",3012i64,0u8),
+        ("_write",3013i64,3u8),("_final",3014i64,1u8),("_destroy",3015i64,2u8),
+        ("_touch",3016i64,0u8),("setTimeout",3017i64,2u8),("setNoDelay",3018i64,0u8),
+        ("setKeepAlive",3019i64,0u8),("address",3020i64,0u8),("ref",3021i64,0u8),
+        ("unref",3022i64,0u8),("destroySoon",3023i64,0u8),("resetAndDestroy",3024i64,0u8)] {
+        bi_core_method(mut vm,val_as_id(p),m.0,BI_GLOBAL_FN,m.1,m.2)
+    }
+    bi_core_getter(mut vm,val_as_id(p),"pending",BI_GLOBAL_FN,3025i64,0u32,0i64)
+    bi_core_getter(mut vm,val_as_id(p),"readyState",BI_GLOBAL_FN,3026i64,0u32,0i64)
+    let server = nn_class(mut vm,out,"Server",3002u64,emitter)
+    for m in [("listen",3050i64,0u8),("address",3051i64,0u8),("getConnections",3052i64,1u8),
+        ("close",3053i64,1u8),("_finish",3054i64,0u8),("ref",3021i64,0u8),("unref",3022i64,0u8)] {
+        bi_core_method(mut vm,val_as_id(server),m.0,BI_GLOBAL_FN,m.1,m.2)
+    }
+    nn_async_dispose(mut vm,server,3055u64)
+    nd_method(mut vm,out,"createServer",3003u64,0u8)
+    let block_proto = nn_plain_class(mut vm,out,"BlockList",7500u64,0u8)
+    for item in [("addAddress",7505u64,2u8),("addRange",7506u64,3u8),
+        ("addSubnet",7507u64,3u8),("check",7508u64,2u8),
+        ("removeAddress",7513u64,2u8),("removeRange",7514u64,3u8),
+        ("removeSubnet",7515u64,3u8)] {
+        nd_method(mut vm,block_proto,item.0,item.1,item.2)
+    }
+    let address_proto = nn_plain_class(mut vm,out,"SocketAddress",7501u64,1u8)
+    nd_method(mut vm,address_proto,"toString",7503u64,0u8)
+    nd_method(mut vm,address_proto,"toJSON",7504u64,0u8)
+    let address_ctor = nd_get(mut vm,out,"SocketAddress")
+    nd_method(mut vm,address_ctor,"parse",7502u64,1u8)
+    nd_hide(mut vm,out,"_autoSelectFamily",SLOT_FALSE)
+    nd_hide(mut vm,out,"_autoSelectFamilyAttemptTimeout",val_num(250.0))
+    nd_method(mut vm,out,"getDefaultAutoSelectFamily",7509u64,0u8)
+    nd_method(mut vm,out,"setDefaultAutoSelectFamily",7510u64,1u8)
+    nd_method(mut vm,out,"getDefaultAutoSelectFamilyAttemptTimeout",7511u64,0u8)
+    nd_method(mut vm,out,"setDefaultAutoSelectFamilyAttemptTimeout",7512u64,1u8)
+    out
+}
+
+priv fn nn_socket(mut vm: Vm, name: str, args: Vec<Slot>) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    let api = nd_load(mut vm,"internal/socket")
+    nd_invoke(mut vm,api,name,args)
+}
+
+priv fn nn_loop(mut vm: Vm, method: str, args: Vec<Slot>) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    let driver = nd_load(mut vm,"internal/loop")
+    nd_invoke(mut vm,driver,method,args)
+}
+
+priv fn nn_event(mut vm: Vm, s: Slot, method: str, name: str, values: Vec<Slot>) needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    let args: Vec<Slot> = [nd_str(mut vm,name)]
+    for v in values { args.push(v) }
+    let _ = nd_invoke(mut vm,s,method,args)
+}
+
+priv fn nn_tick(mut vm: Vm, args: Vec<Slot>) needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    let tick = nd_internal(mut vm,"nextTick")
+    let _ = nd_call(mut vm,tick,SLOT_UNDEF,args)
+}
+
+priv fn nn_op(mut vm: Vm, name: str, id: Slot, values: Vec<Slot>) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    let args: Vec<Slot> = [nd_str(mut vm,name),id]
+    for v in values { args.push(v) }
+    nn_loop(mut vm,"call",args)
+}
+
+priv fn nn_checked(mut vm: Vm, result: Slot, op: str) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    let key = nd_str(mut vm,op)
+    nn_socket(mut vm,"checked",[result,key])
+}
+
+priv fn nn_request(mut vm: Vm, name: str, id: Slot, move values: Vec<Slot>, cb: Slot) needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    let op = nd_str(mut vm,name)
+    let a = nn_list(mut vm,move values)
+    let _ = nn_socket(mut vm,"request",[op,id,a,cb])
+}
+
+priv fn nn_coded(mut vm: Vm, code: str, message: str) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    let coded = nd_internal(mut vm,"coded")
+    let kind = nd_global(mut vm,if code == "ERR_SOCKET_BAD_TYPE" { "TypeError" } else { "Error" })
+    let key = nd_str(mut vm,code)
+    let msg = nd_str(mut vm,message)
+    nd_call(mut vm,coded,SLOT_UNDEF,[kind,key,msg])
+}
+
+priv fn nn_throw(mut vm: Vm, code: str, message: str) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    let err = nn_coded(mut vm,code,message)
+    vm_throw(mut vm,err)
+    SLOT_UNDEF
+}
+
+priv fn nn_exception(mut vm: Vm) -> Slot {
+    let err = vm.exception
+    vm.has_exception = false
+    vm.exception = SLOT_UNDEF
+    nd_root(mut vm,err)
+}
+
+priv fn nn_error(mut vm: Vm, code: Slot, op: str) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    let key = nd_str(mut vm,op)
+    nn_socket(mut vm,"error",[code,key])
+}
+
+priv fn nn_truth(mut vm: Vm, s: Slot, key: str) -> bool needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    let value = nd_get(mut vm,s,key)
+    ops_truthy(vm,value)
+}
+
+priv fn nn_num(mut vm: Vm, s: Slot, key: str) -> f64 needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    let value = nd_get(mut vm,s,key)
+    ops_to_number(mut vm,value) ?? 0.0
+}
+
+priv fn nn_add(mut vm: Vm, s: Slot, key: str, amount: f64) needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    let n = nn_num(mut vm,s,key)
+    nd_set(mut vm,s,key,val_num(n + amount))
+}
+
+priv fn nn_or(vm: Vm, v: Slot, fallback: Slot) -> Slot { if ops_truthy(vm,v) { v } else { fallback } }
+
+priv fn nn_signal(mut vm: Vm, s: Slot, opts: Slot) needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    let signal = nd_get(mut vm,opts,"signal")
+    if !ops_truthy(vm,signal) { return }
+    if nn_truth(mut vm,signal,"aborted") { let _ = nd_invoke(mut vm,s,"close",[]); return }
+    let cb = nn_bind(mut vm,s,3041u64,[])
+    let once = nd_obj(mut vm)
+    nd_set(mut vm,once,"once",SLOT_TRUE)
+    nn_event(mut vm,signal,"addEventListener","abort",[cb,once])
+}
+
+priv fn nn_dispose(mut vm: Vm, s: Slot, udp: bool) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    let pid = prom_new(mut vm)
+    if pid == PROM_BAD { return SLOT_UNDEF }
+    let result = nd_root(mut vm,val_obj(pid))
+    if udp && !nn_truth(mut vm,s,"_id") {
+        prom_resolve(mut vm,pid,SLOT_UNDEF)
+    } else {
+        let pair = prom_make_resolver_pair(mut vm,pid)
+        let _ = nd_invoke(mut vm,s,"close",[pair.0])
+        if vm.has_exception { let err = nn_exception(mut vm); prom_reject(mut vm,pid,err) }
+    }
+    result
+}
+
+priv fn nnet_call(mut vm: Vm, op: u64, receiver: Slot, args: Vec<Slot>, ctor: bool) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    let a = bi_core_arg(args,0u64)
+    if op >= 7500 && op < 7600 { return nn_block_call(mut vm,op,receiver,args,ctor) }
+    if op == 3000 || op == 3002 || op == 3006 {
+        if !ctor { vm_throw_type(mut vm,"Socket and Server constructors require new"); return SLOT_UNDEF }
+        let module = nd_load(mut vm,if op == 3006 { "dgram" } else { "net" })
+        let f = nd_get(mut vm,module,if op == 3002 { "Server" } else { "Socket" })
+        let proto = nd_get(mut vm,f,"prototype")
+        let s = nd_obj(mut vm)
+        let _ = bi_core_set_proto_of(mut vm,[s,proto])
+        if op == 3000 { return nn_tcp_init(mut vm,s,a) }
+        let emitter = nd_load(mut vm,"events")
+        let init = nd_get(mut vm,emitter,"init")
+        let _ = nd_call(mut vm,init,s,[])
+        let b = bi_core_arg(args,1u64)
+        if op == 3006 { return nn_udp_init(mut vm,s,a,b) }
+        let callback = if ops_is_callable(vm,a) { a } else { b }
+        let opts = if val_is_obj(a) && !ops_is_callable(vm,a) { a } else { nd_obj(mut vm) }
+        nd_set(mut vm,s,"_opts",opts)
+        nd_set(mut vm,s,"listening",SLOT_FALSE)
+        nd_set(mut vm,s,"_count",val_num(0.0))
+        nd_set(mut vm,s,"_id",val_num(0.0))
+        if ops_truthy(vm,callback) { nn_event(mut vm,s,"on","connection",[callback]) }
+        return s
+    }
+    if op == 3001 {
+        let opts = if val_is_obj(a) && !ops_is_callable(vm,a) { a } else { nd_obj(mut vm) }
+        let s = nn_new(mut vm,"net","Socket",[opts])
+        return nd_invoke(mut vm,s,"connect",args)
+    }
+    if op == 3003 { return nn_new(mut vm,"net","Server",args) }
+    if op == 3007 { return nn_new(mut vm,"dgram","Socket",args) }
+    if op == 3004 || op == 3005 {
+        let ip = nn_socket(mut vm,"isIP",[a])
+        return val_bool(val_is_num(ip) && val_as_num(ip) == (if op == 3004 { 4.0f64 } else { 6.0f64 }))
+    }
+    if op == 3041 { return nd_invoke(mut vm,receiver,"close",[]) }
+    if op >= 3100 { return nn_udp(mut vm,op,receiver,args) }
+    if op >= 3040 { return nn_server(mut vm,op,receiver,args) }
+    nn_tcp(mut vm,op,receiver,args)
+}

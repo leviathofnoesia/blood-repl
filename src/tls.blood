@@ -1,0 +1,233 @@
+namespace blood_repl
+
+// Schannel returns one event per step. The socket feeds wire bytes and
+// receives more-input (0), wire (1), plaintext (2), ready (3), EOF (4) or retry (5).
+priv fn tls_record(kind: u32, data: u64, size: u64) -> ps.Return needs { Win } {
+    let bytes = bytes_at(data,size)
+    .Value { value: .Object { keys: ["kind","data"], values: [
+        .Number { value: kind.to_f64() }, .Bytes { data: move bytes }
+    ] } }
+}
+
+// Query SECPKG_ATTR_CIPHER_INFO only after Schannel has completed the handshake.
+priv fn tls_ready(p: u64) -> ps.Return needs { std.Unsafe, Win } {
+    let info = alloc(704u64)
+    if info == 0 { return tls_event(3u32) }
+    defer free_mem(info)
+    store32(info,1u32)
+    if Win.sch_query(p + SCH_CTX,0x64u32,info) != 0 { return tls_event(3u32) }
+    let protocol = match load32(info + 4u64) {
+        64 | 128 => "TLSv1",
+        256 | 512 => "TLSv1.1",
+        1024 | 2048 => "TLSv1.2",
+        4096 | 8192 => "TLSv1.3",
+        _ => "",
+    }
+    let cipher = wide_text(info + 16u64)
+    .Value { value: .Object { keys: ["kind","protocol","cipher"], values: [
+        num(3.0),string_value(protocol),string_value(cipher)
+    ] } }
+}
+
+priv fn tls_event(kind: u32) -> ps.Return needs { Win } { tls_record(kind,0u64,0u64) }
+
+priv fn tls(name: str, args: Vec<ps.Value>) -> ps.Return needs { std.Unsafe, Win } {
+    let id = number_arg(args,0).to_u32()
+    if name == "tls.open" && args.len() == 3 && args[2u64] is .Bytes { data } {
+        let target = arg_text(args,1)
+        if target.contains("\x00") { return fault("Invalid TLS parameters") }
+        let key = tls_open(id != 0,target,data)
+        if key == -3 { return fault("TLS servers require a named Windows key in BLOOD_REPL_TLS_KEY") }
+        if key < 0 { return fault("Could not open TLS credentials ($key)") }
+        return number_return(key.to_f64())
+    }
+    if name == "tls.drop" { tls_drop(id); return number_return(0.0) }
+    let p = tls_channel(id)
+    if p == 0 { return fault("Invalid TLS channel") }
+    if name == "tls.finish" {
+        if !tls_finish(p) { return fault("TLS shutdown failed") }
+        return number_return(0.0)
+    }
+    if name == "tls.feed" && args.len() == 2 && args[1u64] is .Bytes { data } {
+        if !tls_feed(p,data) { return fault("TLS input error") }
+        return number_return(0.0)
+    }
+    if name == "tls.step" { return tls_step(p) }
+    if name == "tls.write" && args.len() == 2 && args[1u64] is .Bytes { data } {
+        return tls_encrypt(p,data)
+    }
+    fault("Invalid TLS operation")
+}
+
+priv fn tls_feed(p: u64, data: [u8]) -> bool needs { std.Unsafe, Win } {
+    let len = load64(p + SCH_LENGTH)
+    if data.len() > 1048576u64 - len { return false }
+    let n = len + data.len()
+    let input = load64(p + SCH_INPUT)
+    if n > load64(p + SCH_CAP) {
+        let cap = n * 2u64
+        let next = alloc(cap)
+        if next == 0 { return false }
+        if len > 0 { let _ = Win.copy(next,input,len) }
+        free_mem(input)
+        input = next
+        store64(p + SCH_INPUT,input)
+        store64(p + SCH_CAP,cap)
+    }
+    if data.len() != 0 { let _ = Win.copy_in(input + len,data,data.len()) }
+    store64(p + SCH_LENGTH,n)
+    true
+}
+
+// In a zeroed block, a SecBufferDesc is followed by its SecBuffer array.
+// Both structures are 16 bytes on Windows x64.
+priv fn sch_buffers(desc: u64, count: u32) -> u64 needs { std.Unsafe } {
+    store32(desc + 4u64,count)
+    store64(desc + 8u64,desc + 16u64)
+    desc + 16u64
+}
+
+priv fn sch_buffer(b: u64, kind: u32, data: u64, n: u64) needs { std.Unsafe } {
+    store32(b,n.to_u32())
+    store32(b + 4u64,kind)
+    store64(b + 8u64,data)
+}
+
+// SECBUFFER_EXTRA is the unconsumed tail of the current input, even if it
+// contains more than one record. Copy the plaintext out before sliding it.
+priv fn sch_consume(p: u64, buffers: u64) needs { std.Unsafe, Win } {
+    let len = load64(p + SCH_LENGTH)
+    let extra = 0u64
+    for i in 0u64..4u64 {
+        let b = buffers + i * 16u64
+        if load32(b + 4u64) == 5 { extra = load32(b).to_u64() }
+    }
+    if extra > len { extra = 0u64 }
+    if extra != 0 {
+        let input = load64(p + SCH_INPUT)
+        let _ = Win.sch_move(input,input + len - extra,extra)
+    }
+    store64(p + SCH_LENGTH,extra)
+}
+
+priv const SCH_INCOMPLETE: u32 = 0x80090318u32
+priv const SCH_EXPIRED: u32 = 0x00090317u32
+priv const SCH_CONTINUE: u32 = 0x00090312u32
+priv const SCH_RENEGOTIATE: u32 = 0x00090321u32
+
+priv fn sch_error() -> ps.Return { fault("TLS handshake or record validation failed") }
+
+priv fn sch_handshake(p: u64, desc: u64, fresh: bool, server: bool, closing: bool) -> ps.Return needs { std.Unsafe, Win } {
+    let output = desc + 80u64
+    let token = sch_buffers(output,1u32)
+    sch_buffer(token,2u32,0u64,0u64)
+    let context = p + SCH_CTX
+    let old = if fresh { 0u64 } else { context }
+    let input = if closing || (fresh && !server) { 0u64 } else { desc }
+    let flags = 0u32
+    // Replay and sequence checks, confidentiality and allocated output.
+    // The stream flag differs between AcceptSecurityContext and InitializeSecurityContext.
+    let status = if server {
+        Win.sch_accept(p + SCH_CREDS,old,input,0x1011cu32,16u32,context,output,mut flags,0u64)
+    } else {
+        Win.sch_connect(p + SCH_CREDS,old,load64(p + SCH_TARGET),0x811cu32,0u32,16u32,input,0u32,context,output,mut flags,0u64)
+    }
+    let data = load64(token + 8u64)
+    let n = load32(token).to_u64()
+    defer sch_free_token(data)
+    if status == SCH_INCOMPLETE { return tls_event(0u32) }
+    if status != 0 && status != SCH_CONTINUE && status != SCH_EXPIRED { return sch_error() }
+    if n > 65536 || (n != 0 && data == 0) { return sch_error() }
+    if closing || status == SCH_EXPIRED {
+        store8(p + SCH_CLOSING,0u8)
+        if n != 0 { return tls_record(1u32,data,n) }
+        return tls_event(4u32)
+    }
+    if input != 0 { sch_consume(p,desc + 16u64) }
+    if status == 0 {
+        if Win.sch_query(context,4u32,p + SCH_SIZES) != 0 { return sch_error() }
+        store8(p + SCH_READY,1u8)
+    }
+    if n != 0 { return tls_record(1u32,data,n) }
+    if status == 0 {
+        store8(p + SCH_ANNOUNCED,1u8)
+        return tls_ready(p)
+    }
+    tls_event(if load64(p + SCH_LENGTH) > 0 { 5u32 } else { 0u32 })
+}
+
+priv fn sch_free_token(data: u64) needs { Win } {
+    if data != 0 { let _ = Win.sch_release(data) }
+}
+
+priv fn tls_step(p: u64) -> ps.Return needs { std.Unsafe, Win } {
+    let ready = load8(p + SCH_READY) != 0
+    let server = load8(p + SCH_SERVER) != 0
+    let closing = load8(p + SCH_CLOSING) != 0
+    if ready && load8(p + SCH_ANNOUNCED) == 0 {
+        store8(p + SCH_ANNOUNCED,1u8)
+        return tls_ready(p)
+    }
+    let fresh = !sch_valid(p + SCH_CTX)
+    let n = load64(p + SCH_LENGTH)
+    if n == 0 && !closing && (server || !fresh) { return tls_event(0u32) }
+    let desc = alloc(112u64)
+    if desc == 0 { return sch_error() }
+    defer free_mem(desc)
+    let buffers = sch_buffers(desc,4u32)
+    let handshake = !ready || closing
+    sch_buffer(buffers,if handshake { 2u32 } else { 1u32 },load64(p + SCH_INPUT),n)
+    if handshake { return sch_handshake(p,desc,fresh,server,closing) }
+    let status = Win.sch_decrypt(p + SCH_CTX,desc,0u32,0u64)
+    if status == SCH_INCOMPLETE { return tls_event(0u32) }
+    if status == SCH_EXPIRED { return tls_event(4u32) }
+    if status != 0 && status != SCH_RENEGOTIATE { return sch_error() }
+    if status == SCH_RENEGOTIATE { store8(p + SCH_READY,0u8) }
+    let data = 0u64
+    let size = 0u64
+    for i in 0u64..4u64 {
+        let b = buffers + i * 16u64
+        if load32(b + 4u64) == 1 {
+            data = load64(b + 8u64)
+            size = load32(b).to_u64()
+        }
+    }
+    if size > 65536 || (size != 0 && data == 0) { return sch_error() }
+    let result = tls_record(if size == 0 { 5u32 } else { 2u32 },data,size)
+    sch_consume(p,buffers)
+    result
+}
+
+priv fn tls_encrypt(p: u64, data: [u8]) -> ps.Return needs { std.Unsafe, Win } {
+    let n = data.len()
+    let header = load32(p + SCH_SIZES).to_u64()
+    let trailer = load32(p + SCH_SIZES + 4u64).to_u64()
+    let cap = header + n + trailer
+    if load8(p + SCH_READY) == 0 || load8(p + SCH_CLOSING) != 0 || cap > 65536 ||
+       n > 16384 || n > load32(p + SCH_SIZES + 8u64).to_u64() { return fault("TLS encryption failed") }
+    let desc = alloc(80u64 + cap)
+    if desc == 0 { return fault("TLS encryption failed") }
+    defer free_mem(desc)
+    let b = sch_buffers(desc,4u32)
+    let out = desc + 80u64
+    if n != 0 { let _ = Win.copy_in(out + header,data,n) }
+    sch_buffer(b,7u32,out,header)
+    sch_buffer(b + 16u64,1u32,out + header,n)
+    sch_buffer(b + 32u64,6u32,out + header + n,trailer)
+    if Win.sch_encrypt(p + SCH_CTX,0u32,desc,0u32) != 0 { return fault("TLS encryption failed") }
+    let written = load32(b).to_u64() + load32(b + 16u64).to_u64() + load32(b + 32u64).to_u64()
+    if written > cap { return fault("TLS encryption failed") }
+    tls_record(1u32,out,written)
+}
+
+priv fn tls_finish(p: u64) -> bool needs { std.Unsafe, Win } {
+    if load8(p + SCH_READY) == 0 || load8(p + SCH_CLOSING) != 0 { return false }
+    let desc = alloc(36u64)
+    if desc == 0 { return false }
+    defer free_mem(desc)
+    store32(desc + 32u64,1u32)
+    sch_buffer(sch_buffers(desc,1u32),2u32,desc + 32u64,4u64)
+    if Win.sch_control(p + SCH_CTX,desc) != 0 { return false }
+    store8(p + SCH_CLOSING,1u8)
+    true
+}

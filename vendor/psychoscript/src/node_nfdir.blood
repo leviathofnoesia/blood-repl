@@ -1,0 +1,171 @@
+namespace ps
+
+priv fn nfdir_option(mut vm: Vm, obj: Slot, key: str) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    if val_is_nullish(obj) { SLOT_UNDEF } else { nd_get(mut vm,obj,key) }
+}
+priv fn nfdir_bool(mut vm: Vm, obj: Slot, key: str) -> bool needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    let value = nfdir_option(mut vm,obj,key)
+    ops_truthy(vm,value)
+}
+priv fn nfdir_yes(mut vm: Vm, obj: Slot, method: str) -> bool needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    let value = nd_invoke(mut vm,obj,method,[])
+    ops_truthy(vm,value)
+}
+priv fn nfdir_options(mut vm: Vm, opts: Slot) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    let out = nd_obj(mut vm)
+    if val_is_str(opts) { nd_set(mut vm,out,"encoding",opts) }
+    else if !val_is_nullish(opts) { let _ = bi_core_object_assign(mut vm,[out,opts]) }
+    out
+}
+priv fn nfdir_validate(mut vm: Vm, method: str, arg: Slot, label: str) needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    let need = nd_internal(mut vm,"need")
+    let key = nd_str(mut vm,label)
+    let _ = nd_invoke(mut vm,need,method,[arg,key])
+}
+priv fn nfdir_path(mut vm: Vm, path: Slot, name: str) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    let core = nd_load(mut vm,"internal/fs_core")
+    let key = nd_str(mut vm,name)
+    nd_invoke(mut vm,core,"toPath",[path,key])
+}
+priv fn nfdir_error(mut vm: Vm, kind: str, code: str, msg: str) -> Slot {
+    let err = vm_make_error(mut vm,kind,msg)
+    vm.stack.push(err)
+    let label = nd_str(mut vm,code)
+    nd_set(mut vm,err,"code",label)
+    err
+}
+priv fn nfdir_throw(mut vm: Vm, kind: str, code: str, msg: str) -> Slot {
+    let err = nfdir_error(mut vm,kind,code,msg)
+    vm_throw(mut vm,err)
+    SLOT_UNDEF
+}
+priv fn nfdir_array(mut vm: Vm) -> Slot {
+    let id = bi_core_new_array(mut vm)
+    nd_root(mut vm,val_obj(id))
+}
+priv fn nfdir_instance(mut vm: Vm, module: str, name: str) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    let lib = nd_load(mut vm,module)
+    let cls = nd_get(mut vm,lib,name)
+    let item = vm_new_instance(mut vm,cls)
+    nd_root(mut vm,item)
+}
+priv fn nfdir_symbol(mut vm: Vm, t: Slot, sym: u32, op: u64) {
+    let f = nd_func(mut vm,"",op,0u8)
+    bi_core_def_sym(mut vm,val_as_id(t),sym,f,PROP_HIDDEN)
+}
+priv fn nfdir_result(mut vm: Vm, value: Slot, done: bool) -> Slot {
+    let out = nd_obj(mut vm)
+    nd_set(mut vm,out,"value",value)
+    nd_set(mut vm,out,"done",val_bool(done))
+    out
+}
+
+priv fn nfdir_module(mut vm: Vm, name: str) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    if name == "internal/fs_watch" { return nfdir_watch_module(mut vm) }
+    let module = nd_obj(mut vm)
+    let cls = nd_ctor(mut vm,"Dir",4000u64,2u8)
+    let proto = nd_obj(mut vm)
+    nd_hide(mut vm,cls,"prototype",proto)
+    nd_hide(mut vm,proto,"constructor",cls)
+    nd_set(mut vm,module,"Dir",cls)
+    let id = val_as_id(proto)
+    bi_core_getter(mut vm,id,"path",BI_GLOBAL_FN,4001i64,0u32,0i64)
+    for item in [("readSync",4002i64,0u8),("read",4003i64,1u8),("closeSync",4004i64,0u8),("close",4005i64,1u8),("entries",4006i64,0u8)] {
+        bi_core_method(mut vm,id,item.0,BI_GLOBAL_FN,item.1,item.2)
+    }
+    nfdir_symbol(mut vm,proto,SYM_ASYNC_ITERATOR,4006u64)
+    let symbol = nd_global(mut vm,"Symbol")
+    let dispose = nd_get(mut vm,symbol,"dispose")
+    let async_dispose = nd_get(mut vm,symbol,"asyncDispose")
+    nfdir_symbol(mut vm,proto,val_as_id(dispose),4007u64)
+    nfdir_symbol(mut vm,proto,val_as_id(async_dispose),4008u64)
+    nd_method(mut vm,module,"cpSync",4020u64,3u8)
+    nd_method(mut vm,module,"cp",4021u64,3u8)
+    nd_method(mut vm,module,"glob",4030u64,1u8)
+    nd_method(mut vm,module,"matcher",4031u64,1u8)
+    module
+}
+
+priv fn nfdir_open(mut vm: Vm, path: Slot, opts: Slot) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    let f = nfs_core(mut vm)
+    let settings = nfdir_options(mut vm,opts)
+    nd_set(mut vm,settings,"withFileTypes",SLOT_TRUE)
+    let entries = nd_invoke(mut vm,f,"readdirSync",[path,settings])
+    if vm.has_exception { return SLOT_UNDEF }
+    let dir = nfdir_instance(mut vm,"internal/fs_dir","Dir")
+    nd_hide(mut vm,dir,"_path",path)
+    nd_hide(mut vm,dir,"_list",entries)
+    nd_hide(mut vm,dir,"_at",val_num(0.0))
+    dir
+}
+priv fn nfdir_sync(mut vm: Vm, target: Slot, close: bool) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    let list = nd_get(mut vm,target,"_list")
+    if !bi_arr_is_array(vm,list) { return nfdir_throw(mut vm,"Error","ERR_DIR_CLOSED","Directory handle was closed") }
+    if close {
+        nd_hide(mut vm,target,"_list",SLOT_NULL)
+        return SLOT_UNDEF
+    }
+    let index = nd_get(mut vm,target,"_at")
+    let at = if val_is_num(index) { val_as_num(index).to_u64() } else { 0u64 }
+    if at >= bi_core_array_len(vm,val_as_id(list)) { return SLOT_NULL }
+    nd_hide(mut vm,target,"_at",val_num((at + 1u64).to_f64()))
+    bi_core_array_get(vm,val_as_id(list),at)
+}
+
+priv fn nfdir_call(mut vm: Vm, op: u64, receiver: Slot, args: Vec<Slot>, ctor: bool) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    if op >= 4100 { return nfdir_watch_call(mut vm,op,receiver,args,ctor) }
+    if op >= 4030 { return nfdir_glob_call(mut vm,op,receiver,args) }
+    if op >= 4020 { return nfdir_copy_call(mut vm,op,receiver,args) }
+    let a = bi_core_arg(args,0u64)
+    if op == 4000 {
+        if !ctor { vm_throw_type(mut vm,"Class constructor Dir cannot be invoked without 'new'"); return SLOT_UNDEF }
+        return nfdir_open(mut vm,a,bi_core_arg(args,1u64))
+    }
+    if op == 4001 { return nd_get(mut vm,receiver,"_path") }
+    if op == 4002 || op == 4004 { return nfdir_sync(mut vm,receiver,op == 4004) }
+    if op == 4003 || op == 4005 {
+        if val_is_undef(a) {
+            let p = nfs_settle(mut vm,SLOT_UNDEF,false)
+            return nfs_then(mut vm,p,op - 1u64,receiver)
+        }
+        nfdir_validate(mut vm,"fn",a,"callback")
+        if vm.has_exception { return SLOT_UNDEF }
+        if op == 4005 {
+            let _ = nfdir_sync(mut vm,receiver,true)
+            return nfs_later(mut vm,[a,SLOT_NULL])
+        }
+        let list = nd_get(mut vm,receiver,"_list")
+        if val_is_nullish(list) { return nfdir_throw(mut vm,"Error","ERR_DIR_CLOSED","Directory handle was closed") }
+        let cb = nd_closure(mut vm,"",4009u64,1u8,receiver)
+        return nfs_later(mut vm,[cb,a])
+    }
+    if op == 4009 {
+        let dir = nd_env(vm)
+        let value = nfdir_sync(mut vm,dir,false)
+        let err = if vm.has_exception { nfs_error(mut vm) } else { SLOT_NULL }
+        return nd_call(mut vm,a,SLOT_UNDEF,[err,value])
+    }
+    if op == 4006 {
+        let it = nd_obj(mut vm)
+        nd_hide(mut vm,it,"_dir",receiver)
+        nd_method(mut vm,it,"next",4010u64,0u8)
+        nd_method(mut vm,it,"return",4011u64,1u8)
+        nfdir_symbol(mut vm,it,SYM_ASYNC_ITERATOR,4012u64)
+        return it
+    }
+    if op == 4012 { return receiver }
+    if op == 4007 || op == 4008 {
+        let list = nd_get(mut vm,receiver,"_list")
+        if !val_is_nullish(list) { let _ = nfdir_sync(mut vm,receiver,true) }
+        return if op == 4008 { nfs_settle(mut vm,SLOT_UNDEF,false) } else { SLOT_UNDEF }
+    }
+    let dir = nd_get(mut vm,receiver,"_dir")
+    let value = if op == 4011 { a } else if val_is_nullish(dir) { SLOT_NULL } else { nfdir_sync(mut vm,dir,false) }
+    let done = op == 4011 || val_is_null(value) || vm.has_exception
+    if done && !val_is_nullish(dir) {
+        nd_hide(mut vm,receiver,"_dir",SLOT_NULL)
+        if nfdir_bool(mut vm,dir,"_list") { let _ = nfdir_sync(mut vm,dir,true) }
+    }
+    let out = nfdir_result(mut vm,if done && op == 4010 { SLOT_UNDEF } else { value },done)
+    nfs_settle(mut vm,out,false)
+}

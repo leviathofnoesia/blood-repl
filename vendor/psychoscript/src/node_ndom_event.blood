@@ -1,0 +1,141 @@
+namespace ps
+
+priv const NDOM_ERRORS: [str; 26] = ["","IndexSizeError","","HierarchyRequestError","WrongDocumentError","InvalidCharacterError","","NoModificationAllowedError","NotFoundError","NotSupportedError","InUseAttributeError","InvalidStateError","SyntaxError","InvalidModificationError","NamespaceError","InvalidAccessError","","TypeMismatchError","SecurityError","NetworkError","AbortError","URLMismatchError","QuotaExceededError","TimeoutError","InvalidNodeTypeError","DataCloneError"]
+
+priv fn ndom_codes(mut vm: Vm, c: Slot, proto: Slot) {
+    let names = ["","INDEX_SIZE_ERR","","HIERARCHY_REQUEST_ERR","WRONG_DOCUMENT_ERR","INVALID_CHARACTER_ERR","","NO_MODIFICATION_ALLOWED_ERR","NOT_FOUND_ERR","NOT_SUPPORTED_ERR","IN_USE_ATTRIBUTE_ERR","INVALID_STATE_ERR","SYNTAX_ERR","INVALID_MODIFICATION_ERR","NAMESPACE_ERR","INVALID_ACCESS_ERR","","TYPE_MISMATCH_ERR","SECURITY_ERR","NETWORK_ERR","ABORT_ERR","URLMISMATCH_ERR","QUOTA_EXCEEDED_ERR","TIMEOUT_ERR","INVALID_NODE_TYPE_ERR","DATA_CLONE_ERR"]
+    for i in 0u64..names.len() {
+        if names[i].len() > 0 { ndom_constant(mut vm,c,proto,names[i],i.to_f64()) }
+    }
+}
+
+priv fn ndom_exception(mut vm: Vm, env: Slot, op: u64, args: Vec<Slot>) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    let msg = bi_core_arg(args,0u64)
+    let opts = bi_core_arg(args,1u64)
+    let message = if val_is_undef(msg) { nd_str(mut vm,"") } else { msg }
+    let e = nd_global(mut vm,"Error")
+    let err = nd_new(mut vm,e,[message])
+    if vm.has_exception { return SLOT_UNDEF }
+    let c = nd_get(mut vm,env,NDOM_CTORS[op-3500u64])
+    let proto = nd_get(mut vm,c,"prototype")
+    ndom_link(mut vm,err,proto)
+    let name = "Error"
+    if op == 3501 {
+        name = "QuotaExceededError"
+        for key in ["quota","requested"] {
+            let v = ndom_prop(mut vm,opts,key)
+            nd_hide(mut vm,err,key,if val_is_nullish(v) { SLOT_NULL } else { v })
+        }
+    } else if val_is_obj(opts) {
+        let label = nd_get(mut vm,opts,"name")
+        if !val_is_nullish(label) { name = nd_text(mut vm,label) }
+        let key = str_intern(mut vm.strs,"cause")
+        if ops_has_key(vm,val_as_id(opts),key,false) {
+            let cause = nd_get(mut vm,opts,"cause")
+            nd_hide(mut vm,err,"cause",cause)
+        }
+    } else if !val_is_undef(opts) { name = nd_text(mut vm,opts) }
+    let code = 0u64
+    for i in 1u64..NDOM_ERRORS.len() {
+        if name.len() > 0 && NDOM_ERRORS[i] == name { code = i; break }
+    }
+    let label = nd_str(mut vm,name)
+    nd_hide(mut vm,err,"name",label)
+    nd_hide(mut vm,err,"code",val_num(code.to_f64()))
+    err
+}
+
+priv fn ndom_fields(op: u64) -> Vec<str> {
+    match op {
+        3503 => ["detail"],
+        3504 => ["data","origin","lastEventId","source","ports"],
+        3505 => ["wasClean","code","reason"],
+        3506 => ["message","filename","lineno","colno","error"],
+        _ => []
+    }
+}
+
+priv fn ndom_default(mut vm: Vm, key: str) -> Slot {
+    match key {
+        "detail" => SLOT_NULL, "source" => SLOT_NULL, "data" => SLOT_NULL,
+        "ports" => vm_args_array(mut vm,[],0u64),
+        "wasClean" => SLOT_FALSE,
+        "code" => val_num(0.0), "lineno" => val_num(0.0), "colno" => val_num(0.0),
+        "error" => SLOT_UNDEF,
+        _ => nd_str(mut vm,"")
+    }
+}
+
+priv fn ndom_event(mut vm: Vm, env: Slot, op: u64, args: Vec<Slot>) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    if args.len() == 0 && op == 3502 {
+        return ndom_error(mut vm,"TypeError","ERR_MISSING_ARGS","The \"type\" argument must be specified")
+    }
+    let opts = bi_core_arg(args,1u64)
+    if !val_is_nullish(opts) {
+        let need = nd_internal(mut vm,"need")
+        let key = nd_str(mut vm,"options")
+        let _ = nd_invoke(mut vm,need,"object",[opts,key])
+        if vm.has_exception { return SLOT_UNDEF }
+    }
+    let event = ndom_instance(mut vm,env,op)
+    let state = ndom_private(mut vm)
+    let text = nd_text(mut vm,bi_core_arg(args,0u64))
+    let kind = nd_str(mut vm,text)
+    nd_set(mut vm,state,"type",kind)
+    nd_set(mut vm,state,"target",SLOT_NULL)
+    for key in ["bubbles","cancelable","composed"] {
+        let flag = ndom_flag(mut vm,opts,key)
+        nd_set(mut vm,state,key,val_bool(flag))
+    }
+    for key in ["prevented","stop","cancelBubble","active","passive"] { nd_set(mut vm,state,key,SLOT_FALSE) }
+    let now = nd_internal(mut vm,"now")
+    let time = nd_call(mut vm,now,SLOT_UNDEF,[])
+    let start = nd_internal(mut vm,"started")
+    if val_is_num(time) && val_is_num(start) {
+        nd_set(mut vm,state,"timeStamp",val_num(val_as_num(time)-val_as_num(start)))
+    }
+    for key in ndom_fields(op) {
+        let v = ndom_prop(mut vm,opts,key)
+        if val_is_nullish(v) { v = ndom_default(mut vm,key) }
+        nd_set(mut vm,state,key,v)
+    }
+    ndom_store(mut vm,env,event,state)
+    event
+}
+
+priv fn ndom_event_call(mut vm: Vm, ctx: Slot, op: u64, receiver: Slot, args: Vec<Slot>) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    let env = if op == 3520 { nd_get(mut vm,ctx,"env") } else { ctx }
+    let state = ndom_slot(mut vm,env,receiver)
+    if !val_is_obj(state) { vm_throw_type(mut vm,"Invalid event receiver"); return SLOT_UNDEF }
+    let active = ndom_flag(mut vm,state,"active")
+    if op == 3520 {
+        let field = nd_get(mut vm,ctx,"field")
+        let key = nd_text(mut vm,field)
+        if key == "isTrusted" { return SLOT_FALSE }
+        if key == "eventPhase" { return val_num(if active { 2.0 } else { 0.0 }) }
+        if key == "currentTarget" && !active { return SLOT_NULL }
+        if key == "currentTarget" || key == "srcElement" { return nd_get(mut vm,state,"target") }
+        if key == "defaultPrevented" || key == "returnValue" {
+            let prevented = ndom_flag(mut vm,state,"cancelable") && ndom_flag(mut vm,state,"prevented")
+            return val_bool(if key == "returnValue" { !prevented } else { prevented })
+        }
+        return nd_get(mut vm,state,key)
+    }
+    if op == 3522 {
+        let target = nd_get(mut vm,state,"target")
+        return vm_args_array(mut vm,[target],if active { 0u64 } else { 1u64 })
+    }
+    if op == 3524 || op == 3521 && ops_truthy(vm,bi_core_arg(args,0u64)) { nd_set(mut vm,state,"cancelBubble",SLOT_TRUE) }
+    if op == 3523 && !ndom_flag(mut vm,state,"passive") { nd_set(mut vm,state,"prevented",SLOT_TRUE) }
+    if op == 3525 { nd_set(mut vm,state,"stop",SLOT_TRUE) }
+    if op == 3526 && !active {
+        let text = nd_text(mut vm,bi_core_arg(args,0u64))
+        let kind = nd_str(mut vm,text)
+        nd_set(mut vm,state,"type",kind)
+        let bubbles = val_bool(ops_truthy(vm,bi_core_arg(args,1u64)))
+        let cancelable = val_bool(ops_truthy(vm,bi_core_arg(args,2u64)))
+        nd_set(mut vm,state,"bubbles",bubbles)
+        nd_set(mut vm,state,"cancelable",cancelable)
+    }
+    SLOT_UNDEF
+}

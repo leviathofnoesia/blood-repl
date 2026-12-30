@@ -1,0 +1,132 @@
+namespace ps
+
+// ICU number skeletons use explicit precision to match the JavaScript defaults.
+priv fn nintl_digits(mut vm: Vm, value: Slot, fallback: u64, min: u64, max: u64) -> u64 needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    if val_is_nullish(value) { return fallback }
+    let n = ops_to_number(mut vm,value) ?? std.f64.NAN
+    if !std.f64.is_finite(n) || n.trunc() != n || n < min.to_f64() || n > max.to_f64() {
+        vm_throw_range(mut vm,"Invalid digit count")
+        return min
+    }
+    n.to_u64()
+}
+priv fn nintl_unit(s: str) -> str {
+    if s == "meter" || s == "kilometer" || s == "mile" || s == "centimeter" { return "length" }
+    if s == "byte" || s == "kilobyte" || s == "megabyte" { return "digital" }
+    if s == "liter" { return "volume" }
+    if s == "second" || s == "minute" || s == "hour" || s == "day" { return "duration" }
+    if s == "gram" || s == "kilogram" { return "mass" }
+    if s == "celsius" || s == "fahrenheit" { return "temperature" }
+    ""
+}
+priv fn nintl_skeleton(mut vm: Vm, o: Slot) -> str needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    let style = nintl_option(mut vm,o,"style","decimal")
+    let sk = "rounding-mode-half-up"
+    if style == "currency" {
+        let code = nintl_upper(nmime_field(mut vm,o,"currency"))
+        if code.len() != 3 || !bi_web_is_alpha(code.byte(0u64)) || !bi_web_is_alpha(code.byte(1u64)) || !bi_web_is_alpha(code.byte(2u64)) {
+            vm_throw_type(mut vm,"Expected a currency code")
+            return ""
+        }
+        sk.push(" currency/$code")
+        let mode = nmime_field(mut vm,o,"currencyDisplay")
+        if mode == "code" { sk.push(" unit-width-iso-code") }
+        if mode == "name" { sk.push(" unit-width-full-name") }
+        if mode == "narrowSymbol" { sk.push(" unit-width-narrow") }
+        if nmime_field(mut vm,o,"currencySign") == "accounting" { sk.push(" sign-accounting") }
+    } else if style == "percent" { sk.push(" percent scale/100") }
+    else if style == "unit" {
+        let unit = nmime_field(mut vm,o,"unit")
+        let kind = nintl_unit(unit)
+        if kind == "" { vm_throw_range(mut vm,"Unsupported unit"); return "" }
+        sk.push(" measure-unit/$kind-$unit")
+        let mode = nmime_field(mut vm,o,"unitDisplay")
+        if mode == "long" { sk.push(" unit-width-full-name") }
+        if mode == "narrow" { sk.push(" unit-width-narrow") }
+    } else if style != "decimal" { vm_throw_range(mut vm,"Unknown number style"); return "" }
+    let notation = nmime_field(mut vm,o,"notation")
+    if notation == "compact" {
+        if nmime_field(mut vm,o,"compactDisplay") == "long" { sk.push(" compact-long") }
+        else { sk.push(" compact-short") }
+    }
+    if notation == "scientific" || notation == "engineering" { sk.push(" $notation") }
+    let group = nd_get(mut vm,o,"useGrouping")
+    if group.raw == SLOT_FALSE.raw { sk.push(" group-off") }
+    let integer = nd_get(mut vm,o,"minimumIntegerDigits")
+    if !val_is_undef(integer) {
+        sk.push(" integer-width/+")
+        let n = nintl_digits(mut vm,integer,1u64,1u64,21u64)
+        for _i in 0u64..n { sk.push("0") }
+    }
+    let sign = nmime_field(mut vm,o,"signDisplay")
+    if sign == "always" { sk.push(" sign-always") }
+    if sign == "never" { sk.push(" sign-never") }
+    if sign == "exceptZero" { sk.push(" sign-except-zero") }
+    let smin = nd_get(mut vm,o,"minimumSignificantDigits")
+    let smax = nd_get(mut vm,o,"maximumSignificantDigits")
+    let fmin = nd_get(mut vm,o,"minimumFractionDigits")
+    let fmax = nd_get(mut vm,o,"maximumFractionDigits")
+    if !val_is_undef(smin) || !val_is_undef(smax) {
+        let lo = nintl_digits(mut vm,smin,1u64,1u64,21u64)
+        let hi = nintl_digits(mut vm,smax,21u64,lo,21u64)
+        sk.push(" ")
+        for _i in 0u64..lo { sk.push("@") }
+        for _i in lo..hi { sk.push("#") }
+    } else if !val_is_undef(fmin) || !val_is_undef(fmax) || (style != "currency" && notation != "compact") {
+        let lo = nintl_digits(mut vm,fmin,0u64,0u64,100u64)
+        let digits = if style == "percent" { 0u64 } else if style == "currency" { 2u64 } else { 3u64 }
+        let hi = nintl_digits(mut vm,fmax,if digits > lo { digits } else { lo },lo,100u64)
+        if hi == 0 { sk.push(" precision-integer") }
+        else {
+            sk.push(" .")
+            for _i in 0u64..lo { sk.push("0") }
+            for _i in lo..hi { sk.push("#") }
+        }
+    }
+    sk
+}
+priv fn nintl_part(mut vm: Vm, parts: Slot, kind: str, value: Slot) {
+    let p = nd_obj(mut vm)
+    nmime_put(mut vm,p,"type",kind)
+    nd_set(mut vm,p,"value",value)
+    bi_core_array_push(mut vm,val_as_id(parts),p)
+}
+priv fn nintl_number(mut vm: Vm, obj: Slot, locale: Slot, v: Slot, split: bool) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    let sk = nd_get(mut vm,obj,"_skeleton")
+    let negzero = val_is_num(v) && val_is_neg_zero(val_as_num(v))
+    let text = if negzero { nd_str(mut vm,"-0") } else { nintl_string(mut vm,v) }
+    if !split { return nintl_icu(mut vm,"number",locale,[sk,text]) }
+    let fields = nintl_icu(mut vm,"parts",locale,[sk,text])
+    if vm.has_exception || !val_is_obj(fields) { return SLOT_UNDEF }
+    let array = val_as_id(fields)
+    let s = bi_core_array_get(vm,array,0u64)
+    if !val_is_str(s) { return SLOT_UNDEF }
+    let len = str_len_utf16(vm.strs,val_as_id(s))
+    let num = nd_text(mut vm,text)
+    let sign = if negzero || num.starts_with("-") { "minusSign" } else { "plusSign" }
+    let names = ["integer","fraction","decimal","exponentSeparator","exponentMinusSign","exponentInteger","group","currency","percentSign","permilleSign",sign,"unit","compact","literal"]
+    let tags = Vec.filled<u64>(len,13u64)
+    let n = bi_core_array_len(vm,array)
+    let i = 1u64
+    while i+2u64 < n {
+        let field = val_as_num(bi_core_array_get(vm,array,i))
+        let start = val_as_num(bi_core_array_get(vm,array,i+1u64))
+        let end = val_as_num(bi_core_array_get(vm,array,i+2u64))
+        if field >= 0.0 && field < 13.0 && start >= 0.0 && end <= len.to_f64() {
+            for j in start.to_u64()..end.to_u64() {
+                if tags[j] == 13 { tags[j] = field.to_u64() }
+            }
+        }
+        i += 3u64
+    }
+    let parts = nintl_array(mut vm)
+    let at = 0u64
+    while at < len {
+        let next = at+1u64
+        while next < len && tags[next] == tags[at] { next += 1u64 }
+        let value = val_str(str_slice_utf16(mut vm.strs,val_as_id(s),at,next))
+        nintl_part(mut vm,parts,names[tags[at]],value)
+        at = next
+    }
+    parts
+}

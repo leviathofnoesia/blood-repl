@@ -1,0 +1,175 @@
+namespace ps
+
+priv fn nc_compose(mut vm: Vm, args: Vec<Slot>) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    if args.len() == 0 { return nc_missing(mut vm) }
+    if args.len() == 1 { return nc_duplexify(mut vm,args[0u64],"body",0u64) }
+    let stages: Vec<Slot> = []
+    let last = args.len() - 1u64
+    for i in 0u64..args.len() {
+        if !vm_budget_point(mut vm,i) || vm.has_exception { return SLOT_UNDEF }
+        let s = args[i]
+        if (i == 0 || i == last) && ops_is_callable(vm,s) { s = nc_duplexify(mut vm,s,"body",0u64) }
+        let node = ns_node(mut vm,s)
+        let pair = nc_pair(mut vm,s)
+        let web_r = ns_web(mut vm,s,true)
+        let web_w = ns_web(mut vm,s,false)
+        if node || pair || web_r || web_w {
+            if i < last && !pair && !web_r {
+                let readable = ns_inspect(mut vm,4211u64,s,SLOT_UNDEF)
+                if !ops_truthy(vm,readable) {
+                    let why = nd_str(mut vm,"must be readable")
+                    return ns_bad(mut vm,"badValue","streams[$i]",[args[i],why])
+                }
+            }
+            if i > 0 && !pair && !web_w {
+                let writable = ns_inspect(mut vm,4212u64,s,SLOT_UNDEF)
+                if !ops_truthy(vm,writable) {
+                    let why = nd_str(mut vm,"must be writable")
+                    return ns_bad(mut vm,"badValue","streams[$i]",[args[i],why])
+                }
+            }
+        }
+        stages.push(s)
+    }
+    for i in 0u64..stages.len() {
+        let s = stages[i]
+        if ns_node(mut vm,s) { continue }
+        let pair = nc_pair(mut vm,s)
+        let name = if pair { "Duplex" } else if ns_web(mut vm,s,true) { "Readable" } else { "Writable" }
+        let ctor = nc_class(mut vm,name)
+        let opts = nc_option(mut vm,"objectMode",true)
+        stages[i] = if pair { nd_invoke(mut vm,ctor,"fromWeb",[s]) } else { nd_invoke(mut vm,ctor,"fromWeb",[s,opts]) }
+        if vm.has_exception { return SLOT_UNDEF }
+    }
+    let ctx = nc_option(mut vm,"compose",true)
+    let callback = ns_bind(mut vm,ctx,5540u64)
+    let head = stages[0u64]
+    let tail = nc_run(mut vm,stages,callback,SLOT_UNDEF,SLOT_UNDEF)
+    if vm.has_exception || vm.has_fatal { return SLOT_UNDEF }
+    nc_join(mut vm,ctx,tail,head,true)
+}
+
+priv fn nc_set_fn(mut vm: Vm, obj: Slot, key: str, ctx: Slot, op: u64, arity: u8) {
+    let f = nd_closure(mut vm,key,op,arity,ctx)
+    nd_set(mut vm,obj,key,f)
+}
+
+priv fn nc_join(mut vm: Vm, ctx: Slot, read: Slot, w: Slot, compose: bool) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    let r = read
+    if !compose && ops_truthy(vm,r) && !ns_method(mut vm,r,"read") {
+        let ctor = nc_class(mut vm,"Readable")
+        r = nd_invoke(mut vm,ctor,"wrap",[r])
+    }
+    let readable = ns_read_node(mut vm,r)
+    let writable = ns_write_node(mut vm,w)
+    if compose {
+        writable = writable && ns_inspect(mut vm,4212u64,w,SLOT_UNDEF).raw != SLOT_FALSE.raw
+    } else {
+        let can_read = ns_inspect(mut vm,4211u64,r,SLOT_UNDEF)
+        let can_write = ns_inspect(mut vm,4212u64,w,SLOT_UNDEF)
+        readable = ops_truthy(vm,can_read)
+        writable = ops_truthy(vm,can_write)
+    }
+    let opts = nc_option(mut vm,"readable",readable)
+    nd_set(mut vm,opts,"writable",val_bool(writable))
+    let rm = ns_bool(mut vm,r,"readableObjectMode")
+    let wm = ns_bool(mut vm,w,"writableObjectMode")
+    nd_set(mut vm,opts,"readableObjectMode",val_bool(rm))
+    nd_set(mut vm,opts,"writableObjectMode",val_bool(wm))
+    let duplex = nc_class(mut vm,"Duplex")
+    let d = nd_new(mut vm,duplex,[opts])
+    nd_set(mut vm,ctx,"duplex",d)
+    nd_set(mut vm,ctx,"r",r)
+    nd_set(mut vm,ctx,"w",w)
+    nd_set(mut vm,ctx,"empty",val_bool(!readable && !writable))
+    let state = nd_load(mut vm,"internal/stream_state")
+    if writable {
+        if !compose {
+            let done = ns_bind(mut vm,ctx,5541u64)
+            let _ = nd_invoke(mut vm,state,"eos",[w,done])
+        }
+        nc_set_fn(mut vm,d,"_write",ctx,5543u64,3u8)
+        nc_set_fn(mut vm,d,"_final",ctx,5544u64,1u8)
+        let drain = ns_bind(mut vm,ctx,5545u64)
+        let finish = ns_bind(mut vm,ctx,5546u64)
+        nc_watch(mut vm,w,"on","drain",drain)
+        if compose { let _ = nd_invoke(mut vm,state,"eos",[r,finish]) }
+        else { nc_watch(mut vm,w,"on","finish",finish) }
+    }
+    if readable {
+        if !compose {
+            let done = ns_bind(mut vm,ctx,5542u64)
+            let _ = nd_invoke(mut vm,state,"eos",[r,done])
+        }
+        let ready = ns_bind(mut vm,ctx,5547u64)
+        let end = ns_bind(mut vm,ctx,5548u64)
+        nc_watch(mut vm,r,"on","readable",ready)
+        nc_watch(mut vm,r,"on","end",end)
+        nc_set_fn(mut vm,d,"_read",ctx,5549u64,0u8)
+    }
+    nc_set_fn(mut vm,d,"_destroy",ctx,5550u64,2u8)
+    d
+}
+
+priv fn nc_join_event(mut vm: Vm, ctx: Slot, op: u64, a: Slot, b: Slot, c: Slot) needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    let d = nd_get(mut vm,ctx,"duplex")
+    let r = nd_get(mut vm,ctx,"r")
+    let w = nd_get(mut vm,ctx,"w")
+    if op <= 5542 {
+        if op != 5540 && ops_truthy(vm,a) { nc_destroy(mut vm,r,a) }
+        let cb = nd_get(mut vm,ctx,"onclose")
+        nd_set(mut vm,ctx,"onclose",SLOT_NULL)
+        if ops_is_callable(vm,cb) { let _ = nd_call(mut vm,cb,SLOT_UNDEF,[a]) }
+        else if ops_truthy(vm,a) { let _ = nd_invoke(mut vm,d,"destroy",[a]) }
+        else if op == 5540 && ns_bool(mut vm,ctx,"empty") { let _ = nd_invoke(mut vm,d,"destroy",[]) }
+    } else if op == 5543 {
+        let ready = nd_invoke(mut vm,w,"write",[a,b])
+        if ops_truthy(vm,ready) { let _ = nd_call(mut vm,c,SLOT_UNDEF,[]) }
+        else { nd_set(mut vm,ctx,"ondrain",c) }
+    } else if op == 5544 {
+        let _ = nd_invoke(mut vm,w,"end",[])
+        nd_set(mut vm,ctx,"onfinish",a)
+    } else if op <= 5547 {
+        let key = if op == 5545 { "ondrain" } else if op == 5546 { "onfinish" } else { "onreadable" }
+        let cb = nd_get(mut vm,ctx,key)
+        if ops_is_callable(vm,cb) {
+            nd_set(mut vm,ctx,key,SLOT_NULL)
+            let _ = nd_call(mut vm,cb,SLOT_UNDEF,[])
+        }
+    } else if op == 5548 {
+        let _ = nd_invoke(mut vm,d,"push",[SLOT_NULL])
+    } else if op == 5549 {
+        let mark = vm.stack.len()
+        let i = 0u64
+        while vm_budget_point(mut vm,i) {
+            let chunk = nd_invoke(mut vm,r,"read",[])
+            if vm.has_exception || vm.has_fatal { return }
+            if chunk.raw == SLOT_NULL.raw {
+                let read = nd_get(mut vm,d,"_read")
+                nd_set(mut vm,ctx,"onreadable",read)
+                return
+            }
+            let ok = nd_invoke(mut vm,d,"push",[chunk])
+            if !ops_truthy(vm,ok) { return }
+            vm.stack.truncate(mark)
+            i += 1u64
+        }
+    } else {
+        let err = a
+        let closed = nd_get(mut vm,ctx,"onclose").raw == SLOT_NULL.raw
+        if !ops_truthy(vm,err) && !closed { err = ns_abort(mut vm,SLOT_UNDEF) }
+        for key in ["onreadable","ondrain","onfinish"] { nd_set(mut vm,ctx,key,SLOT_NULL) }
+        let compose = ns_bool(mut vm,ctx,"compose")
+        if compose && ns_node(mut vm,r) { nc_destroy(mut vm,r,err) }
+        if closed { let _ = nd_call(mut vm,b,SLOT_UNDEF,[err]); return }
+        nd_set(mut vm,ctx,"onclose",b)
+        if !compose {
+            nc_destroy(mut vm,w,err)
+            nc_destroy(mut vm,r,err)
+            if !ops_truthy(vm,r) && !ops_truthy(vm,w) && ns_bool(mut vm,ctx,"onclose") {
+                nd_set(mut vm,ctx,"onclose",SLOT_NULL)
+                let _ = nd_call(mut vm,b,SLOT_UNDEF,[err])
+            }
+        }
+    }
+}

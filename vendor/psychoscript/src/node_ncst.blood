@@ -1,0 +1,243 @@
+namespace ps
+
+// The public module takes a snapshot of these groups. Keep fs, os and zlib on the shared tables.
+priv fn ncst_tables(mut vm: Vm, name: str) -> Slot
+    needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    let out = nd_obj(mut vm)
+    if name == "constants" {
+        let groups = nd_load(mut vm, "internal/constants")
+        if vm.has_exception || vm.has_fatal { return SLOT_UNDEF }
+        for key in ["dlopen", "errno", "priority", "signals", "fs", "crypto"] {
+            let fields = nd_get(mut vm, groups, key)
+            if vm.has_exception || vm.has_fatal || !ops_object_spread(mut vm, out, fields) { return SLOT_UNDEF }
+        }
+        return out
+    }
+    nd_set(mut vm, out, "UV_UDP_REUSEADDR", val_num(4.0))
+    let dlopen = nd_obj(mut vm)
+    nd_set(mut vm, out, "dlopen", dlopen)
+    let errno = nd_obj(mut vm)
+    ncst_errno(mut vm, errno)
+    nd_set(mut vm, out, "errno", errno)
+    let signals = nd_obj(mut vm)
+    ncst_signals(mut vm, signals)
+    nd_set(mut vm, out, "signals", signals)
+    let priority = nd_obj(mut vm)
+    ncst_priority(mut vm, priority)
+    nd_set(mut vm, out, "priority", priority)
+    let fs = nd_obj(mut vm)
+    ncst_fs(mut vm, fs)
+    nd_set(mut vm, out, "fs", fs)
+    let crypto = nd_obj(mut vm)
+    ncst_crypto(mut vm, crypto)
+    nd_set(mut vm, out, "crypto", crypto)
+    let zlib = nd_obj(mut vm)
+    ncst_zlib(mut vm, zlib)
+    nd_set(mut vm, out, "zlib", zlib)
+    out
+}
+
+priv fn ncst_errno(mut vm: Vm, out: Slot) {
+    for entry in [
+        ("E2BIG", 7.0f64), ("EACCES", 13.0f64), ("EADDRINUSE", 100.0f64), ("EADDRNOTAVAIL", 101.0f64),
+        ("EAFNOSUPPORT", 102.0f64), ("EAGAIN", 11.0f64), ("EALREADY", 103.0f64), ("EBADF", 9.0f64), ("EBADMSG", 104.0f64),
+        ("EBUSY", 16.0f64), ("ECANCELED", 105.0f64), ("ECHILD", 10.0f64), ("ECONNABORTED", 106.0f64),
+        ("ECONNREFUSED", 107.0f64), ("ECONNRESET", 108.0f64), ("EDEADLK", 36.0f64), ("EDESTADDRREQ", 109.0f64),
+        ("EDOM", 33.0f64), ("EEXIST", 17.0f64), ("EFAULT", 14.0f64), ("EFBIG", 27.0f64), ("EHOSTUNREACH", 110.0f64),
+        ("EIDRM", 111.0f64), ("EILSEQ", 42.0f64), ("EINPROGRESS", 112.0f64), ("EINTR", 4.0f64), ("EINVAL", 22.0f64),
+        ("EIO", 5.0f64), ("EISCONN", 113.0f64), ("EISDIR", 21.0f64), ("ELOOP", 114.0f64), ("EMFILE", 24.0f64),
+        ("EMLINK", 31.0f64), ("EMSGSIZE", 115.0f64), ("ENAMETOOLONG", 38.0f64), ("ENETDOWN", 116.0f64),
+        ("ENETRESET", 117.0f64), ("ENETUNREACH", 118.0f64), ("ENFILE", 23.0f64), ("ENOBUFS", 119.0f64),
+        ("ENODATA", 120.0f64), ("ENODEV", 19.0f64), ("ENOENT", 2.0f64), ("ENOEXEC", 8.0f64), ("ENOLCK", 39.0f64),
+        ("ENOLINK", 121.0f64), ("ENOMEM", 12.0f64), ("ENOMSG", 122.0f64), ("ENOPROTOOPT", 123.0f64), ("ENOSPC", 28.0f64),
+        ("ENOSR", 124.0f64), ("ENOSTR", 125.0f64), ("ENOSYS", 40.0f64), ("ENOTCONN", 126.0f64), ("ENOTDIR", 20.0f64),
+        ("ENOTEMPTY", 41.0f64), ("ENOTSOCK", 128.0f64), ("ENOTSUP", 129.0f64), ("ENOTTY", 25.0f64), ("ENXIO", 6.0f64),
+        ("EOPNOTSUPP", 130.0f64), ("EOVERFLOW", 132.0f64), ("EPERM", 1.0f64), ("EPIPE", 32.0f64), ("EPROTO", 134.0f64),
+        ("EPROTONOSUPPORT", 135.0f64), ("EPROTOTYPE", 136.0f64), ("ERANGE", 34.0f64), ("EROFS", 30.0f64),
+        ("ESPIPE", 29.0f64), ("ESRCH", 3.0f64), ("ETIME", 137.0f64), ("ETIMEDOUT", 138.0f64), ("ETXTBSY", 139.0f64),
+        ("EWOULDBLOCK", 140.0f64), ("EXDEV", 18.0f64), ("WSAEINTR", 10004.0f64), ("WSAEBADF", 10009.0f64),
+        ("WSAEACCES", 10013.0f64), ("WSAEFAULT", 10014.0f64), ("WSAEINVAL", 10022.0f64), ("WSAEMFILE", 10024.0f64),
+        ("WSAEWOULDBLOCK", 10035.0f64), ("WSAEINPROGRESS", 10036.0f64), ("WSAEALREADY", 10037.0f64),
+        ("WSAENOTSOCK", 10038.0f64), ("WSAEDESTADDRREQ", 10039.0f64), ("WSAEMSGSIZE", 10040.0f64),
+        ("WSAEPROTOTYPE", 10041.0f64), ("WSAENOPROTOOPT", 10042.0f64), ("WSAEPROTONOSUPPORT", 10043.0f64),
+        ("WSAESOCKTNOSUPPORT", 10044.0f64), ("WSAEOPNOTSUPP", 10045.0f64), ("WSAEPFNOSUPPORT", 10046.0f64),
+        ("WSAEAFNOSUPPORT", 10047.0f64), ("WSAEADDRINUSE", 10048.0f64), ("WSAEADDRNOTAVAIL", 10049.0f64),
+        ("WSAENETDOWN", 10050.0f64), ("WSAENETUNREACH", 10051.0f64), ("WSAENETRESET", 10052.0f64),
+        ("WSAECONNABORTED", 10053.0f64), ("WSAECONNRESET", 10054.0f64), ("WSAENOBUFS", 10055.0f64),
+        ("WSAEISCONN", 10056.0f64), ("WSAENOTCONN", 10057.0f64), ("WSAESHUTDOWN", 10058.0f64),
+        ("WSAETOOMANYREFS", 10059.0f64), ("WSAETIMEDOUT", 10060.0f64), ("WSAECONNREFUSED", 10061.0f64),
+        ("WSAELOOP", 10062.0f64), ("WSAENAMETOOLONG", 10063.0f64), ("WSAEHOSTDOWN", 10064.0f64),
+        ("WSAEHOSTUNREACH", 10065.0f64), ("WSAENOTEMPTY", 10066.0f64), ("WSAEPROCLIM", 10067.0f64),
+        ("WSAEUSERS", 10068.0f64), ("WSAEDQUOT", 10069.0f64), ("WSAESTALE", 10070.0f64), ("WSAEREMOTE", 10071.0f64),
+        ("WSASYSNOTREADY", 10091.0f64), ("WSAVERNOTSUPPORTED", 10092.0f64), ("WSANOTINITIALISED", 10093.0f64),
+        ("WSAEDISCON", 10101.0f64), ("WSAENOMORE", 10102.0f64), ("WSAECANCELLED", 10103.0f64),
+        ("WSAEINVALIDPROCTABLE", 10104.0f64), ("WSAEINVALIDPROVIDER", 10105.0f64),
+        ("WSAEPROVIDERFAILEDINIT", 10106.0f64), ("WSASYSCALLFAILURE", 10107.0f64),
+        ("WSASERVICE_NOT_FOUND", 10108.0f64), ("WSATYPE_NOT_FOUND", 10109.0f64), ("WSA_E_NO_MORE", 10110.0f64),
+        ("WSA_E_CANCELLED", 10111.0f64), ("WSAEREFUSED", 10112.0f64)
+    ] {
+        nd_set(mut vm, out, entry.0, val_num(entry.1))
+    }
+}
+
+priv fn ncst_signals(mut vm: Vm, out: Slot) {
+    for entry in [
+        ("SIGHUP", 1.0f64), ("SIGINT", 2.0f64), ("SIGQUIT", 3.0f64), ("SIGILL", 4.0f64), ("SIGABRT", 22.0f64),
+        ("SIGFPE", 8.0f64), ("SIGKILL", 9.0f64), ("SIGSEGV", 11.0f64), ("SIGTERM", 15.0f64), ("SIGBREAK", 21.0f64),
+        ("SIGWINCH", 28.0f64)
+    ] {
+        nd_set(mut vm, out, entry.0, val_num(entry.1))
+    }
+}
+
+priv fn ncst_priority(mut vm: Vm, out: Slot) {
+    for entry in [
+        ("PRIORITY_LOW", 19.0f64), ("PRIORITY_BELOW_NORMAL", 10.0f64), ("PRIORITY_NORMAL", 0.0f64),
+        ("PRIORITY_ABOVE_NORMAL", -7.0f64), ("PRIORITY_HIGH", -14.0f64), ("PRIORITY_HIGHEST", -20.0f64)
+    ] {
+        nd_set(mut vm, out, entry.0, val_num(entry.1))
+    }
+}
+
+priv fn ncst_fs(mut vm: Vm, out: Slot) {
+    for entry in [
+        ("UV_FS_SYMLINK_DIR", 1.0f64), ("UV_FS_SYMLINK_JUNCTION", 2.0f64), ("O_RDONLY", 0.0f64), ("O_WRONLY", 1.0f64),
+        ("O_RDWR", 2.0f64), ("UV_DIRENT_UNKNOWN", 0.0f64), ("UV_DIRENT_FILE", 1.0f64), ("UV_DIRENT_DIR", 2.0f64),
+        ("UV_DIRENT_LINK", 3.0f64), ("UV_DIRENT_FIFO", 4.0f64), ("UV_DIRENT_SOCKET", 5.0f64),
+        ("UV_DIRENT_CHAR", 6.0f64), ("UV_DIRENT_BLOCK", 7.0f64), ("S_IFMT", 61440.0f64), ("S_IFREG", 32768.0f64),
+        ("S_IFDIR", 16384.0f64), ("S_IFCHR", 8192.0f64), ("S_IFIFO", 4096.0f64), ("S_IFLNK", 40960.0f64),
+        ("O_CREAT", 256.0f64), ("O_EXCL", 1024.0f64), ("UV_FS_O_FILEMAP", 536870912.0f64),
+        ("UV_FS_O_TEMPORARY", 64.0f64), ("UV_FS_O_SHORT_LIVED", 4096.0f64), ("UV_FS_O_SEQUENTIAL", 32.0f64),
+        ("UV_FS_O_RANDOM", 16.0f64), ("O_TRUNC", 512.0f64), ("O_APPEND", 8.0f64), ("O_SYNC", 134217728.0f64),
+        ("O_DSYNC", 67108864.0f64), ("O_DIRECT", 33554432.0f64), ("S_IRUSR", 256.0f64), ("S_IWUSR", 128.0f64),
+        ("F_OK", 0.0f64), ("R_OK", 4.0f64), ("W_OK", 2.0f64), ("X_OK", 1.0f64), ("UV_FS_COPYFILE_EXCL", 1.0f64),
+        ("COPYFILE_EXCL", 1.0f64), ("UV_FS_COPYFILE_FICLONE", 2.0f64), ("COPYFILE_FICLONE", 2.0f64),
+        ("UV_FS_COPYFILE_FICLONE_FORCE", 4.0f64), ("COPYFILE_FICLONE_FORCE", 4.0f64)
+    ] {
+        nd_set(mut vm, out, entry.0, val_num(entry.1))
+    }
+}
+
+priv fn ncst_crypto(mut vm: Vm, out: Slot) {
+    let ciphers = nd_str(mut vm, "TLS_AES_256_GCM_SHA384:TLS_CHACHA20_POLY1305_SHA256:TLS_AES_128_GCM_SHA256:ECDHE-RSA-AES128-GCM-SHA256:ECDHE-ECDSA-AES128-GCM-SHA256:ECDHE-RSA-AES256-GCM-SHA384:ECDHE-ECDSA-AES256-GCM-SHA384:DHE-RSA-AES128-GCM-SHA256:ECDHE-RSA-AES128-SHA256:DHE-RSA-AES128-SHA256:ECDHE-RSA-AES256-SHA384:DHE-RSA-AES256-SHA384:ECDHE-RSA-AES256-SHA256:DHE-RSA-AES256-SHA256:HIGH:!aNULL:!eNULL:!EXPORT:!DES:!RC4:!MD5:!PSK:!SRP:!CAMELLIA")
+    for entry in [
+        ("OPENSSL_VERSION_NUMBER", 810549392.0f64), ("SSL_OP_ALL", 2147485776.0f64),
+        ("SSL_OP_ALLOW_NO_DHE_KEX", 1024.0f64), ("SSL_OP_ALLOW_UNSAFE_LEGACY_RENEGOTIATION", 262144.0f64),
+        ("SSL_OP_CIPHER_SERVER_PREFERENCE", 4194304.0f64), ("SSL_OP_CISCO_ANYCONNECT", 32768.0f64),
+        ("SSL_OP_COOKIE_EXCHANGE", 8192.0f64), ("SSL_OP_CRYPTOPRO_TLSEXT_BUG", 2147483648.0f64),
+        ("SSL_OP_DONT_INSERT_EMPTY_FRAGMENTS", 2048.0f64), ("SSL_OP_LEGACY_SERVER_CONNECT", 4.0f64),
+        ("SSL_OP_NO_COMPRESSION", 131072.0f64), ("SSL_OP_NO_ENCRYPT_THEN_MAC", 524288.0f64),
+        ("SSL_OP_NO_QUERY_MTU", 4096.0f64), ("SSL_OP_NO_RENEGOTIATION", 1073741824.0f64),
+        ("SSL_OP_NO_SESSION_RESUMPTION_ON_RENEGOTIATION", 65536.0f64), ("SSL_OP_NO_SSLv2", 0.0f64),
+        ("SSL_OP_NO_SSLv3", 33554432.0f64), ("SSL_OP_NO_TICKET", 16384.0f64), ("SSL_OP_NO_TLSv1", 67108864.0f64),
+        ("SSL_OP_NO_TLSv1_1", 268435456.0f64), ("SSL_OP_NO_TLSv1_2", 134217728.0f64),
+        ("SSL_OP_NO_TLSv1_3", 536870912.0f64), ("SSL_OP_PRIORITIZE_CHACHA", 2097152.0f64),
+        ("SSL_OP_TLS_ROLLBACK_BUG", 8388608.0f64), ("ENGINE_METHOD_RSA", 1.0f64), ("ENGINE_METHOD_DSA", 2.0f64),
+        ("ENGINE_METHOD_DH", 4.0f64), ("ENGINE_METHOD_RAND", 8.0f64), ("ENGINE_METHOD_EC", 2048.0f64),
+        ("ENGINE_METHOD_CIPHERS", 64.0f64), ("ENGINE_METHOD_DIGESTS", 128.0f64),
+        ("ENGINE_METHOD_PKEY_METHS", 512.0f64), ("ENGINE_METHOD_PKEY_ASN1_METHS", 1024.0f64),
+        ("ENGINE_METHOD_ALL", 65535.0f64), ("ENGINE_METHOD_NONE", 0.0f64), ("DH_CHECK_P_NOT_SAFE_PRIME", 2.0f64),
+        ("DH_CHECK_P_NOT_PRIME", 1.0f64), ("DH_UNABLE_TO_CHECK_GENERATOR", 4.0f64),
+        ("DH_NOT_SUITABLE_GENERATOR", 8.0f64), ("RSA_PKCS1_PADDING", 1.0f64), ("RSA_SSLV23_PADDING", 2.0f64),
+        ("RSA_NO_PADDING", 3.0f64), ("RSA_PKCS1_OAEP_PADDING", 4.0f64), ("RSA_X931_PADDING", 5.0f64),
+        ("RSA_PKCS1_PSS_PADDING", 6.0f64), ("RSA_PSS_SALTLEN_DIGEST", -1.0f64),
+        ("RSA_PSS_SALTLEN_MAX_SIGN", -2.0f64), ("RSA_PSS_SALTLEN_AUTO", -2.0f64)
+    ] {
+        nd_set(mut vm, out, entry.0, val_num(entry.1))
+    }
+    nd_set(mut vm, out, "defaultCoreCipherList", ciphers)
+    for entry in [
+        ("TLS1_VERSION", 769.0f64), ("TLS1_1_VERSION", 770.0f64), ("TLS1_2_VERSION", 771.0f64),
+        ("TLS1_3_VERSION", 772.0f64), ("POINT_CONVERSION_COMPRESSED", 2.0f64),
+        ("POINT_CONVERSION_UNCOMPRESSED", 4.0f64), ("POINT_CONVERSION_HYBRID", 6.0f64)
+    ] {
+        nd_set(mut vm, out, entry.0, val_num(entry.1))
+    }
+    nd_set(mut vm, out, "defaultCipherList", ciphers)
+}
+
+priv fn ncst_zlib(mut vm: Vm, out: Slot) {
+    for entry in [
+        ("Z_NO_FLUSH", 0.0f64), ("Z_PARTIAL_FLUSH", 1.0f64), ("Z_SYNC_FLUSH", 2.0f64), ("Z_FULL_FLUSH", 3.0f64),
+        ("Z_FINISH", 4.0f64), ("Z_BLOCK", 5.0f64), ("Z_OK", 0.0f64), ("Z_STREAM_END", 1.0f64), ("Z_NEED_DICT", 2.0f64),
+        ("Z_ERRNO", -1.0f64), ("Z_STREAM_ERROR", -2.0f64), ("Z_DATA_ERROR", -3.0f64), ("Z_MEM_ERROR", -4.0f64),
+        ("Z_BUF_ERROR", -5.0f64), ("Z_VERSION_ERROR", -6.0f64), ("Z_NO_COMPRESSION", 0.0f64), ("Z_BEST_SPEED", 1.0f64),
+        ("Z_BEST_COMPRESSION", 9.0f64), ("Z_DEFAULT_COMPRESSION", -1.0f64), ("Z_FILTERED", 1.0f64),
+        ("Z_HUFFMAN_ONLY", 2.0f64), ("Z_RLE", 3.0f64), ("Z_FIXED", 4.0f64), ("Z_DEFAULT_STRATEGY", 0.0f64),
+        ("ZLIB_VERNUM", 4897.0f64), ("DEFLATE", 1.0f64), ("INFLATE", 2.0f64), ("GZIP", 3.0f64), ("GUNZIP", 4.0f64),
+        ("DEFLATERAW", 5.0f64), ("INFLATERAW", 6.0f64), ("UNZIP", 7.0f64), ("BROTLI_DECODE", 8.0f64),
+        ("BROTLI_ENCODE", 9.0f64), ("ZSTD_DECOMPRESS", 11.0f64), ("ZSTD_COMPRESS", 10.0f64),
+        ("Z_MIN_WINDOWBITS", 8.0f64), ("Z_MAX_WINDOWBITS", 15.0f64), ("Z_DEFAULT_WINDOWBITS", 15.0f64),
+        ("Z_MIN_CHUNK", 64.0f64), ("Z_MAX_CHUNK", std.f64.INFINITY), ("Z_DEFAULT_CHUNK", 16384.0f64),
+        ("Z_MIN_MEMLEVEL", 1.0f64), ("Z_MAX_MEMLEVEL", 9.0f64), ("Z_DEFAULT_MEMLEVEL", 8.0f64),
+        ("Z_MIN_LEVEL", -1.0f64), ("Z_MAX_LEVEL", 9.0f64), ("Z_DEFAULT_LEVEL", -1.0f64),
+        ("BROTLI_OPERATION_PROCESS", 0.0f64), ("BROTLI_OPERATION_FLUSH", 1.0f64),
+        ("BROTLI_OPERATION_FINISH", 2.0f64), ("BROTLI_OPERATION_EMIT_METADATA", 3.0f64),
+        ("BROTLI_PARAM_MODE", 0.0f64), ("BROTLI_MODE_GENERIC", 0.0f64), ("BROTLI_MODE_TEXT", 1.0f64),
+        ("BROTLI_MODE_FONT", 2.0f64), ("BROTLI_DEFAULT_MODE", 0.0f64), ("BROTLI_PARAM_QUALITY", 1.0f64),
+        ("BROTLI_MIN_QUALITY", 0.0f64), ("BROTLI_MAX_QUALITY", 11.0f64), ("BROTLI_DEFAULT_QUALITY", 11.0f64),
+        ("BROTLI_PARAM_LGWIN", 2.0f64), ("BROTLI_MIN_WINDOW_BITS", 10.0f64), ("BROTLI_MAX_WINDOW_BITS", 24.0f64),
+        ("BROTLI_LARGE_MAX_WINDOW_BITS", 30.0f64), ("BROTLI_DEFAULT_WINDOW", 22.0f64),
+        ("BROTLI_PARAM_LGBLOCK", 3.0f64), ("BROTLI_MIN_INPUT_BLOCK_BITS", 16.0f64),
+        ("BROTLI_MAX_INPUT_BLOCK_BITS", 24.0f64), ("BROTLI_PARAM_DISABLE_LITERAL_CONTEXT_MODELING", 4.0f64),
+        ("BROTLI_PARAM_SIZE_HINT", 5.0f64), ("BROTLI_PARAM_LARGE_WINDOW", 6.0f64),
+        ("BROTLI_PARAM_NPOSTFIX", 7.0f64), ("BROTLI_PARAM_NDIRECT", 8.0f64),
+        ("BROTLI_DECODER_RESULT_ERROR", 0.0f64), ("BROTLI_DECODER_RESULT_SUCCESS", 1.0f64),
+        ("BROTLI_DECODER_RESULT_NEEDS_MORE_INPUT", 2.0f64), ("BROTLI_DECODER_RESULT_NEEDS_MORE_OUTPUT", 3.0f64),
+        ("BROTLI_DECODER_PARAM_DISABLE_RING_BUFFER_REALLOCATION", 0.0f64),
+        ("BROTLI_DECODER_PARAM_LARGE_WINDOW", 1.0f64), ("BROTLI_DECODER_NO_ERROR", 0.0f64),
+        ("BROTLI_DECODER_SUCCESS", 1.0f64), ("BROTLI_DECODER_NEEDS_MORE_INPUT", 2.0f64),
+        ("BROTLI_DECODER_NEEDS_MORE_OUTPUT", 3.0f64), ("BROTLI_DECODER_ERROR_FORMAT_EXUBERANT_NIBBLE", -1.0f64),
+        ("BROTLI_DECODER_ERROR_FORMAT_RESERVED", -2.0f64),
+        ("BROTLI_DECODER_ERROR_FORMAT_EXUBERANT_META_NIBBLE", -3.0f64),
+        ("BROTLI_DECODER_ERROR_FORMAT_SIMPLE_HUFFMAN_ALPHABET", -4.0f64),
+        ("BROTLI_DECODER_ERROR_FORMAT_SIMPLE_HUFFMAN_SAME", -5.0f64),
+        ("BROTLI_DECODER_ERROR_FORMAT_CL_SPACE", -6.0f64),
+        ("BROTLI_DECODER_ERROR_FORMAT_HUFFMAN_SPACE", -7.0f64),
+        ("BROTLI_DECODER_ERROR_FORMAT_CONTEXT_MAP_REPEAT", -8.0f64),
+        ("BROTLI_DECODER_ERROR_FORMAT_BLOCK_LENGTH_1", -9.0f64),
+        ("BROTLI_DECODER_ERROR_FORMAT_BLOCK_LENGTH_2", -10.0f64),
+        ("BROTLI_DECODER_ERROR_FORMAT_TRANSFORM", -11.0f64),
+        ("BROTLI_DECODER_ERROR_FORMAT_DICTIONARY", -12.0f64),
+        ("BROTLI_DECODER_ERROR_FORMAT_WINDOW_BITS", -13.0f64),
+        ("BROTLI_DECODER_ERROR_FORMAT_PADDING_1", -14.0f64), ("BROTLI_DECODER_ERROR_FORMAT_PADDING_2", -15.0f64),
+        ("BROTLI_DECODER_ERROR_FORMAT_DISTANCE", -16.0f64),
+        ("BROTLI_DECODER_ERROR_FORMAT_BLOCK_SWITCH", -17.0f64),
+        ("BROTLI_DECODER_ERROR_DICTIONARY_NOT_SET", -19.0f64),
+        ("BROTLI_DECODER_ERROR_INVALID_ARGUMENTS", -20.0f64),
+        ("BROTLI_DECODER_ERROR_ALLOC_CONTEXT_MODES", -21.0f64),
+        ("BROTLI_DECODER_ERROR_ALLOC_TREE_GROUPS", -22.0f64),
+        ("BROTLI_DECODER_ERROR_ALLOC_CONTEXT_MAP", -25.0f64),
+        ("BROTLI_DECODER_ERROR_ALLOC_RING_BUFFER_1", -26.0f64),
+        ("BROTLI_DECODER_ERROR_ALLOC_RING_BUFFER_2", -27.0f64),
+        ("BROTLI_DECODER_ERROR_ALLOC_BLOCK_TYPE_TREES", -30.0f64),
+        ("BROTLI_DECODER_ERROR_UNREACHABLE", -31.0f64), ("ZSTD_e_continue", 0.0f64), ("ZSTD_e_flush", 1.0f64),
+        ("ZSTD_e_end", 2.0f64), ("ZSTD_fast", 1.0f64), ("ZSTD_dfast", 2.0f64), ("ZSTD_greedy", 3.0f64),
+        ("ZSTD_lazy", 4.0f64), ("ZSTD_lazy2", 5.0f64), ("ZSTD_btlazy2", 6.0f64), ("ZSTD_btopt", 7.0f64),
+        ("ZSTD_btultra", 8.0f64), ("ZSTD_btultra2", 9.0f64), ("ZSTD_c_compressionLevel", 100.0f64),
+        ("ZSTD_c_windowLog", 101.0f64), ("ZSTD_c_hashLog", 102.0f64), ("ZSTD_c_chainLog", 103.0f64),
+        ("ZSTD_c_searchLog", 104.0f64), ("ZSTD_c_minMatch", 105.0f64), ("ZSTD_c_targetLength", 106.0f64),
+        ("ZSTD_c_strategy", 107.0f64), ("ZSTD_c_enableLongDistanceMatching", 160.0f64),
+        ("ZSTD_c_ldmHashLog", 161.0f64), ("ZSTD_c_ldmMinMatch", 162.0f64), ("ZSTD_c_ldmBucketSizeLog", 163.0f64),
+        ("ZSTD_c_ldmHashRateLog", 164.0f64), ("ZSTD_c_contentSizeFlag", 200.0f64),
+        ("ZSTD_c_checksumFlag", 201.0f64), ("ZSTD_c_dictIDFlag", 202.0f64), ("ZSTD_c_nbWorkers", 400.0f64),
+        ("ZSTD_c_jobSize", 401.0f64), ("ZSTD_c_overlapLog", 402.0f64), ("ZSTD_d_windowLogMax", 100.0f64),
+        ("ZSTD_CLEVEL_DEFAULT", 3.0f64), ("ZSTD_error_no_error", 0.0f64), ("ZSTD_error_GENERIC", 1.0f64),
+        ("ZSTD_error_prefix_unknown", 10.0f64), ("ZSTD_error_version_unsupported", 12.0f64),
+        ("ZSTD_error_frameParameter_unsupported", 14.0f64),
+        ("ZSTD_error_frameParameter_windowTooLarge", 16.0f64), ("ZSTD_error_corruption_detected", 20.0f64),
+        ("ZSTD_error_checksum_wrong", 22.0f64), ("ZSTD_error_literals_headerWrong", 24.0f64),
+        ("ZSTD_error_dictionary_corrupted", 30.0f64), ("ZSTD_error_dictionary_wrong", 32.0f64),
+        ("ZSTD_error_dictionaryCreation_failed", 34.0f64), ("ZSTD_error_parameter_unsupported", 40.0f64),
+        ("ZSTD_error_parameter_combination_unsupported", 41.0f64), ("ZSTD_error_parameter_outOfBound", 42.0f64),
+        ("ZSTD_error_tableLog_tooLarge", 44.0f64), ("ZSTD_error_maxSymbolValue_tooLarge", 46.0f64),
+        ("ZSTD_error_maxSymbolValue_tooSmall", 48.0f64), ("ZSTD_error_stabilityCondition_notRespected", 50.0f64),
+        ("ZSTD_error_stage_wrong", 60.0f64), ("ZSTD_error_init_missing", 62.0f64),
+        ("ZSTD_error_memory_allocation", 64.0f64), ("ZSTD_error_workSpace_tooSmall", 66.0f64),
+        ("ZSTD_error_dstSize_tooSmall", 70.0f64), ("ZSTD_error_srcSize_wrong", 72.0f64),
+        ("ZSTD_error_dstBuffer_null", 74.0f64), ("ZSTD_error_noForwardProgress_destFull", 80.0f64),
+        ("ZSTD_error_noForwardProgress_inputEmpty", 82.0f64)
+    ] {
+        nd_set(mut vm, out, entry.0, val_num(entry.1))
+    }
+}

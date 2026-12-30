@@ -1,0 +1,311 @@
+namespace ps
+
+priv fn nw_state(vm: Vm) -> Slot { vm.modules_loaded.lookup_str("!worker_threads") ?? SLOT_UNDEF }
+
+priv fn nw_marked(vm: Vm, list: Slot, value: Slot) -> bool {
+    if !val_is_obj(list) { return false }
+    let n = bi_core_array_len(vm,val_as_id(list))
+    for i in 0u64..n { if bi_core_array_get(vm,val_as_id(list),i).raw == value.raw { return true } }
+    false
+}
+
+priv fn nw_dom_error(mut vm: Vm, message: str, name: str)
+    needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    let ctor = nd_global(mut vm,"DOMException")
+    let msg = nd_str(mut vm,message)
+    let label = nd_str(mut vm,name)
+    let err = nd_new(mut vm,ctor,[msg,label])
+    if !vm.has_exception { vm.exception = err; vm.has_exception = true }
+}
+
+priv fn nw_class(mut vm: Vm, state: Slot, name: str, op: u64, base: Slot) -> Slot
+    needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    let ctor = nd_ctor(mut vm,name,op,if op == 3603 { 0u8 } else { 1u8 })
+    let proto = nd_obj(mut vm)
+    if val_is_obj(base) {
+        let parent = nd_get(mut vm,base,"prototype")
+        if !val_is_obj(parent) { return SLOT_UNDEF }
+        vm.heap.objs[val_as_id(proto)].proto = val_as_id(parent).to_i32()
+        vm.heap.objs[val_as_id(ctor)].proto = val_as_id(base).to_i32()
+    }
+    nd_hide(mut vm,ctor,"prototype",proto)
+    nd_hide(mut vm,proto,"constructor",ctor)
+    nd_set(mut vm,state,name,ctor)
+    proto
+}
+
+priv fn nw_method(mut vm: Vm, obj: Slot, name: str, op: u64, length: u8) {
+    let f = nd_func(mut vm,name,op,length)
+    nd_hide(mut vm,obj,name,f)
+}
+
+priv fn nworker_module(mut vm: Vm, _name: str) -> Slot
+    needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    let state = nd_obj(mut vm)
+    vm.modules_loaded.insert("!worker_threads",state)
+    vm.module_roots.push(state)
+    let environment_data = nd_obj(mut vm)
+    let uncloneable = nw_array(mut vm,[])
+    let untransferable = nw_array(mut vm,[])
+    nd_hide(mut vm,state,"environmentData",environment_data)
+    nd_hide(mut vm,state,"uncloneable",uncloneable)
+    nd_hide(mut vm,state,"untransferable",untransferable)
+    let thread = nd_host(mut vm,"worker.id",[])
+    let main = val_as_num(thread) <= 0.0
+    nd_hide(mut vm,state,"thread",thread)
+    let emitter = nd_load(mut vm,"events")
+    nd_hide(mut vm,state,"emitter",emitter)
+    let port = nw_class(mut vm,state,"MessagePort",3600u64,emitter)
+    nw_method(mut vm,port,"postMessage",3610u64,1u8)
+    nw_method(mut vm,port,"close",3611u64,0u8)
+    nw_method(mut vm,port,"start",7803u64,0u8)
+    nw_method(mut vm,port,"ref",7800u64,0u8)
+    nw_method(mut vm,port,"unref",7801u64,0u8)
+    nw_method(mut vm,port,"hasRef",7802u64,0u8)
+    let base = nd_get(mut vm,state,"MessagePort")
+    let worker = nw_class(mut vm,state,"Worker",3601u64,base)
+    nw_method(mut vm,worker,"_poll",3612u64,0u8)
+    nw_method(mut vm,worker,"_finish",3613u64,1u8)
+    nw_method(mut vm,worker,"terminate",3614u64,0u8)
+    let local = nw_class(mut vm,state,"LocalPort",3602u64,base)
+    nw_method(mut vm,local,"postMessage",3620u64,1u8)
+    nw_method(mut vm,local,"start",3621u64,0u8)
+    nw_method(mut vm,local,"on",3622u64,2u8)
+    nw_method(mut vm,local,"_flush",3623u64,0u8)
+    nw_method(mut vm,local,"close",3624u64,0u8)
+    let _ = nw_class(mut vm,state,"MessageChannel",3603u64,SLOT_UNDEF)
+    let events = nd_load(mut vm,"internal/events")
+    let target = nd_get(mut vm,events,"EventTarget")
+    nd_hide(mut vm,state,"target",target)
+    let broadcast = nw_class(mut vm,state,"BroadcastChannel",3604u64,target)
+    nw_method(mut vm,broadcast,"postMessage",3626u64,1u8)
+    nw_method(mut vm,broadcast,"close",3627u64,0u8)
+    let message = nd_str(mut vm,"message")
+    let _ = nd_invoke(mut vm,events,"handler",[broadcast,message])
+    let channels = bi_col_set_construct(mut vm,[],true)
+    nd_hide(mut vm,state,"channels",channels)
+    let api = nd_obj(mut vm)
+    for name in ["MessagePort","Worker","MessageChannel","BroadcastChannel"] {
+        let ctor = nd_get(mut vm,state,name)
+        nd_set(mut vm,api,name,ctor)
+    }
+    nd_method(mut vm,api,"receiveMessageOnPort",7806u64,1u8)
+    nd_method(mut vm,api,"setEnvironmentData",7807u64,2u8)
+    nd_method(mut vm,api,"getEnvironmentData",7808u64,1u8)
+    nd_method(mut vm,api,"markAsUncloneable",7809u64,1u8)
+    nd_method(mut vm,api,"markAsUntransferable",7810u64,1u8)
+    nd_method(mut vm,api,"isMarkedAsUncloneable",7811u64,1u8)
+    nd_method(mut vm,api,"isMarkedAsUntransferable",7812u64,1u8)
+    nd_method(mut vm,api,"moveMessagePortToContext",7813u64,2u8)
+    let share_env = nd_obj(mut vm)
+    nd_set(mut vm,api,"SHARE_ENV",share_env)
+    nd_set(mut vm,api,"isMainThread",val_bool(main))
+    nd_set(mut vm,api,"isInternalThread",SLOT_FALSE)
+    nd_set(mut vm,api,"threadName",nd_str(mut vm,""))
+    nd_set(mut vm,api,"resourceLimits",nd_obj(mut vm))
+    nd_set(mut vm,api,"threadId",if main { val_num(0.0) } else { thread })
+    if main {
+        nd_set(mut vm,api,"workerData",SLOT_NULL)
+        nd_set(mut vm,api,"parentPort",SLOT_NULL)
+    } else {
+        let parent = nd_new(mut vm,base,[thread])
+        nd_set(mut vm,api,"parentPort",parent)
+        let packed = nd_host(mut vm,"worker.data",[])
+        let data = nw_unpack(mut vm,packed)
+        nd_set(mut vm,api,"workerData",data)
+        let online = nd_str(mut vm,"online")
+        let _ = nd_host(mut vm,"worker.send",[thread,online])
+        nd_hide(mut vm,parent,"running",SLOT_FALSE)
+        nw_method(mut vm,parent,"on",3615u64,2u8)
+        nw_method(mut vm,parent,"once",7804u64,2u8)
+        let drain = nd_closure(mut vm,"drain",3616u64,0u8,parent)
+        let api_root = vm.hooks[4u64]
+        nd_hide(mut vm,api_root,"workerDrain",drain)
+    }
+    api
+}
+
+priv fn nw_instance(mut vm: Vm, name: str, base: str) -> Slot
+    needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    let state = nw_state(vm)
+    let f = nd_get(mut vm,state,name)
+    let proto = nd_get(mut vm,f,"prototype")
+    let object = if base.len() > 0 {
+        let ctor = nd_get(mut vm,state,base)
+        nd_new(mut vm,ctor,[])
+    } else { nd_obj(mut vm) }
+    if val_is_obj(object) && val_is_obj(proto) {
+        vm.heap.objs[val_as_id(object)].proto = val_as_id(proto).to_i32()
+    }
+    object
+}
+
+priv fn nw_port(mut vm: Vm, name: str, key: Slot) -> Slot
+    needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    let port = nw_instance(mut vm,name,"emitter")
+    nd_set(mut vm,port,"_key",key)
+    nd_set(mut vm,port,"_closed",SLOT_FALSE)
+    nd_hide(mut vm,port,"_ref",SLOT_TRUE)
+    port
+}
+
+priv fn nw_closed(mut vm: Vm, port: Slot) -> bool
+    needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    let closed = nd_get(mut vm,port,"_closed")
+    ops_truthy(vm,closed)
+}
+
+priv fn nw_on(mut vm: Vm, port: Slot, args: Vec<Slot>) -> bool
+    needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    let state = nw_state(vm)
+    let ctor = nd_get(mut vm,state,"emitter")
+    let proto = nd_get(mut vm,ctor,"prototype")
+    let on = nd_get(mut vm,proto,"on")
+    let _ = nd_call(mut vm,on,port,args)
+    let name = bi_core_arg(args,0u64)
+    !vm.has_exception && val_is_str(name) && str_get_utf8(vm.strs,val_as_id(name)) == "message"
+}
+
+priv fn nw_once(mut vm: Vm, port: Slot, args: Vec<Slot>) -> bool
+    needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    let state = nw_state(vm)
+    let emitter = nd_get(mut vm,state,"emitter")
+    let proto = nd_get(mut vm,emitter,"prototype")
+    let once = nd_get(mut vm,proto,"once")
+    let _ = nd_call(mut vm,once,port,args)
+    let name = bi_core_arg(args,0u64)
+    !vm.has_exception && val_is_str(name) && str_get_utf8(vm.strs,val_as_id(name)) == "message"
+}
+
+priv fn nw_schedule(mut vm: Vm, obj: Slot, op: u64, ms: f64)
+    needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    let f = nd_closure(mut vm,"",op,0u8,obj)
+    let _ = timer_api(mut vm,17u64,[f,val_num(ms)])
+}
+
+priv fn nw_receive_port(mut vm: Vm, port: Slot) -> Slot
+    needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    let queue = nd_get(mut vm,port,"queue")
+    if val_is_obj(queue) && bi_core_array_len(vm,val_as_id(queue)) > 0 {
+        let out = nd_obj(mut vm)
+        let value = bi_arr_shift(mut vm,queue,[])
+        nd_set(mut vm,out,"message",value)
+        return out
+    }
+    let key = nd_get(mut vm,port,"_key")
+    if val_is_num(key) && val_as_num(key) > 0.0 {
+        let raw = nd_host(mut vm,"worker.read",[key])
+        if vm.has_exception || !ops_truthy(vm,raw) { return SLOT_UNDEF }
+        let text = nd_text(mut vm,raw)
+        if text == "online" || text == "closed" || text == "exit" { return SLOT_UNDEF }
+        let out = nd_obj(mut vm)
+        let value = nw_unpack(mut vm,raw)
+        nd_set(mut vm,out,"message",value)
+        return out
+    }
+    SLOT_UNDEF
+}
+
+priv fn nw_environment(mut vm: Vm, set: bool, args: Vec<Slot>) -> Slot
+    needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    let state = nw_state(vm)
+    let store = nd_get(mut vm,state,"environmentData")
+    let key = nd_text(mut vm,bi_core_arg(args,0u64))
+    if !set {
+        let packed = nd_get(mut vm,store,key)
+        if val_is_str(packed) { return nw_unpack(mut vm,packed) }
+        return SLOT_UNDEF
+    }
+    let packed = nw_pack(mut vm,bi_core_arg(args,1u64))
+    if !vm.has_exception && !vm.has_fatal { nd_hide(mut vm,store,key,packed) }
+    SLOT_UNDEF
+}
+
+priv fn nw_mark(mut vm: Vm, key: str, value: Slot) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    let state = nw_state(vm)
+    let list = nd_get(mut vm,state,key)
+    if !nw_marked(vm,list,value) { let _ = nd_invoke(mut vm,list,"push",[value]) }
+    value
+}
+
+priv fn nworker_extra(mut vm: Vm, op: u64, receiver: Slot, args: Vec<Slot>, _ctor: bool) -> Slot
+    needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    let state = nw_state(vm)
+    if op == 7800u64 { nd_hide(mut vm,receiver,"_ref",SLOT_TRUE); return receiver }
+    if op == 7801u64 { nd_hide(mut vm,receiver,"_ref",SLOT_FALSE); return receiver }
+    if op == 7802u64 {
+        let closed = nw_closed(mut vm,receiver)
+        let held = nd_get(mut vm,receiver,"_ref")
+        return val_bool(!closed && ops_truthy(vm,held))
+    }
+    if op == 7803u64 {
+        nd_set(mut vm,receiver,"active",SLOT_TRUE)
+        if !nw_closed(mut vm,receiver) { nw_flush(mut vm,receiver) }
+        return receiver
+    }
+    if op == 7804u64 {
+        let listens = nw_once(mut vm,receiver,args)
+        if listens && !ops_truthy(vm,nd_get(mut vm,receiver,"running")) {
+            let id = prom_new(mut vm)
+            if id != PROM_BAD { nd_hide(mut vm,receiver,"lifetime",val_obj(id)); nd_hide(mut vm,receiver,"running",SLOT_TRUE); nw_schedule(mut vm,receiver,3617u64,1.0) }
+        }
+        return receiver
+    }
+    if op == 7806u64 { return nw_receive_port(mut vm,bi_core_arg(args,0u64)) }
+    if op == 7807u64 { return nw_environment(mut vm,true,args) }
+    if op == 7808u64 { return nw_environment(mut vm,false,args) }
+    if op == 7809u64 { return nw_mark(mut vm,"uncloneable",bi_core_arg(args,0u64)) }
+    if op == 7810u64 { return nw_mark(mut vm,"untransferable",bi_core_arg(args,0u64)) }
+    if op == 7811u64 { let list = nd_get(mut vm,state,"uncloneable"); return val_bool(nw_marked(vm,list,bi_core_arg(args,0u64))) }
+    if op == 7812u64 { let list = nd_get(mut vm,state,"untransferable"); return val_bool(nw_marked(vm,list,bi_core_arg(args,0u64))) }
+    if op == 7813u64 { return bi_core_arg(args,0u64) }
+    vm_throw_type(mut vm,"Unknown worker_threads operation")
+    SLOT_UNDEF
+}
+
+priv fn nworker_call(mut vm: Vm, op: u64, receiver: Slot, args: Vec<Slot>, ctor: bool) -> Slot
+    needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    if op >= 7800u64 && op < 7900u64 { return nworker_extra(mut vm,op,receiver,args,ctor) }
+    let a = bi_core_arg(args,0u64)
+    let b = bi_core_arg(args,1u64)
+    if op <= 3604 && !ctor { vm_throw_type(mut vm,"Constructor requires new"); return SLOT_UNDEF }
+    if op == 3600 { return nw_port(mut vm,"MessagePort",a) }
+    if op == 3601 { return nw_start(mut vm,a,b) }
+    if op >= 3620 || (op >= 3602 && op <= 3604) { return nw_local(mut vm,op,receiver,args) }
+    if op == 3610 && !nw_closed(mut vm,receiver) {
+        let key = nd_get(mut vm,receiver,"_key")
+        let packed = nw_pack(mut vm,a)
+        let _ = nd_host(mut vm,"worker.send",[key,packed])
+    }
+    if op == 3611 && !nw_closed(mut vm,receiver) {
+        nd_set(mut vm,receiver,"_closed",SLOT_TRUE)
+        let close = nd_str(mut vm,"close")
+        let _ = nd_invoke(mut vm,receiver,"emit",[close])
+    }
+    if op == 3612 { nw_poll(mut vm,receiver) }
+    if op == 3613 { nw_finish(mut vm,receiver,a) }
+    if op == 3614 {
+        let result = if nw_closed(mut vm,receiver) { SLOT_UNDEF } else { val_num(1.0) }
+        nw_finish(mut vm,receiver,result)
+        return nw_resolved(mut vm,result)
+    }
+    if op == 3615 {
+        let listen = nw_on(mut vm,receiver,args)
+        if listen && !val_as_bool(nd_get(mut vm,receiver,"running")) {
+            let id = prom_new(mut vm)
+            if id == PROM_BAD { return SLOT_UNDEF }
+            nd_hide(mut vm,receiver,"lifetime",val_obj(id))
+            nd_hide(mut vm,receiver,"running",SLOT_TRUE)
+            nw_schedule(mut vm,receiver,3617u64,1.0)
+        }
+        return receiver
+    }
+    let env = nd_env(vm)
+    if op == 3616 {
+        if val_as_bool(nd_get(mut vm,env,"running")) { return nd_get(mut vm,env,"lifetime") }
+        return nw_resolved(mut vm,SLOT_UNDEF)
+    }
+    if op == 3617 { nw_parent_poll(mut vm,env) }
+    if op == 3618 { nw_poll(mut vm,env) }
+    SLOT_UNDEF
+}

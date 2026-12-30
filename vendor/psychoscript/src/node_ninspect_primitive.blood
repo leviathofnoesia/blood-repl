@@ -1,0 +1,141 @@
+namespace ps
+
+priv fn ni_spaces(n: u64) -> str {
+    let out = ""
+    for _i in 0u64..n { out.push(" ") }
+    out
+}
+
+priv fn ni_string(mut vm: Vm, v: Slot) -> str needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    if val_is_sym(v) { return ops_sym_display(vm,val_as_id(v)) }
+    nd_text(mut vm,v)
+}
+
+priv fn ni_paint(mut vm: Vm, state: Slot, text: str, kind: str) -> str needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    let colors = nd_get(mut vm,state,"colors")
+    let styles = nd_get(mut vm,state,"styles")
+    let which = nd_get(mut vm,styles,kind)
+    let key = nd_text(mut vm,which)
+    let pair = nd_get(mut vm,colors,key)
+    if !ops_truthy(vm,pair) { return text.clone() }
+    let first = nd_get(mut vm,pair,"0")
+    let last = nd_get(mut vm,pair,"1")
+    let a = nd_text(mut vm,first)
+    let b = nd_text(mut vm,last)
+    "\x1b[${a}m$text\x1b[${b}m"
+}
+
+priv fn ni_style(mut vm: Vm, ctx: NiContext, text: str, kind: str) -> str needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    if ctx.stylize.raw == ctx.plain.raw { return text.clone() }
+    if ctx.stylize.raw == ctx.paint.raw { return ni_paint(mut vm,ctx.state,text,kind) }
+    let s = nd_str(mut vm,text)
+    let k = nd_str(mut vm,kind)
+    let value = nd_call(mut vm,ctx.stylize,SLOT_UNDEF,[s,k])
+    ni_string(mut vm,value)
+}
+
+priv fn ni_hex(n: u64, upper: bool) -> str {
+    let digits = if upper { "0123456789ABCDEF" } else { "0123456789abcdef" }
+    let a = (n / 16u64) % 16u64
+    let b = n % 16u64
+    let s = digits[a..(a+1u64)].clone()
+    s.push(digits[b..(b+1u64)])
+    s
+}
+
+priv fn ni_units(units: Vec<u16>, start: u64, end: u64) -> Vec<u16> {
+    let part: Vec<u16> = []
+    for i in start..end { part.push(units[i]) }
+    part
+}
+
+priv fn ni_quote(units: Vec<u16>) -> str {
+    let text = str_utf16_to_utf8_lossy(units)
+    let q = "'"
+    if text.contains("'") {
+        if !text.contains("\"") { q = "\"" }
+        else if !text.contains("`") && !text.contains("\x24{") { q = "`" }
+    }
+    let out = q.clone()
+    let start = 0u64
+    let i = 0u64
+    while i < units.len() {
+        let n = units[i].to_u64()
+        if n >= 0xd800 && n < 0xdc00 && i+1u64 < units.len() && units[i+1u64] >= 0xdc00 && units[i+1u64] < 0xe000 {
+            i += 2u64
+            continue
+        }
+        if n == q.byte(0u64).to_u64() || n == 92 || n < 32 || (n >= 127 && n < 160) || (n >= 0xd800 && n < 0xe000) {
+            if start < i { out.push(str_utf16_to_utf8_lossy(ni_units(units,start,i))) }
+            if n == q.byte(0u64).to_u64() { out.push("\\"); out.push(q) }
+            else if n == 92 { out.push("\\\\") }
+            else if n == 8 { out.push("\\b") }
+            else if n == 9 { out.push("\\t") }
+            else if n == 10 { out.push("\\n") }
+            else if n == 12 { out.push("\\f") }
+            else if n == 13 { out.push("\\r") }
+            else if n >= 0xd800 { out.push("\\u"); out.push(ni_hex(n/256u64,true)); out.push(ni_hex(n,true)) }
+            else { out.push("\\x"); out.push(ni_hex(n,true)) }
+            start = i+1u64
+        }
+        i += 1u64
+    }
+    if start == 0 { out.push(text) }
+    else if start < i { out.push(str_utf16_to_utf8_lossy(ni_units(units,start,i))) }
+    out.push(q)
+    out
+}
+
+priv fn ni_group(text: str) -> str {
+    if text.contains("e") || text == "NaN" || text.contains("Infinity") { return text.clone() }
+    let dot = text.len()
+    for i in 0u64..text.len() { if text.byte(i) == 46 { dot = i; break } }
+    let out = ""
+    let start = if text.starts_with("-") { 1u64 } else { 0u64 }
+    for i in 0u64..text.len() {
+        if (i > start && i < dot && (dot-i)%3u64 == 0) ||
+           (i > dot+1u64 && (i-dot-1u64)%3u64 == 0) { out.push("_") }
+        out.push(text[i..(i+1u64)])
+    }
+    out
+}
+
+priv fn ni_scalar(mut vm: Vm, v: Slot, separators: bool) -> str needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    if val_is_num(v) && val_is_neg_zero(val_as_num(v)) { return "-0" }
+    let text = ni_string(mut vm,v)
+    if separators && (val_is_num(v) || val_is_big(v)) { text = ni_group(text) }
+    if val_is_big(v) { text.push("n") }
+    text
+}
+
+priv fn ni_primitive(mut vm: Vm, ctx: NiContext, v: Slot, plain: bool) -> str needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    if val_is_str(v) {
+        let id = val_as_id(v)
+        let n = str_len_utf16(vm.strs,id)
+        let len = if n > ctx.max_string { ctx.max_string } else { n }
+        let sid = if len < n { str_slice_utf16(mut vm.strs,id,0u64,len) } else { id }
+        let units = str_to_utf16(vm.strs,sid)
+        let split = ctx.compact.raw != SLOT_TRUE.raw && len > 16 && len+ctx.indent+4u64 > ctx.width
+        let out = ""
+        let start = 0u64
+        for i in 0u64..(len+1u64) {
+            if i < len && (!split || units[i] != 10) { continue }
+            if i == len && start == len && len != 0 { break }
+            let end = if i < len { i+1u64 } else { len }
+            if start != 0 { out.push(" +\n"); out.push(ni_spaces(ctx.indent+2u64)) }
+            let part = if start == 0 && end == len { ni_quote(units) } else { ni_quote(ni_units(units,start,end)) }
+            if plain { out.push(part) } else { out.push(ni_style(mut vm,ctx,part,"string")) }
+            start = end
+        }
+        if n > len {
+            out.push("... ${n-len} more character")
+            if n-len > 1 { out.push("s") }
+        }
+        return out
+    }
+    let text = ni_scalar(mut vm,v,ctx.separators)
+    if plain { return text }
+    let typ = ops_typeof(mut vm,v)
+    let kind = if val_is_null(v) { "null" } else { str_get_utf8(vm.strs,typ) }
+    ni_style(mut vm,ctx,text,kind)
+}

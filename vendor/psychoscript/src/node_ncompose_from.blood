@@ -1,0 +1,250 @@
+namespace ps
+
+priv fn nc_duplexify(mut vm: Vm, body: Slot, name: str, depth: u64) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    if vm.has_exception || vm.has_fatal { return SLOT_UNDEF }
+    let ctx = nd_obj(mut vm)
+    if depth > 128 {
+        let err = ns_err(mut vm,"RangeError","ERR_OUT_OF_RANGE","Maximum call stack size exceeded")
+        vm_throw(mut vm,err)
+        return SLOT_UNDEF
+    }
+    if prom_is_promise(vm,body) { return nc_from_promise(mut vm,ctx,body) }
+    if ns_node(mut vm,body) {
+        if !ops_is_callable(vm,body) && ns_bool(mut vm,body,"_readableState") && ns_bool(mut vm,body,"_writableState") { return body }
+        if ns_read_node(mut vm,body) { return nc_join(mut vm,ctx,body,SLOT_UNDEF,false) }
+        if ns_write_node(mut vm,body) { return nc_join(mut vm,ctx,SLOT_UNDEF,body,false) }
+        return nc_join(mut vm,ctx,SLOT_FALSE,SLOT_FALSE,false)
+    }
+    if ns_web(mut vm,body,true) || ns_web(mut vm,body,false) {
+        let readable = ns_web(mut vm,body,true)
+        let ctor = nc_class(mut vm,if readable { "Readable" } else { "Writable" })
+        let stream = nd_invoke(mut vm,ctor,"fromWeb",[body])
+        if readable { return nc_join(mut vm,ctx,stream,SLOT_UNDEF,false) }
+        return nc_join(mut vm,ctx,SLOT_UNDEF,stream,false)
+    }
+    if ops_is_callable(vm,body) { return nc_from_gen(mut vm,ctx,body,name) }
+    let blob = nd_global(mut vm,"Blob")
+    if val_is_obj(body) && ops_is_callable(vm,blob) && (ops_instanceof(mut vm,body,blob) ?? false) {
+        let p = nd_invoke(mut vm,body,"arrayBuffer",[])
+        return nc_duplexify(mut vm,p,"undefined",depth + 1u64)
+    }
+    if nc_iterable(mut vm,body,false) { return nc_from_iter(mut vm,ctx,body,false) }
+    let r = ns_opt(mut vm,body,"readable")
+    let w = ns_opt(mut vm,body,"writable")
+    if ns_web(mut vm,r,true) && ns_web(mut vm,w,false) {
+        let duplex = nc_class(mut vm,"Duplex")
+        return nd_invoke(mut vm,duplex,"fromWeb",[body])
+    }
+    if (val_is_obj(r) && !ops_is_callable(vm,r)) || (val_is_obj(w) && !ops_is_callable(vm,w)) || r.raw == SLOT_NULL.raw || w.raw == SLOT_NULL.raw {
+        if !ops_truthy(vm,r) { r = SLOT_UNDEF }
+        else if !ns_read_node(mut vm,r) { r = nc_duplexify(mut vm,r,"undefined",depth + 1u64) }
+        if !ops_truthy(vm,w) { w = SLOT_UNDEF }
+        else if !ns_write_node(mut vm,w) { w = nc_duplexify(mut vm,w,"undefined",depth + 1u64) }
+        if vm.has_exception { return SLOT_UNDEF }
+        return nc_join(mut vm,ctx,r,w,false)
+    }
+    if nc_thenable(mut vm,body) { return nc_from_promise(mut vm,ctx,body) }
+    let expected = nd_str(mut vm,"of type function or an instance of Blob, ReadableStream, WritableStream, Stream, Iterable, AsyncIterable, or Promise or { readable, writable } pair")
+    ns_bad(mut vm,"badType",name,[expected,body])
+}
+
+priv fn nc_from_promise(mut vm: Vm, ctx: Slot, body: Slot) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    let _ = nc_then(mut vm,ctx,body,5561u64,5562u64)
+    let opt = nc_option(mut vm,"objectMode",true)
+    nd_set(mut vm,opt,"writable",SLOT_FALSE)
+    nc_set_fn(mut vm,opt,"read",ctx,5560u64,0u8)
+    let duplex = nc_class(mut vm,"Duplex")
+    let d = nd_new(mut vm,duplex,[opt])
+    nd_set(mut vm,ctx,"duplex",d)
+    d
+}
+
+priv fn nc_from_iter(mut vm: Vm, ctx: Slot, body: Slot, gen: bool) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    let mode = nc_option(mut vm,"objectMode",true)
+    let ctor = nc_class(mut vm,"Readable")
+    let r = nd_invoke(mut vm,ctor,"from",[body,mode])
+    nd_set(mut vm,ctx,"source",r)
+    let opt = nc_option(mut vm,"objectMode",true)
+    nd_set(mut vm,opt,"readableObjectMode",SLOT_TRUE)
+    nd_set(mut vm,opt,"writableObjectMode",SLOT_TRUE)
+    if gen {
+        nc_set_fn(mut vm,opt,"write",ctx,5569u64,3u8)
+        nc_set_fn(mut vm,opt,"final",ctx,5570u64,1u8)
+    } else { nd_set(mut vm,opt,"writable",SLOT_FALSE) }
+    nc_set_fn(mut vm,opt,"read",ctx,5563u64,0u8)
+    nc_set_fn(mut vm,opt,"destroy",ctx,5564u64,2u8)
+    let duplex = nc_class(mut vm,"Duplex")
+    let d = nd_new(mut vm,duplex,[opt])
+    nd_set(mut vm,ctx,"duplex",d)
+    let data = ns_bind(mut vm,ctx,5565u64)
+    let end = ns_bind(mut vm,ctx,5566u64)
+    let err = ns_bind(mut vm,ctx,5567u64)
+    nc_watch(mut vm,r,"on","data",data)
+    nc_watch(mut vm,r,"on","end",end)
+    nc_watch(mut vm,r,"on","error",err)
+    let _ = nd_invoke(mut vm,r,"pause",[])
+    d
+}
+
+// The generator consumes one pending write at a time. The writable callback
+// is released only after next() consumes its chunk, including the final write.
+priv fn nc_from_gen(mut vm: Vm, ctx: Slot, body: Slot, name: str) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    let pending = nc_promise(mut vm)
+    nd_set(mut vm,ctx,"pending",pending)
+    let ac = nd_global(mut vm,"AbortController")
+    let controller = nd_new(mut vm,ac,[])
+    let signal = nd_get(mut vm,controller,"signal")
+    nd_set(mut vm,ctx,"controller",controller)
+    let iter = nd_obj(mut vm)
+    nd_set(mut vm,ctx,"iterator",iter)
+    let self_fn = ns_bind(mut vm,ctx,5568u64)
+    bi_core_def_sym(mut vm,val_as_id(iter),SYM_ASYNC_ITERATOR,self_fn,PROP_HIDDEN)
+    nc_set_fn(mut vm,iter,"next",ctx,5571u64,0u8)
+    nc_set_fn(mut vm,iter,"return",ctx,5578u64,1u8)
+    nc_set_fn(mut vm,iter,"throw",ctx,5579u64,1u8)
+    let opts = nd_obj(mut vm)
+    nd_set(mut vm,opts,"signal",signal)
+    let value = nd_call(mut vm,body,SLOT_UNDEF,[iter,opts])
+    if vm.has_exception || vm.has_fatal { return SLOT_UNDEF }
+    if !prom_is_promise(vm,value) {
+        if ns_bool(mut vm,value,"_readableState") && ns_bool(mut vm,value,"_writableState") { return value }
+        if nc_iterable(mut vm,value,false) {
+            // Duplex.from validates the iterator using Readable.from with Duplex as receiver.
+            let ctor = nc_class(mut vm,"Readable")
+            let from_fn = nd_get(mut vm,ctor,"from")
+            let duplex = nc_class(mut vm,"Duplex")
+            let probe = nd_call(mut vm,from_fn,duplex,[value])
+            if !ops_truthy(vm,probe) { return probe }
+            return nc_from_iter(mut vm,ctx,value,true)
+        }
+    }
+    if !nc_thenable(mut vm,value) { return nc_invalid(mut vm,"Iterable, AsyncIterable or AsyncFunction",name,value) }
+    let result = nc_then(mut vm,ctx,value,5573u64,5562u64)
+    nd_set(mut vm,ctx,"result",result)
+    let opt = nc_option(mut vm,"objectMode",true)
+    nd_set(mut vm,opt,"readable",SLOT_FALSE)
+    nc_set_fn(mut vm,opt,"write",ctx,5569u64,3u8)
+    nc_set_fn(mut vm,opt,"final",ctx,5570u64,1u8)
+    nc_set_fn(mut vm,opt,"destroy",ctx,5564u64,2u8)
+    let ctor = nc_class(mut vm,"Duplex")
+    let d = nd_new(mut vm,ctor,[opt])
+    nd_set(mut vm,ctx,"duplex",d)
+    d
+}
+
+priv fn nc_gen_request(mut vm: Vm, ctx: Slot, op: u64, arg: Slot) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    if op == 5571 && !ns_bool(mut vm,ctx,"finished") {
+        let pending = nd_get(mut vm,ctx,"pending")
+        return nc_then(mut vm,ctx,pending,5572u64,0u64)
+    }
+    nd_set(mut vm,ctx,"finished",SLOT_TRUE)
+    if op == 5578 { return nc_then(mut vm,ctx,arg,5582u64,0u64) }
+    let p = nc_promise(mut vm)
+    if !val_is_obj(p) { return SLOT_UNDEF }
+    if op == 5579 { prom_reject(mut vm,val_as_id(p),arg) }
+    else {
+        let item = nc_option(mut vm,"done",true)
+        nd_set(mut vm,item,"value",SLOT_UNDEF)
+        prom_resolve(mut vm,val_as_id(p),item)
+    }
+    p
+}
+
+// Serialize concurrent next/return/throw requests, even before a writer is ready.
+priv fn nc_gen_queue(mut vm: Vm, ctx: Slot, op: u64, arg: Slot) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    let previous = nd_get(mut vm,ctx,"request")
+    let result = SLOT_UNDEF
+    if prom_is_promise(vm,previous) && vm.heap.promises[prom_payload(vm,val_as_id(previous))].state == PROM_PENDING {
+        let request = nd_obj(mut vm)
+        nd_set(mut vm,request,"op",val_num(op.to_f64()))
+        nd_set(mut vm,request,"argument",arg)
+        nd_set(mut vm,request,"context",ctx)
+        result = nc_then(mut vm,request,previous,5580u64,5581u64)
+    } else { result = nc_gen_request(mut vm,ctx,op,arg) }
+    nd_set(mut vm,ctx,"request",result)
+    result
+}
+
+priv fn nc_body_event(mut vm: Vm, ctx: Slot, op: u64, a: Slot, b: Slot, c: Slot) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    if op == 5560 { return SLOT_UNDEF }
+    if op == 5580 || op == 5581 {
+        let generator = nd_get(mut vm,ctx,"context")
+        if op == 5581 { nd_set(mut vm,generator,"finished",SLOT_TRUE) }
+        let request = nd_get(mut vm,ctx,"op")
+        let arg = nd_get(mut vm,ctx,"argument")
+        return nc_gen_request(mut vm,generator,val_as_num(request).to_u64(),arg)
+    }
+    if op == 5582 || op == 5583 {
+        let item = nc_option(mut vm,"done",op == 5582)
+        nd_set(mut vm,item,"value",a)
+        return item
+    }
+    if op == 5584 {
+        nd_set(mut vm,ctx,"finished",SLOT_TRUE)
+        vm_throw(mut vm,a)
+        return SLOT_UNDEF
+    }
+    let d = nd_get(mut vm,ctx,"duplex")
+    let r = nd_get(mut vm,ctx,"source")
+    if op == 5561 || op == 5566 {
+        if op == 5561 && !val_is_nullish(a) { let _ = nd_invoke(mut vm,d,"push",[a]) }
+        let _ = nd_invoke(mut vm,d,"push",[SLOT_NULL])
+    } else if op == 5562 { nc_destroy(mut vm,d,a) }
+    else if op == 5563 { let _ = nd_invoke(mut vm,r,"resume",[]) }
+    else if op == 5564 {
+        if val_is_obj(r) { nc_destroy(mut vm,r,a) }
+        let ac = nd_get(mut vm,ctx,"controller")
+        if val_is_obj(ac) { let _ = nd_invoke(mut vm,ac,"abort",[]) }
+        let _ = nd_call(mut vm,b,SLOT_UNDEF,[a])
+    } else if op == 5565 {
+        let more = nd_invoke(mut vm,d,"push",[a])
+        if !ops_truthy(vm,more) { let _ = nd_invoke(mut vm,r,"pause",[]) }
+    } else if op == 5567 { let _ = nd_invoke(mut vm,d,"destroy",[a]) }
+    else if op == 5568 { return nd_get(mut vm,ctx,"iterator") }
+    else if op == 5569 || op == 5570 {
+        let pending = nd_get(mut vm,ctx,"pending")
+        let item = nc_option(mut vm,"done",op == 5570)
+        let callback = c
+        if op == 5569 { nd_set(mut vm,item,"chunk",a) }
+        else {
+            callback = a
+            if ns_bool(mut vm,ctx,"result") {
+                nd_set(mut vm,ctx,"final",a)
+                callback = ns_bind(mut vm,ctx,5574u64)
+            }
+        }
+        nd_set(mut vm,item,"callback",callback)
+        if val_is_obj(pending) { prom_resolve(mut vm,val_as_id(pending),item) }
+    } else if op == 5571 || op >= 5578 {
+        return nc_gen_queue(mut vm,ctx,op,a)
+    } else if op == 5572 {
+        let cb = nd_get(mut vm,a,"callback")
+        ns_tick(mut vm,cb,[])
+        let done = ns_bool(mut vm,a,"done")
+        let item = nc_option(mut vm,"done",done)
+        let chunk = nd_get(mut vm,a,"chunk")
+        nd_set(mut vm,item,"value",chunk)
+        if done { nd_set(mut vm,ctx,"finished",SLOT_TRUE); return item }
+        let ac = nd_get(mut vm,ctx,"controller")
+        let signal = nd_get(mut vm,ac,"signal")
+        if ns_bool(mut vm,signal,"aborted") {
+            let err = ns_abort(mut vm,signal)
+            nd_set(mut vm,ctx,"finished",SLOT_TRUE)
+            vm_throw(mut vm,err)
+            return SLOT_UNDEF
+        }
+        let next = nc_promise(mut vm)
+        nd_set(mut vm,ctx,"pending",next)
+        if nc_thenable(mut vm,chunk) { return nc_then(mut vm,ctx,chunk,5583u64,5584u64) }
+        return item
+    } else if op == 5573 {
+        if !val_is_nullish(a) { return nc_invalid(mut vm,"nully","body",a) }
+    } else if op == 5574 {
+        let result = nd_get(mut vm,ctx,"result")
+        let _ = nc_then(mut vm,ctx,result,5575u64,5576u64)
+    } else {
+        let cb = nd_get(mut vm,ctx,"final")
+        ns_tick(mut vm,cb,[if op == 5575 { SLOT_NULL } else { a }])
+    }
+    SLOT_UNDEF
+}

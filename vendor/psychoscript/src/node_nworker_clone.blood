@@ -1,0 +1,227 @@
+namespace ps
+
+// Mailboxes carry strings between independent heaps. References index a flat record
+// list so a cycle never recurses through the native stack or reserves a user key.
+priv struct NworkerGraph {
+    ids: Map<u32,u64>
+    pending: Vec<Slot>
+}
+
+priv fn nw_array(mut vm: Vm, values: Vec<Slot>) -> Slot {
+    let v = bi_arr_static_of(mut vm,values)
+    nd_root(mut vm,v)
+}
+
+priv fn nw_ref(mut vm: Vm, mut graph: NworkerGraph, v: Slot) -> Slot
+    needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    if val_is_undef(v) { return nw_array(mut vm,[val_num(0.0)]) }
+    if val_is_sym(v) || ops_is_callable(vm,v) {
+        nw_dom_error(mut vm,"Cannot clone this value","DataCloneError")
+        return SLOT_UNDEF
+    }
+    if val_is_big(v) {
+        let text = big_to_str(vm.heap.bigints[val_as_id(v).to_u64()],10u32)
+        let raw = nd_str(mut vm,text)
+        return nw_array(mut vm,[val_num(1.0),raw])
+    }
+    if val_is_num(v) && (!std.f64.is_finite(val_as_num(v)) || v.raw == 0x8000000000000000u64) {
+        let text = if val_as_num(v) == 0.0 { "-0" } else { val_f64_to_str(val_as_num(v)) }
+        let raw = nd_str(mut vm,text)
+        return nw_array(mut vm,[val_num(2.0),raw])
+    }
+    if !val_is_obj(v) { return v }
+    let state = nw_state(vm)
+    let uncloneable = nd_get(mut vm,state,"uncloneable")
+    if nw_marked(vm,uncloneable,v) {
+        nw_dom_error(mut vm,"Cannot clone this value","DataCloneError")
+        return SLOT_UNDEF
+    }
+    let oid = val_as_id(v)
+    let id = graph.ids.lookup(oid) ?? graph.pending.len()
+    if id == graph.pending.len() {
+        graph.ids.insert(oid,id)
+        graph.pending.push(v)
+        vm.stack.push(v)
+    }
+    nw_array(mut vm,[val_num(3.0),val_num(id.to_f64())])
+}
+
+priv fn nw_record(mut vm: Vm, mut graph: NworkerGraph, v: Slot) -> Slot
+    needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    let oid = val_as_id(v).to_u64()
+    let kind = vm.heap.objs[oid].kind
+    let index = vm.heap.objs[oid].payload.to_u64()
+    if kind == KIND_STORAGE {
+        let bytes = bi_typed_b64_encode(vm.heap.storages[index].data,false,true)
+        let data = nd_str(mut vm,bytes)
+        return nw_array(mut vm,[val_num(1.0),data])
+    }
+    if kind == KIND_TYPED_VIEW {
+        let view = vm.heap.typed_views[index]
+        let buffer = nd_get(mut vm,v,"buffer")
+        let backing = nw_ref(mut vm,mut graph,buffer)
+        let name = nd_str(mut vm,if view.elem_kind == ELEM_DATA_VIEW { "DataView" } else { bi_typed_kind_name(view.elem_kind) })
+        let length = if view.elem_kind == ELEM_DATA_VIEW { view.byte_len } else { view.elem_len }
+        return nw_array(mut vm,[val_num(2.0),name,backing,val_num(view.byte_offset.to_f64()),val_num(length.to_f64())])
+    }
+    if kind == KIND_DATE {
+        let time = val_num(vm.heap.dates[index])
+        let scalar = nw_ref(mut vm,mut graph,time)
+        return nw_array(mut vm,[val_num(3.0),scalar])
+    }
+    if kind == KIND_REGEXP {
+        let source = nd_get(mut vm,v,"source")
+        let flags = nd_get(mut vm,v,"flags")
+        return nw_array(mut vm,[val_num(4.0),source,flags])
+    }
+    let fields: Vec<Slot> = []
+    if kind == KIND_MAP || kind == KIND_SET {
+        for i in 0u64..vm.heap.maps[index].entries.len() {
+            if !vm.heap.maps[index].entries[i].alive { continue }
+            let key = vm.heap.maps[index].entries[i].key
+            let value = vm.heap.maps[index].entries[i].val
+            fields.push(nw_ref(mut vm,mut graph,key))
+            if kind == KIND_MAP { fields.push(nw_ref(mut vm,mut graph,value)) }
+            if vm.has_exception || vm.has_fatal { return SLOT_UNDEF }
+        }
+        let data = nw_array(mut vm,fields)
+        return nw_array(mut vm,[val_num(if kind == KIND_MAP { 5.0 } else { 6.0 }),data])
+    }
+    let .Some(keys) = bi_core_own_keys_vec(mut vm,v,false,false) else { return SLOT_UNDEF }
+    for k in keys {
+        let value = ops_get_prop(mut vm,v,k.key,false) ?? SLOT_UNDEF
+        if vm.has_exception || vm.has_fatal { return SLOT_UNDEF }
+        let _ = nd_root(mut vm,value)
+        fields.push(val_str(k.key))
+        fields.push(nw_ref(mut vm,mut graph,value))
+        if vm.has_exception || vm.has_fatal { return SLOT_UNDEF }
+    }
+    let data = nw_array(mut vm,fields)
+    if kind == KIND_ARRAY {
+        let len = bi_arr_len(mut vm,v)
+        return nw_array(mut vm,[val_num(7.0),data,val_num(len.to_f64())])
+    }
+    nw_array(mut vm,[val_num(8.0),data])
+}
+
+priv fn nw_pack(mut vm: Vm, root: Slot) -> Slot
+    needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    let graph = NworkerGraph { ids: Map.new<u32,u64>(), pending: [] }
+    let first = nw_ref(mut vm,mut graph,root)
+    let records: Vec<Slot> = []
+    while records.len() < graph.pending.len() {
+        if vm.has_exception || !vm_check_limits(mut vm,1u64) { return SLOT_UNDEF }
+        let next = graph.pending[records.len()]
+        records.push(nw_record(mut vm,mut graph,next))
+    }
+    if vm.has_exception || vm.has_fatal { return SLOT_UNDEF }
+    let rows = nw_array(mut vm,records)
+    let document = nw_array(mut vm,[first,rows])
+    let .Some(id) = bi_json_stringify_value(mut vm,document,SLOT_UNDEF,false,[],false,"",32u32,true) else { return SLOT_UNDEF }
+    nd_root(mut vm,val_str(id))
+}
+
+priv fn nw_read_ref(mut vm: Vm, objects: Vec<Slot>, value: Slot) -> Slot
+    needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    if !bi_arr_is_array(vm,value) { return value }
+    let tag = bi_arr_get(mut vm,value,0u64)
+    let data = bi_arr_get(mut vm,value,1u64)
+    if !val_is_num(tag) || val_as_num(tag) == 0.0 { return SLOT_UNDEF }
+    if val_as_num(tag) == 3.0 {
+        if val_is_num(data) && val_as_num(data) >= 0.0 && val_as_num(data) < objects.len().to_f64() {
+            return objects[val_as_num(data).to_u64()]
+        }
+        vm_throw_type(mut vm,"Invalid worker reference")
+        return SLOT_UNDEF
+    }
+    let convert = nd_global(mut vm,if val_as_num(tag) == 1.0 { "BigInt" } else { "Number" })
+    nd_call(mut vm,convert,SLOT_UNDEF,[data])
+}
+
+priv fn nw_unpack(mut vm: Vm, text: Slot) -> Slot
+    needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    if vm.has_exception || !val_is_str(text) { return SLOT_UNDEF }
+    let .Some(doc) = bi_json_parse_id(mut vm,val_as_id(text),true) else { return SLOT_UNDEF }
+    vm.stack.push(doc)
+    let root = bi_arr_get(mut vm,doc,0u64)
+    let records = bi_arr_get(mut vm,doc,1u64)
+    if !bi_arr_is_array(vm,records) { vm_throw_type(mut vm,"Invalid worker records"); return SLOT_UNDEF }
+    let n = bi_arr_len(mut vm,records)
+    let objects = Vec.filled<Slot>(n,SLOT_UNDEF)
+    // Allocate shells before resolving back-references. Views need their backing
+    // stores in place, and the containers in turn may hold views.
+    for pass in 0u64..3u64 {
+        for i in 0u64..n {
+            if vm.has_exception || !vm_check_limits(mut vm,1u64) { return SLOT_UNDEF }
+            let rec = bi_arr_get(mut vm,records,i)
+            let type_id = bi_arr_get(mut vm,rec,0u64)
+            if !val_is_num(type_id) || val_as_num(type_id) < 1.0 || val_as_num(type_id) > 8.0 {
+                vm_throw_type(mut vm,"Invalid worker record")
+                return SLOT_UNDEF
+            }
+            let tag = val_as_num(type_id).to_u32()
+            let data = bi_arr_get(mut vm,rec,1u64)
+            let extra = bi_arr_get(mut vm,rec,2u64)
+            if pass == 0 {
+                let obj = SLOT_UNDEF
+                if tag == 1 {
+                    let encoded = nd_text(mut vm,data)
+                    let .Some(bytes) = bi_typed_b64_parse(mut vm,encoded,false,1u32,"worker") else { return SLOT_UNDEF }
+                    let proto = vm.protos.array_buffer_proto.to_i32()
+                    let id = heap_alloc_storage(mut vm.heap,proto,move bytes)
+                    let storage = vm.heap.objs[id].payload
+                    vm.heap.storages[storage].buffer_obj = id.to_i32()
+                    obj = val_obj(id)
+                } else if tag == 3 {
+                    let time = nw_read_ref(mut vm,objects,data)
+                    let date = nd_global(mut vm,"Date")
+                    obj = nd_new(mut vm,date,[time])
+                } else if tag == 4 {
+                    let re = nd_global(mut vm,"RegExp")
+                    obj = nd_new(mut vm,re,[data,extra])
+                } else if tag == 5 { obj = bi_col_map_construct(mut vm,[],true) }
+                else if tag == 6 { obj = bi_col_set_construct(mut vm,[],true) }
+                else if tag == 7 { obj = bi_arr_construct(mut vm,[extra]) }
+                else if tag == 8 { obj = nd_obj(mut vm) }
+                objects[i] = nd_root(mut vm,obj)
+            } else if pass == 1 && tag == 2 {
+                let name = nd_text(mut vm,data)
+                let valid = name == "DataView"
+                for kind in [ELEM_I8,ELEM_U8,ELEM_U8C,ELEM_I16,ELEM_U16,ELEM_I32,ELEM_U32,ELEM_F16,ELEM_F32,ELEM_F64,ELEM_BIG_I64,ELEM_BIG_U64] {
+                    if name == bi_typed_kind_name(kind) { valid = true; break }
+                }
+                if !valid { vm_throw_type(mut vm,"Invalid worker view"); return SLOT_UNDEF }
+                let ctor = nd_global(mut vm,name)
+                let buffer = nw_read_ref(mut vm,objects,extra)
+                let offset = bi_arr_get(mut vm,rec,3u64)
+                let len = bi_arr_get(mut vm,rec,4u64)
+                objects[i] = nd_new(mut vm,ctor,[buffer,offset,len])
+            } else if pass == 2 && tag >= 5 {
+                let target = objects[i]
+                let len = bi_arr_len(mut vm,data)
+                let j = 0u64
+                while j < len && !vm.has_exception && !vm.has_fatal {
+                    let k = bi_arr_get(mut vm,data,j)
+                    j += 1u64
+                    let key = nw_read_ref(mut vm,objects,k)
+                    let value = SLOT_UNDEF
+                    if tag != 6 {
+                        let v = bi_arr_get(mut vm,data,j)
+                        value = nw_read_ref(mut vm,objects,v)
+                        j += 1u64
+                    }
+                    if tag == 5 || tag == 6 {
+                        let payload = vm.heap.objs[val_as_id(target)].payload
+                        bi_col_omap_set_fast(mut vm,payload,key,value)
+                    } else if val_is_str(key) {
+                        let id = val_as_id(key)
+                        if tag == 7 && str_parse_array_index(vm.strs,id) is .Some(index) {
+                            let _ = bi_arr_put(mut vm,target,index.to_u64(),value)
+                        } else { vm_define_data_field(mut vm,target,id,false,value) }
+                    }
+                }
+            }
+        }
+    }
+    nw_read_ref(mut vm,objects,root)
+}

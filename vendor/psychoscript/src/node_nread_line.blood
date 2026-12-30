@@ -1,0 +1,302 @@
+namespace ps
+
+priv fn nfrl_readline_module(mut vm: Vm) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    let exports = nd_obj(mut vm)
+    let promises = nd_obj(mut vm)
+    let events = nd_load(mut vm,"events")
+    let proto = nfrl_class(mut vm,exports,"Interface",4800u64,events)
+    let base = nd_get(mut vm,exports,"Interface")
+    let async_proto = nfrl_class(mut vm,promises,"Interface",4801u64,base)
+    let readline = nfrl_class(mut vm,promises,"Readline",7710u64,SLOT_UNDEF)
+    nd_method(mut vm,exports,"createInterface",4802u64,0u8)
+    nd_method(mut vm,promises,"createInterface",4803u64,0u8)
+    for item in [("clearLine",7701u64,2u8),("clearScreenDown",7702u64,2u8),("cursorTo",7703u64,3u8),("moveCursor",7704u64,3u8),("emitKeypressEvents",7705u64,2u8)] {
+        nd_method(mut vm,exports,item.0,item.1,item.2)
+    }
+    nd_set(mut vm,exports,"promises",promises)
+    for item in [("_feed",4804u64,1u8),("_line",4805u64,1u8),("getPrompt",4806u64,0u8),("setPrompt",4807u64,1u8),("prompt",4808u64,0u8),("pause",4809u64,0u8),("resume",4810u64,0u8),("question",4811u64,3u8),("close",4812u64,0u8),("write",7700u64,2u8),("clearLine",7701u64,2u8),("clearScreenDown",7702u64,1u8),("cursorTo",7703u64,3u8),("moveCursor",7704u64,3u8),("getCursorPos",7706u64,0u8)] {
+        let f = nd_func(mut vm,item.0,item.1,item.2)
+        nd_hide(mut vm,proto,item.0,f)
+    }
+    let question = nd_func(mut vm,"question",4813u64,2u8)
+    nd_hide(mut vm,async_proto,"question",question)
+    let iterator = nd_func(mut vm,"[Symbol.asyncIterator]",4814u64,0u8)
+    bi_core_def_sym(mut vm,val_as_id(proto),SYM_ASYNC_ITERATOR,iterator,PROP_HIDDEN)
+    let symbol = nd_global(mut vm,"Symbol")
+    let dispose = nd_get(mut vm,symbol,"dispose")
+    if val_is_sym(dispose) {
+        let close = nd_func(mut vm,"[Symbol.dispose]",7717u64,0u8)
+        bi_core_def_sym(mut vm,val_as_id(proto),val_as_id(dispose),close,PROP_HIDDEN)
+    }
+    for item in [("clearLine",7711u64,2u8),("clearScreenDown",7712u64,1u8),("cursorTo",7713u64,3u8),("moveCursor",7714u64,3u8),("commit",7715u64,0u8),("rollback",7716u64,0u8)] {
+        let f = nd_func(mut vm,item.0,item.1,item.2)
+        nd_hide(mut vm,readline,item.0,f)
+    }
+    nd_set(mut vm,promises,"Readline",readline)
+    exports
+}
+
+priv fn nfrl_line_new(mut vm: Vm, opts: Slot, out: Slot, promises: bool) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    let obj = nfrl_instance(mut vm,"Interface",promises)
+    let events = nd_load(mut vm,"events")
+    let _ = nd_call(mut vm,events,obj,[])
+    let input = if val_is_nullish(opts) { SLOT_UNDEF } else { nd_get(mut vm,opts,"input") }
+    let prompt = nd_str(mut vm,"> ")
+    let output = out
+    if ops_truthy(vm,input) {
+        output = nd_get(mut vm,opts,"output")
+        prompt = nfrl_option(mut vm,opts,"prompt",prompt)
+    } else { input = opts }
+    nd_set(mut vm,obj,"input",input)
+    nd_set(mut vm,obj,"output",output)
+    nd_set(mut vm,obj,"_prompt",prompt)
+    let output_tty = if val_is_nullish(output) { SLOT_FALSE } else { nd_get(mut vm,output,"isTTY") }
+    let terminal = nfrl_option(mut vm,opts,"terminal",val_bool(ops_truthy(vm,output_tty)))
+    nd_set(mut vm,obj,"terminal",terminal)
+    let crlf = nfrl_option(mut vm,opts,"crlfDelay",val_num(100.0))
+    let crlf_n = ops_to_number(mut vm,crlf) ?? 100.0
+    nd_set(mut vm,obj,"crlfDelay",val_num(if crlf_n < 100.0 { 100.0 } else { crlf_n }))
+    let history_size = nfrl_option(mut vm,opts,"historySize",val_num(30.0))
+    nd_set(mut vm,obj,"historySize",history_size)
+    nd_set(mut vm,obj,"removeHistoryDuplicates",nfrl_option(mut vm,opts,"removeHistoryDuplicates",SLOT_FALSE))
+    nd_set(mut vm,obj,"escapeCodeTimeout",nfrl_option(mut vm,opts,"escapeCodeTimeout",val_num(500.0)))
+    nd_set(mut vm,obj,"tabSize",nfrl_option(mut vm,opts,"tabSize",val_num(8.0)))
+    nd_hide(mut vm,obj,"_completer",nfrl_option(mut vm,opts,"completer",SLOT_UNDEF))
+    let history = nevt_array(mut vm,[])
+    nd_set(mut vm,obj,"history",history)
+    let empty = nd_str(mut vm,"")
+    nd_set(mut vm,obj,"_tail",empty)
+    nd_set(mut vm,obj,"line",empty)
+    nd_set(mut vm,obj,"closed",SLOT_FALSE)
+    for key in ["_lines","_waiters"] {
+        let arr = nevt_array(mut vm,[])
+        nd_set(mut vm,obj,key,arr)
+    }
+    let decoder_ctor = nd_global(mut vm,"TextDecoder")
+    let decoder = nd_new(mut vm,decoder_ctor,[])
+    nd_hide(mut vm,obj,"_decoder",decoder)
+    for item in [("_data",4820u64,1u8),("_end",4821u64,0u8),("_error",4822u64,1u8)] {
+        let f = nd_closure(mut vm,"",item.1,item.2,obj)
+        nd_set(mut vm,obj,item.0,f)
+    }
+    nfrl_line_listen(mut vm,obj,true)
+    obj
+}
+
+priv fn nfrl_line_listen(mut vm: Vm, obj: Slot, add: bool) needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    let input = nd_get(mut vm,obj,"input")
+    if val_is_nullish(input) { return }
+    for pair in [("data","_data"),("end","_end"),("error","_error")] {
+        let cb = nd_get(mut vm,obj,pair.1)
+        let method = if !add { "off" } else if pair.0 == "end" { "once" } else { "on" }
+        nfrl_event(mut vm,input,method,pair.0,cb)
+    }
+}
+
+priv fn nfrl_history(mut vm: Vm, obj: Slot, line: Slot) needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    if !nfrl_flag(mut vm,obj,"terminal") || !val_is_str(line) || str_len_utf16(vm.strs,val_as_id(line)) == 0 { return }
+    let history = nd_get(mut vm,obj,"history")
+    if !val_is_obj(history) { return }
+    let history_size = nd_get(mut vm,obj,"historySize")
+    let size = ops_to_number(mut vm,history_size) ?? 0.0
+    if size <= 0.0 { return }
+    if nfrl_flag(mut vm,obj,"removeHistoryDuplicates") {
+        let n = bi_core_array_len(vm,val_as_id(history))
+        let i = 0u64
+        while i < n {
+            if ops_strict_eq(vm,bi_core_array_get(vm,val_as_id(history),i),line) {
+                let _ = nd_invoke(mut vm,history,"splice",[val_num(i.to_f64()),val_num(1.0)])
+                break
+            }
+            i += 1u64
+        }
+    }
+    let _ = nd_invoke(mut vm,history,"unshift",[line])
+    while bi_core_array_len(vm,val_as_id(history)).to_f64() > size { let _ = nd_invoke(mut vm,history,"pop",[]) }
+}
+
+priv fn nfrl_line_write(mut vm: Vm, obj: Slot, data: Slot, key: Slot) needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    let ctrl = if val_is_obj(key) { nd_get(mut vm,key,"ctrl") } else { SLOT_FALSE }
+    if val_is_obj(key) && ops_truthy(vm,ctrl) {
+        let key_name = nd_get(mut vm,key,"name")
+        let name = nd_text(mut vm,key_name)
+        if name == "c" { nfrl_emit(mut vm,obj,"SIGINT",[]); return }
+        if name == "d" { let _ = nd_invoke(mut vm,obj,"close",[]); return }
+    }
+    let text = data
+    if !val_is_str(text) {
+        let decoder = nd_get(mut vm,obj,"_decoder")
+        let opts = nd_obj(mut vm)
+        nd_set(mut vm,opts,"stream",SLOT_TRUE)
+        text = nd_invoke(mut vm,decoder,"decode",[data,opts])
+    }
+    if val_is_str(text) { nfrl_feed(mut vm,obj,text) }
+}
+
+priv fn nfrl_control(mut vm: Vm, obj: Slot, op: u64, args: Vec<Slot>) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    let own_output = nd_get(mut vm,obj,"output")
+    let readline_output = nd_get(mut vm,obj,"_output")
+    let static_call = val_is_nullish(own_output) && val_is_nullish(readline_output)
+    let output = if static_call { bi_core_arg(args,0u64) } else if !val_is_nullish(readline_output) { readline_output } else { own_output }
+    if val_is_nullish(output) { return SLOT_FALSE }
+    let start = if static_call { 1u64 } else { 0u64 }
+    let name = if op == 4824 || op == 4831 { "clearLine" } else if op == 4825 || op == 4832 { "clearScreenDown" } else if op == 4826 || op == 4833 { "cursorTo" } else { "moveCursor" }
+    let method = nd_get(mut vm,output,name)
+    let call_args: Vec<Slot> = []
+    let limit = args.len()
+    let i = start
+    while i < limit { call_args.push(args[i]); i += 1u64 }
+    if ops_is_callable(vm,method) { return nd_call(mut vm,method,output,call_args) }
+    let callback = SLOT_UNDEF
+    if call_args.len() > 0 && ops_is_callable(vm,call_args[call_args.len()-1u64]) { callback = call_args[call_args.len()-1u64] }
+    let seq = if op == 4824 || op == 4831 {
+        let dir = ops_to_number(mut vm,if call_args.len() > 0 { call_args[0u64] } else { val_num(0.0) }) ?? 0.0
+        if dir < 0.0 { "\x1b[1K" } else if dir > 0.0 { "\x1b[0K" } else { "\x1b[2K" }
+    } else if op == 4825 || op == 4832 { "\x1b[0J" }
+    else if op == 4826 || op == 4833 {
+        let x = ops_to_number(mut vm,if call_args.len() > 0 { call_args[0u64] } else { val_num(0.0) }) ?? 0.0
+        let y = ops_to_number(mut vm,if call_args.len() > 1 { call_args[1u64] } else { val_num(0.0) })
+        if y is .Some(row) { "\x1b[${row.to_i64()+1i64};${x.to_i64()+1i64}H" } else { "\x1b[${x.to_i64()+1i64}G" }
+    } else {
+        let dx = ops_to_number(mut vm,if call_args.len() > 0 { call_args[0u64] } else { val_num(0.0) }) ?? 0.0
+        let dy = ops_to_number(mut vm,if call_args.len() > 1 { call_args[1u64] } else { val_num(0.0) }) ?? 0.0
+        let h = if dx > 0.0 { "\x1b[${dx.to_i64()}C" } else if dx < 0.0 { "\x1b[${(-dx).to_i64()}D" } else { "" }
+        let v = if dy > 0.0 { "\x1b[${dy.to_i64()}B" } else if dy < 0.0 { "\x1b[${(-dy).to_i64()}A" } else { "" }
+        "${h}${v}"
+    }
+    let write = nd_get(mut vm,output,"write")
+    if !ops_is_callable(vm,write) { return SLOT_FALSE }
+    let encoded = nd_str(mut vm,seq)
+    let result = nd_call(mut vm,write,output,[encoded])
+    if ops_is_callable(vm,callback) { nfrl_next(mut vm,[callback]) }
+    result
+}
+
+priv fn nfrl_keypress(mut vm: Vm, env: Slot, data: Slot) needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    let stream = nd_get(mut vm,env,"stream")
+    let text = if val_is_str(data) { data } else {
+        let decoder = nd_get(mut vm,env,"decoder")
+        let options = nd_obj(mut vm)
+        nd_set(mut vm,options,"stream",SLOT_TRUE)
+        nd_invoke(mut vm,decoder,"decode",[data,options])
+    }
+    if !val_is_str(text) { return }
+    let units = str_to_utf16(vm.strs,val_as_id(text))
+    let index = 0u64
+    while index < units.len() {
+        let unit = units[index]
+        let sequence = val_str(str_slice_utf16(mut vm.strs,val_as_id(text),index,index+1u64))
+        let key = nd_obj(mut vm)
+        let code = unit.to_u64()
+        let name = if code == 3u64 { "c" } else if code == 4u64 { "d" } else if code == 13u64 { "return" } else if code == 9u64 { "tab" } else if code == 8u64 || code == 127u64 { "backspace" } else if code == 27u64 { "escape" } else { "" }
+        let key_name = nd_str(mut vm,name)
+        nd_set(mut vm,key,"sequence",sequence)
+        nd_set(mut vm,key,"name",key_name)
+        nd_set(mut vm,key,"ctrl",val_bool(code < 32u64 && code != 9u64 && code != 13u64))
+        nd_set(mut vm,key,"meta",SLOT_FALSE)
+        nd_set(mut vm,key,"shift",SLOT_FALSE)
+        nfrl_emit(mut vm,stream,"keypress",[sequence,key])
+        index += 1u64
+    }
+}
+
+priv fn nfrl_extra(mut vm: Vm, op: u64, receiver: Slot, args: Vec<Slot>, ctor: bool) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    if op == 7700 { return nfrl_readline(mut vm,4823u64,receiver,args,ctor) }
+    if op >= 7701u64 && op <= 7706u64 { return nfrl_readline(mut vm,op - 2877u64,receiver,args,ctor) }
+    if op >= 7710u64 && op <= 7717u64 { return nfrl_readline(mut vm,op - 2880u64,receiver,args,ctor) }
+    vm_throw_type(mut vm,"Unknown readline operation")
+    SLOT_UNDEF
+}
+
+priv fn nfrl_receive(mut vm: Vm, obj: Slot, op: u64, data: Slot) needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    if op == 4822 { nfrl_emit(mut vm,obj,"error",[data]) }
+    else {
+        let decoder = nd_get(mut vm,obj,"_decoder")
+        let text = data
+        if op == 4821 { text = nd_invoke(mut vm,decoder,"decode",[]) }
+        else if !val_is_str(data) {
+            let opts = nd_obj(mut vm)
+            nd_set(mut vm,opts,"stream",SLOT_TRUE)
+            text = nd_invoke(mut vm,decoder,"decode",[data,opts])
+        }
+        let _ = nd_invoke(mut vm,obj,"_feed",[text])
+        if op == 4820 { return }
+        let tail = nd_get(mut vm,obj,"_tail")
+        if ops_truthy(vm,tail) { let _ = nd_invoke(mut vm,obj,"_line",[tail]) }
+    }
+    let _ = nd_invoke(mut vm,obj,"close",[])
+}
+
+priv fn nfrl_readline(mut vm: Vm, op: u64, obj: Slot, args: Vec<Slot>, ctor: bool) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    let a = bi_core_arg(args,0u64)
+    let b = bi_core_arg(args,1u64)
+    let env = nd_env(vm)
+    if op <= 4803 {
+        if op < 4802 && !ctor { vm_throw_type(mut vm,"Class constructor Interface cannot be invoked without 'new'"); return SLOT_UNDEF }
+        return nfrl_line_new(mut vm,a,b,op == 4801 || op == 4803)
+    }
+    if op == 4804 { nfrl_feed(mut vm,obj,a) }
+    else if op == 4805 { nfrl_line(mut vm,obj,a) }
+    else if op == 4806 { return nd_get(mut vm,obj,"_prompt") }
+    else if op == 4807 { nd_set(mut vm,obj,"_prompt",a) }
+    else if op == 4808 {
+        let prompt = nd_get(mut vm,obj,"_prompt")
+        nfrl_prompt(mut vm,obj,prompt)
+    } else if op == 4809 || op == 4810 {
+        let input = nd_get(mut vm,obj,"input")
+        let _ = nd_invoke(mut vm,input,if op == 4809 { "pause" } else { "resume" },[])
+        return obj
+    } else if op == 4811 {
+        let cb = if ops_is_callable(vm,b) { b } else { bi_core_arg(args,2u64) }
+        nfrl_question(mut vm,obj,a,cb)
+    } else if op == 4812 { nfrl_line_close(mut vm,obj) }
+    else if op == 4813 { return nfrl_question_promise(mut vm,obj,a,b) }
+    else if op == 4814 {
+        nd_set(mut vm,obj,"_iterating",SLOT_TRUE)
+        let result = nd_obj(mut vm)
+        for item in [("next",4815u64),("return",4816u64)] {
+            let f = nd_closure(mut vm,item.0,item.1,0u8,obj)
+            nd_set(mut vm,result,item.0,f)
+        }
+        return result
+    } else if op == 4815 || op == 4816 { return nfrl_line_next(mut vm,env,op == 4816) }
+    else if op == 4817 || op == 4818 { nfrl_answer(mut vm,env,a,op == 4818) }
+    else if op == 4823 { nfrl_line_write(mut vm,obj,a,b) }
+    else if op >= 4824 && op <= 4829 {
+        if op == 4829 {
+            let output = nd_get(mut vm,obj,"output")
+            let get = nd_get(mut vm,output,"getCursorPos")
+            if ops_is_callable(vm,get) { return nd_call(mut vm,get,output,[]) }
+            let pos = nd_obj(mut vm)
+            let cols = nd_get(mut vm,output,"columns")
+            let rows = nd_get(mut vm,output,"rows")
+            nd_set(mut vm,pos,"cols",cols)
+            nd_set(mut vm,pos,"rows",rows)
+            return pos
+        }
+        return nfrl_control(mut vm,obj,op,args)
+    }
+    else if op == 4828 {
+        let stream = a
+        if !val_is_obj(stream) { vm_throw_type(mut vm,"stream must be an EventEmitter"); return SLOT_UNDEF }
+        let existing = nd_get(mut vm,stream,"_readlineKeypress")
+        if !ops_is_callable(vm,existing) {
+            let key_env = nd_obj(mut vm)
+            nd_set(mut vm,key_env,"stream",stream)
+            let decoder_ctor = nd_global(mut vm,"TextDecoder")
+            let decoder = nd_new(mut vm,decoder_ctor,[])
+            nd_hide(mut vm,key_env,"decoder",decoder)
+            let listener = nd_closure(mut vm,"",4838u64,1u8,key_env)
+            nd_hide(mut vm,stream,"_readlineKeypress",listener)
+            nfrl_event(mut vm,stream,"on","data",listener)
+        }
+        return stream
+    }
+    else if op == 4830 { if !ctor { vm_throw_type(mut vm,"Class constructor Readline cannot be invoked without 'new'"); return SLOT_UNDEF }; let out = nfrl_instance(mut vm,"Readline",true); nd_set(mut vm,out,"_output",a); return out }
+    else if op >= 4831 && op <= 4834 { let _ = nfrl_control(mut vm,obj,op,args); return nevt_ready(mut vm,SLOT_UNDEF,false) }
+    else if op == 4835 || op == 4836 { return nevt_ready(mut vm,SLOT_UNDEF,false) }
+    else if op == 4838 { nfrl_keypress(mut vm,env,a) }
+    else if op == 4837 { nfrl_line_close(mut vm,obj) }
+    else { nfrl_receive(mut vm,env,op,a) }
+    SLOT_UNDEF
+}

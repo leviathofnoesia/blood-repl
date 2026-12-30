@@ -1,0 +1,148 @@
+namespace ps
+
+priv fn nintl_pattern_module(mut vm: Vm) -> Slot {
+    let out = nd_obj(mut vm)
+    let cls = nd_ctor(mut vm,"URLPattern",5200u64,0u8)
+    let proto = nd_obj(mut vm)
+    let id = val_as_id(proto)
+    bi_col_link(mut vm,val_as_id(cls),id)
+    nd_set(mut vm,out,"URLPattern",cls)
+    bi_core_method(mut vm,id,"test",BI_GLOBAL_FN,5201i64,0u8)
+    bi_core_method(mut vm,id,"exec",BI_GLOBAL_FN,5202i64,0u8)
+    bi_core_getter(mut vm,id,"hasRegExpGroups",BI_GLOBAL_FN,5203i64,0u32,0i64)
+    let keys = nintl_pattern_keys()
+    for i in 0u64..keys.len() {
+        let key = str_intern(mut vm.strs,keys[i])
+        let getter = nd_func(mut vm,keys[i],5210u64+i,0u8)
+        vm_define_accessor(mut vm,proto,key,false,getter,false)
+    }
+    out
+}
+
+priv fn nintl_copy_init(mut vm: Vm, input: Slot) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    let init = nd_obj(mut vm)
+    if val_is_obj(input) {
+        for k in nintl_pattern_keys() {
+            let value = nd_get(mut vm,input,k)
+            if !val_is_undef(value) { nd_set(mut vm,init,k,value) }
+        }
+    }
+    init
+}
+
+priv fn nintl_pattern_ctor(mut vm: Vm, input: Slot, second: Slot, third: Slot) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    let opts = if val_is_obj(second) { second } else { third }
+    let base = if val_is_obj(second) { SLOT_UNDEF } else { second }
+    let init = SLOT_UNDEF
+    if val_is_str(input) {
+        let source = nd_text(mut vm,input)
+        init = nintl_split(mut vm,source)
+        if val_is_undef(base) && val_is_undef(nd_get(mut vm,init,"protocol")) {
+            vm_throw_type(mut vm,"A relative pattern needs a base URL")
+            return SLOT_UNDEF
+        }
+    } else {
+        if !val_is_undef(base) { vm_throw_type(mut vm,"A base URL needs a string pattern"); return SLOT_UNDEF }
+        init = nintl_copy_init(mut vm,input)
+        if val_is_obj(input) { base = nd_get(mut vm,input,"baseURL") }
+    }
+    if !val_is_undef(base) { nintl_base(mut vm,init,base) }
+    if vm.has_exception { return SLOT_UNDEF }
+    let proto = nmime_field(mut vm,init,"protocol")
+    let protocol = nintl_normalize("protocol",proto)
+    let compiled = nd_obj(mut vm)
+    let any_regex = false
+    for k in nintl_pattern_keys() {
+        let value = nd_get(mut vm,init,k)
+        let raw = if val_is_undef(value) { "*" } else { nd_text(mut vm,value) }
+        let text = nintl_normalize(k,raw)
+        if k == "port" {
+            if (protocol == "http" || protocol == "ws") && text == "80" { text = "" }
+            if (protocol == "https" || protocol == "wss") && text == "443" { text = "" }
+        }
+        let fold = k == "pathname" && nmime_option(mut vm,opts,"ignoreCase",false)
+        let c = nintl_compile_part(mut vm,text,k,fold)
+        if vm.has_exception { return SLOT_UNDEF }
+        nd_set(mut vm,compiled,k,c)
+        if nmime_option(mut vm,c,"hasRegex",false) { any_regex = true }
+    }
+    let obj = nmime_instance(mut vm,"internal/urlpattern","URLPattern")
+    nd_hide(mut vm,obj,"!patternParts",compiled)
+    nd_hide(mut vm,obj,"!hasRegex",val_bool(any_regex))
+    obj
+}
+
+priv fn nintl_pattern_values(mut vm: Vm, input: Slot, base: Slot) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    if !val_is_obj(input) { return nintl_url_parts(mut vm,input,base) }
+    let base_url = nd_get(mut vm,input,"baseURL")
+    let values = if val_is_undef(base_url) { nd_obj(mut vm) } else { nintl_url_parts(mut vm,base_url,SLOT_UNDEF) }
+    if vm.has_exception { return SLOT_UNDEF }
+    for k in nintl_pattern_keys() {
+        let v = nd_get(mut vm,input,k)
+        if !val_is_undef(v) {
+            let raw = nd_text(mut vm,v)
+            nmime_put(mut vm,values,k,nintl_normalize(k,raw))
+        } else if val_is_undef(base_url) { nmime_put(mut vm,values,k,"") }
+    }
+    values
+}
+
+priv fn nintl_pattern_match(mut vm: Vm, parts: Slot, input: Slot, base: Slot, test_only: bool) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    if val_is_obj(input) && !val_is_undef(base) {
+        vm_throw_type(mut vm,"A base URL needs a string input")
+        return SLOT_UNDEF
+    }
+    let miss = if test_only { SLOT_FALSE } else { SLOT_NULL }
+    let values = nintl_pattern_values(mut vm,input,base)
+    if vm.has_exception {
+        if !vm.has_fatal { vm.has_exception = false; vm.exception = SLOT_UNDEF }
+        return miss
+    }
+    let out = nd_obj(mut vm)
+    if !test_only {
+        let inputs = nintl_array(mut vm)
+        bi_core_array_push(mut vm,val_as_id(inputs),input)
+        if !val_is_undef(base) { bi_core_array_push(mut vm,val_as_id(inputs),base) }
+        nd_set(mut vm,out,"inputs",inputs)
+    }
+    for k in nintl_pattern_keys() {
+        let c = nd_get(mut vm,parts,k)
+        let re = nd_get(mut vm,c,"re")
+        let value = nd_get(mut vm,values,k)
+        let captures = nd_invoke(mut vm,re,"exec",[value])
+        if vm.has_exception || !val_is_obj(captures) { return miss }
+        if !test_only {
+            let names = nd_get(mut vm,c,"names")
+            let groups = nd_obj(mut vm)
+            for i in 0u64..bi_core_array_len(vm,val_as_id(names)) {
+                let key = bi_core_array_get(vm,val_as_id(names),i)
+                let name = nd_text(mut vm,key)
+                let v = bi_core_array_get(vm,val_as_id(captures),i+1u64)
+                nd_set(mut vm,groups,name,v)
+            }
+            let result = nd_obj(mut vm)
+            nd_set(mut vm,result,"input",value)
+            nd_set(mut vm,result,"groups",groups)
+            nd_set(mut vm,out,k,result)
+        }
+    }
+    if test_only { SLOT_TRUE } else { out }
+}
+priv fn nintl_pattern_call(mut vm: Vm, op: u64, receiver: Slot, args: Vec<Slot>, ctor: bool) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    let input = bi_core_arg(args,0u64)
+    if op <= 5202 && val_is_undef(input) { input = nd_obj(mut vm) }
+    let base = bi_core_arg(args,1u64)
+    if op == 5200 {
+        if !ctor { vm_throw_type(mut vm,"URLPattern requires new"); return SLOT_UNDEF }
+        return nintl_pattern_ctor(mut vm,input,base,bi_core_arg(args,2u64))
+    }
+    let parts = nd_get(mut vm,receiver,"!patternParts")
+    if !val_is_obj(parts) { vm_throw_type(mut vm,"Invalid URLPattern receiver"); return SLOT_UNDEF }
+    if op == 5203 { return nd_get(mut vm,receiver,"!hasRegex") }
+    if op >= 5210 && op < 5218 {
+        let keys = nintl_pattern_keys()
+        let part = nd_get(mut vm,parts,keys[op-5210u64])
+        return nd_get(mut vm,part,"text")
+    }
+    nintl_pattern_match(mut vm,parts,input,base,op == 5201)
+}

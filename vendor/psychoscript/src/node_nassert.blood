@@ -1,0 +1,141 @@
+namespace ps
+
+priv fn nassert_module(mut vm: Vm, name: str) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    if name == "internal/equal" {
+        let module = nd_obj(mut vm)
+        nd_method(mut vm,module,"isDeepEqual",5930u64,2u8)
+        nd_method(mut vm,module,"isPartial",5931u64,2u8)
+        nd_method(mut vm,module,"diff",5932u64,2u8)
+        return module
+    }
+    let base = nd_func(mut vm,"assert",5900u64,2u8)
+    let strict = nd_func(mut vm,"strict",5900u64,2u8)
+    let error = nd_ctor(mut vm,"AssertionError",5902u64,1u8)
+    let parent = nd_global(mut vm,"Error")
+    let proto = nd_obj(mut vm)
+    let parent_proto = nd_get(mut vm,parent,"prototype")
+    na_inherit(mut vm,proto,parent_proto)
+    na_inherit(mut vm,error,parent)
+    nd_hide(mut vm,error,"prototype",proto)
+    nd_hide(mut vm,proto,"constructor",error)
+    let string_fn = nd_func(mut vm,"toString",5904u64,0u8)
+    nd_hide(mut vm,proto,"toString",string_fn)
+    nd_method(mut vm,base,"ok",5900u64,2u8)
+    nd_set(mut vm,base,"AssertionError",error)
+    nd_method(mut vm,base,"fail",5901u64,1u8)
+    for op in 5910u64..5919u64 { nd_method(mut vm,base,na_label(op),op,3u8) }
+    for op in [5920u64,5922u64,5921u64,5923u64,5924u64,5925u64,5926u64] {
+        nd_method(mut vm,base,na_label(op),op,if op < 5925 { 1u8 } else { 3u8 })
+    }
+    na_copy(mut vm,strict,base)
+    for op in 5910u64..5914u64 {
+        let target = if op < 5912 { op + 6u64 } else { op + 2u64 }
+        let method = nd_get(mut vm,base,na_label(target))
+        nd_set(mut vm,strict,na_label(op),method)
+    }
+    let klass = nd_ctor(mut vm,"Assert",5903u64,0u8)
+    let prototype = nd_obj(mut vm)
+    nd_hide(mut vm,prototype,"constructor",klass)
+    nd_hide(mut vm,klass,"prototype",prototype)
+    for obj in [base,strict] {
+        nd_set(mut vm,obj,"strict",strict)
+        nd_set(mut vm,obj,"Assert",klass)
+    }
+    base
+}
+
+priv fn na_inherit(mut vm: Vm, target: Slot, proto: Slot) {
+    if val_is_obj(target) && val_is_obj(proto) { vm.heap.objs[val_as_id(target).to_u64()].proto = val_as_id(proto).to_i32() }
+}
+
+priv fn na_copy(mut vm: Vm, obj: Slot, base: Slot) needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    let keys = na_keys(mut vm,base,false)
+    for k in keys {
+        let key = str_get_utf8(vm.strs,k.key)
+        if key == "strict" || key == "Assert" { continue }
+        let f = nd_get(mut vm,base,key)
+        if ops_is_callable(vm,f) { nd_set(mut vm,obj,key,f) }
+    }
+}
+
+priv fn na_label(op: u64) -> str {
+    match op {
+        5910 => "equal", 5911 => "notEqual", 5912 => "deepEqual", 5913 => "notDeepEqual",
+        5914 => "deepStrictEqual", 5915 => "notDeepStrictEqual", 5916 => "strictEqual",
+        5917 => "notStrictEqual", 5918 => "partialDeepStrictEqual", 5920 => "throws",
+        5921 => "doesNotThrow", 5922 => "rejects", 5923 => "doesNotReject",
+        5924 => "ifError", 5925 => "match", 5926 => "doesNotMatch", _ => "fail",
+    }
+}
+
+priv fn nassert_call(mut vm: Vm, op: u64, receiver: Slot, args: Vec<Slot>, ctor: bool) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    let a = bi_core_arg(args,0u64)
+    let b = bi_core_arg(args,1u64)
+    let c = bi_core_arg(args,2u64)
+    if op == 5930 {
+        let o = bi_core_arg(args,3u64)
+        let skip = o.raw == SLOT_TRUE.raw
+        if !skip && !val_is_nullish(o) {
+            let option = nd_get(mut vm,o,"skipPrototype")
+            skip = ops_truthy(vm,option)
+        }
+        let strict = val_is_undef(c) || ops_truthy(vm,c)
+        return val_bool(na_deep(mut vm,a,b,strict,false,skip))
+    }
+    if op == 5931 { return val_bool(na_deep(mut vm,a,b,true,true,false)) }
+    if op == 5932 { return na_diff_array(mut vm,a,b) }
+    if op == 5900 {
+        if ops_truthy(vm,a) { return SLOT_UNDEF }
+        let message = b
+        let generated = val_is_nullish(b)
+        if args.len() == 0 {
+            message = nd_str(mut vm,"No value argument passed to `assert.ok()`")
+        } else if generated {
+            let s = na_show(mut vm,a)
+            message = nd_str(mut vm,"The expression evaluated to a falsy value:\n\n  assert($s)\n")
+        } else if na_error_value(mut vm,b) { vm_throw(mut vm,b); return SLOT_UNDEF }
+        message = na_format(mut vm,message,args,2u64)
+        return na_raise(mut vm,a,SLOT_TRUE,"==",message,val_bool(generated))
+    }
+    if op == 5901 {
+        if na_error_value(mut vm,a) { vm_throw(mut vm,a); return SLOT_UNDEF }
+        let message = if val_is_nullish(a) { nd_str(mut vm,"Failed") } else { a }
+        return na_raise(mut vm,SLOT_UNDEF,SLOT_UNDEF,"fail",message,val_bool(val_is_undef(a)))
+    }
+    if op == 5902 || op == 5903 {
+        if !ctor {
+            let label = if op == 5902 { "AssertionError" } else { "Assert" }
+            vm_throw_type(mut vm,"Class constructor $label cannot be invoked without 'new'")
+            return SLOT_UNDEF
+        }
+        if op == 5902 { return na_error_options(mut vm,a) }
+        let options = if val_is_undef(a) { nd_obj(mut vm) } else { a }
+        let flag = nd_get(mut vm,options,"strict")
+        let base = nd_load(mut vm,"assert")
+        if flag.raw != SLOT_FALSE.raw { base = nd_get(mut vm,base,"strict") }
+        let obj = if val_is_obj(receiver) { receiver } else { nd_obj(mut vm) }
+        let module = nd_load(mut vm,"assert")
+        let klass = nd_get(mut vm,module,"Assert")
+        let proto = nd_get(mut vm,klass,"prototype")
+        na_inherit(mut vm,obj,proto)
+        na_copy(mut vm,obj,base)
+        nd_hide(mut vm,obj,"_options",options)
+        return obj
+    }
+    if op == 5904 {
+        let name = na_field(mut vm,receiver,"name")
+        let code = na_field(mut vm,receiver,"code")
+        let message = na_field(mut vm,receiver,"message")
+        return nd_str(mut vm,"$name [$code]: $message")
+    }
+    if op >= 5920 { return na_expect_call(mut vm,op,args) }
+    if args.len() < 2 {
+        return na_bad(mut vm,"ERR_MISSING_ARGS","The \"actual\" and \"expected\" arguments must be specified")
+    }
+    let same = if op <= 5911 { na_same(mut vm,a,b,false) }
+        else if op == 5916 || op == 5917 { bi_core_same_value(vm,a,b) }
+        else { na_deep(mut vm,a,b,op >= 5914,op == 5918,false) }
+    if vm.has_exception || same == (op % 2u64 == 0) { return SLOT_UNDEF }
+    let operator = if op == 5910 { "==" } else if op == 5911 { "!=" } else { na_label(op) }
+    na_fail(mut vm,a,b,operator,c,args)
+}

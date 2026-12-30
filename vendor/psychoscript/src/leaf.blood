@@ -1,0 +1,105 @@
+namespace ps
+
+// A method name alone proves nothing. Only inline an own data property
+// that still holds the engine's native square root, never a getter or proxy.
+priv fn native_sqrt(vm: Vm, global: Inst, method: Inst) -> bool {
+    if global.op != OP_GET_GLOBAL || method.op != OP_GET_METHOD || global.a.to_u64() >= vm.program.globals.len() { return false }
+    let .Some(obj) = vm.globals.lookup(vm.program.globals[global.a]) else { return false }
+    if !val_is_obj(obj) { return false }
+    let id = val_as_id(obj)
+    if vm.heap.objs[id].kind != KIND_ORDINARY { return false }
+    let at = obj_find_prop(vm.heap, id, method.a, false)
+    if at < 0i64 { return false }
+    let prop = vm.heap.objs[id].props[at.to_u64()]
+    if (prop.flags & PROP_ACCESSOR) != 0u8 || !val_is_obj(prop.val) { return false }
+    let fnid = val_as_id(prop.val)
+    if vm.heap.objs[fnid].kind != KIND_NATIVE { return false }
+    let p = vm.heap.objs[fnid].payload
+    !vm.heap.natives[p].is_host && vm.heap.natives[p].native_id == BI_MATH && vm.heap.natives[p].data == BI_M_SQRT.to_i64()
+}
+
+// Compile a unary arithmetic function together with its caller's addition.
+// Require a complete, straight-line return with no reads except argument 0.
+priv fn inline_leaf(mut t: Trace, vm: Vm, callee: Slot) -> bool {
+    let cb = vm_prepare_fast_cb(vm, callee, SLOT_UNDEF)
+    if !cb.valid || cb.nparams != 1u32 || vm.frames.len() >= VM_MAX_CALL_DEPTH { return false }
+    let off = vm.proto_code_off[cb.proto_id]
+    let size = vm.program.protos[cb.proto_id].code.len()
+    let current = 9u32
+    let pc: u64 = 0
+    while pc < size && pc < 9u64 {
+        let ins = vm.code_flat[off + pc]
+        pc += 1u64
+        let op = ins.op
+        let a = ins.a
+        if current == 9u32 {
+            if op == OP_GET_LOCAL && a == 0 {
+                current = 1u32
+            } else if op == OP_ARITH_LOCALS && a <= 3u32 {
+                current = operation(mut t, a, 1u32, 1u32)
+            } else if (op == OP_LOCAL_MUL_I || op == OP_LOCAL_MUL_CONST) && a == 0 {
+                let k = if op == OP_LOCAL_MUL_I { ins.b.to_i32().to_f64() } else { val_as_num(vm.program.consts[ins.b]) }
+                let arg = invariant(mut t, k)
+                current = operation(mut t, BC_ARITH_MUL, 1u32, arg)
+            } else { return false }
+        } else if op == OP_RETURN {
+            let _ = operation(mut t, BC_ARITH_ADD, 0u32, current)
+            return !t.invalid
+        } else if (op == OP_ARITH_LOCAL_R || op == OP_ARITH_LOCAL_L) && ins.b == 0 {
+            current = if op == OP_ARITH_LOCAL_R { operation(mut t, a, current, 1u32) } else { operation(mut t, a, 1u32, current) }
+        } else if op == OP_ADD_I || op == OP_SUB_I || op == OP_MUL_I || op == OP_DIV_I {
+            let k = invariant(mut t, a.to_i32().to_f64())
+            let kind = if op == OP_ADD_I { 0u32 } else if op == OP_SUB_I { 1u32 } else if op == OP_MUL_I { 2u32 } else { 3u32 }
+            current = operation(mut t, kind, current, k)
+        } else { return false }
+    }
+    false
+}
+
+priv fn extra_trace(mut t: Trace, vm: Vm, base: u64, start: u64, end: u64) -> bool {
+    let len = end - start
+    let first = vm.code_flat[start]
+    let last = vm.code_flat[end - 1u64]
+    if len == 1 && (last.op == OP_INC_LOCAL || last.op == OP_DEC_LOCAL) {
+        let k = invariant(mut t, 1.0f64)
+        let _ = operation(mut t, if last.op == OP_INC_LOCAL { 0u32 } else { 1u32 }, 0u32, k)
+        return true
+    }
+    if len == 4 && first.op == OP_GET_LOCAL && first.a == t.acc && last.op == OP_SET_LOCAL && vm.code_flat[start + 1u64].op == OP_TO_NUMERIC {
+        let step = vm.code_flat[start + 2u64].op
+        if step != OP_INC && step != OP_DEC { return false }
+        let k = invariant(mut t, 1.0f64)
+        let _ = operation(mut t, if step == OP_INC { 0u32 } else { 1u32 }, 0u32, k)
+        return true
+    }
+    if last.op != OP_STR_APPEND_LOCAL && last.op != OP_ADD_LOCAL { return false }
+    if len == 2 && (first.op == OP_INT || first.op == OP_CONST) {
+        let k = if first.op == OP_INT { first.a.to_i32().to_f64() } else { val_as_num(vm.program.consts[first.a]) }
+        let rhs = invariant(mut t, k)
+        let _ = operation(mut t, BC_ARITH_ADD, 0u32, rhs)
+        return true
+    }
+    if len == 5 && native_sqrt(vm, first, vm.code_flat[start + 1u64]) {
+        let arg = vm.code_flat[start + 2u64]
+        let call = vm.code_flat[start + 3u64]
+        if arg.op == OP_GET_LOCAL && arg.a == t.index && call.op == OP_CALL && call.a == 1u32 {
+            t.plan = 0x4380u64
+            return true
+        }
+    }
+    if len != 3 || first.op != OP_GET_LOCAL || first.a != t.index { return false }
+    let call = vm.code_flat[start + 1u64]
+    if call.op == OP_MOD_I && call.a.to_i32() > 0 {
+        t.plan = 0x81u64
+        t.scalar = call.a.to_f64()
+        return true
+    }
+    if call.op == OP_CALL_LOCAL_1 && call.a != t.acc && call.a != t.index {
+        return inline_leaf(mut t, vm, vm.stack[base + call.a.to_u64()])
+    }
+    if call.op == OP_CALL_UPVAL_1 && vm.frames.len() > 0 {
+        let cell = vm_frame_upval(vm, vm.frames.len() - 1u64, call.a)
+        if cell.to_u64() < vm.cells.len() { return inline_leaf(mut t, vm, vm.cells[cell]) }
+    }
+    false
+}

@@ -1,0 +1,208 @@
+namespace ps
+
+priv fn nweb_result(mut vm: Vm, value: Slot, done: bool) -> Slot {
+    let r = nweb_obj(mut vm,"value",value)
+    nd_set(mut vm,r,"done",val_bool(done))
+    r
+}
+
+priv fn nweb_chunk(mut vm: Vm, q: Slot, value: Slot, closed: bool) needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    let v = nweb_result(mut vm,value,closed)
+    nweb_settle(mut vm,q,"result",v,false)
+}
+
+priv fn nweb_end(mut vm: Vm, s: Slot, failed: bool, e: Slot) needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    if nweb_text(mut vm,s,"state") != "readable" { return }
+    nweb_label(mut vm,s,"state",if failed { "errored" } else { "closed" })
+    if failed {
+        nd_set(mut vm,s,"error",e)
+        nweb_empty(mut vm,s,"queue")
+        nd_set(mut vm,s,"size",val_num(0.0))
+        nd_set(mut vm,s,"byob",SLOT_UNDEF)
+    }
+    let requests = nd_get(mut vm,s,"requests")
+    nweb_empty(mut vm,s,"requests")
+    let reader = nd_get(mut vm,s,"reader")
+    nweb_settle(mut vm,reader,"done",e,failed)
+    while nweb_len(vm,requests) > 0 {
+        let q = nweb_shift(mut vm,requests)
+        if failed { nweb_settle(mut vm,q,"result",e,true) }
+        else {
+            let empty = nweb_view_result(mut vm,q,0.0)
+            nweb_chunk(mut vm,q,empty,true)
+        }
+        if vm.has_exception || vm.has_fatal { return }
+    }
+    let onend = nd_get(mut vm,s,"onend")
+    if !val_is_nullish(onend) { let _ = nd_call(mut vm,onend,s,[]) }
+}
+
+priv fn nweb_finish(mut vm: Vm, s: Slot) needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    if !nweb_bool(mut vm,s,"closing") { return }
+    let queue = nd_get(mut vm,s,"queue")
+    if nweb_len(vm,queue) == 0 { nweb_end(mut vm,s,false,SLOT_UNDEF) }
+}
+
+priv fn nweb_pull(mut vm: Vm, s: Slot) needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    if nweb_text(mut vm,s,"state") != "readable" || nweb_bool(mut vm,s,"closing") || !nweb_bool(mut vm,s,"started") { return }
+    let source = nd_get(mut vm,s,"source")
+    if !nweb_bool(mut vm,source,"pull") { return }
+    let requests = nd_get(mut vm,s,"requests")
+    let room = nweb_room(mut vm,s)
+    if nweb_len(vm,requests) == 0 && val_as_num(room) <= 0.0 { return }
+    if nweb_bool(mut vm,s,"pulling") { nd_set(mut vm,s,"again",SLOT_TRUE); return }
+    nd_set(mut vm,s,"pulling",SLOT_TRUE)
+    let c = nd_get(mut vm,s,"controller")
+    let p = nweb_attempt(mut vm,source,"pull",[c])
+    let _ = nweb_then(mut vm,p,s,6151u64,6152u64)
+}
+
+priv fn nweb_serve(mut vm: Vm, s: Slot) needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    let requests = nd_get(mut vm,s,"requests")
+    let queue = nd_get(mut vm,s,"queue")
+    let bytes = nweb_bool(mut vm,s,"bytes")
+    while nweb_len(vm,requests) > 0 && nweb_len(vm,queue) > 0 && !vm.has_exception && !vm.has_fatal {
+        let q = nd_get(mut vm,requests,"0")
+        if nweb_bool(mut vm,q,"view") {
+            if !nweb_fill(mut vm,s,q,queue,requests) { return }
+        } else {
+            let _ = nweb_shift(mut vm,requests)
+            let chunk = nweb_shift(mut vm,queue)
+            let n = nweb_num(mut vm,chunk,if bytes { "length" } else { "size" })
+            nweb_add(mut vm,s,"size",-n)
+            let value = if bytes { chunk } else { nd_get(mut vm,chunk,"value") }
+            nweb_chunk(mut vm,q,value,false)
+        }
+    }
+}
+
+priv fn nweb_enqueue(mut vm: Vm, s: Slot, v: Slot) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    if nweb_bool(mut vm,s,"closing") || nweb_text(mut vm,s,"state") != "readable" { return nweb_wrong(mut vm,"Controller is already closed") }
+    let queue = nd_get(mut vm,s,"queue")
+    let requests = nd_get(mut vm,s,"requests")
+    if nweb_bool(mut vm,s,"bytes") {
+        let chunk = nweb_bytes(mut vm,v)
+        if vm.has_exception { return SLOT_UNDEF }
+        let len = nweb_num(mut vm,chunk,"length")
+        if len == 0.0 { return nweb_wrong(mut vm,"chunk ArrayBuffer is zero-length or detached") }
+        nweb_push(mut vm,queue,chunk)
+        nweb_add(mut vm,s,"size",len)
+        nd_set(mut vm,s,"byob",SLOT_UNDEF)
+    } else if nweb_len(vm,requests) > 0 && nweb_len(vm,queue) == 0 {
+        let q = nweb_shift(mut vm,requests)
+        nweb_chunk(mut vm,q,v,false)
+    } else {
+        let n = nweb_measure(mut vm,s,v)
+        if vm.has_exception {
+            let e = nweb_catch(mut vm)
+            nweb_end(mut vm,s,true,e)
+            return nweb_throw(mut vm,e)
+        }
+        let chunk = nweb_obj(mut vm,"value",v)
+        nd_set(mut vm,chunk,"size",val_num(n))
+        nweb_push(mut vm,queue,chunk)
+        nweb_add(mut vm,s,"size",n)
+    }
+    nweb_serve(mut vm,s)
+    nweb_pull(mut vm,s)
+    SLOT_UNDEF
+}
+
+priv fn nweb_ask(mut vm: Vm, s: Slot, q: Slot) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    nd_set(mut vm,s,"disturbed",SLOT_TRUE)
+    let result = nweb_reset(mut vm,q,"result")
+    let state = nweb_text(mut vm,s,"state")
+    if state == "errored" {
+        let e = nd_get(mut vm,s,"error")
+        nweb_done(mut vm,result,e,true)
+    } else if state == "closed" {
+        let empty = nweb_view_result(mut vm,q,0.0)
+        nweb_chunk(mut vm,q,empty,true)
+    } else {
+        let requests = nd_get(mut vm,s,"requests")
+        nweb_push(mut vm,requests,q)
+        nweb_serve(mut vm,s)
+        nweb_finish(mut vm,s)
+        nweb_pull(mut vm,s)
+    }
+    if vm.has_exception {
+        let e = nweb_catch(mut vm)
+        nweb_done(mut vm,result,e,true)
+    }
+    result
+}
+
+priv fn nweb_cancel(mut vm: Vm, s: Slot, reason: Slot) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    nd_set(mut vm,s,"disturbed",SLOT_TRUE)
+    let state = nweb_text(mut vm,s,"state")
+    if state == "closed" { return nweb_async(mut vm,SLOT_UNDEF) }
+    if state == "errored" {
+        let e = nd_get(mut vm,s,"error")
+        return nweb_fail(mut vm,e)
+    }
+    nweb_empty(mut vm,s,"queue")
+    nd_set(mut vm,s,"size",val_num(0.0))
+    nweb_end(mut vm,s,false,SLOT_UNDEF)
+    let source = nd_get(mut vm,s,"source")
+    let p = nweb_attempt(mut vm,source,"cancel",[reason])
+    nweb_then(mut vm,p,s,6127u64,0u64)
+}
+
+priv fn nweb_read_op(mut vm: Vm, op: u64, target: Slot, env: Slot, a: Slot, b: Slot) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    if op >= 6150 {
+        if op == 6152 { nweb_end(mut vm,env,true,a); return SLOT_UNDEF }
+        if op == 6150 { nd_set(mut vm,env,"started",SLOT_TRUE) }
+        else {
+            nd_set(mut vm,env,"pulling",SLOT_FALSE)
+            if !nweb_bool(mut vm,env,"again") { return SLOT_UNDEF }
+            nd_set(mut vm,env,"again",SLOT_FALSE)
+        }
+        nweb_pull(mut vm,env)
+        return SLOT_UNDEF
+    }
+    if op == 6132 {
+        let mode = nweb_opt(mut vm,a,"mode")
+        if val_is_undef(mode) { return nweb_make(mut vm,1u64,[target]) }
+        if nd_text(mut vm,mode) != "byob" { return nweb_badvalue(mut vm,"options.mode",mode) }
+        return nweb_make(mut vm,2u64,[target])
+    }
+    if op == 6133 { return nd_get(mut vm,target,"done") }
+    if op >= 6144 { return nweb_byob(mut vm,op,target,a) }
+    let reader = op >= 6134 && op <= 6137
+    let st = if reader { nd_get(mut vm,target,"_st") } else if op >= 6138 { nweb_state(mut vm,target) } else { target }
+    let q = nd_obj(mut vm)
+    if op == 6137 {
+        nweb_read_view(mut vm,q,a,b)
+        if vm.has_exception { return nweb_async(mut vm,SLOT_UNDEF) }
+    }
+    if reader && val_is_undef(st) {
+        if op == 6135 { return SLOT_UNDEF }
+        return nweb_blocked(mut vm,"The reader is not attached to a stream")
+    }
+    let s = nweb_state(mut vm,st)
+    if op == 6130 { return val_bool(nweb_bool(mut vm,s,"reader")) }
+    if op == 6131 && nweb_bool(mut vm,s,"reader") { return nweb_blocked(mut vm,"ReadableStream is locked") }
+    if op == 6131 || op == 6134 { return nweb_cancel(mut vm,s,a) }
+    if op == 6135 {
+        let e = nweb_invalid(mut vm,"Releasing reader")
+        let requests = nd_get(mut vm,s,"requests")
+        nweb_empty(mut vm,s,"requests")
+        nd_set(mut vm,s,"reader",SLOT_UNDEF)
+        nd_set(mut vm,s,"byob",SLOT_UNDEF)
+        nd_hide(mut vm,target,"_st",SLOT_UNDEF)
+        while nweb_len(vm,requests) > 0 && !vm.has_exception && !vm.has_fatal {
+            let pending = nweb_shift(mut vm,requests)
+            nweb_settle(mut vm,pending,"result",e,true)
+        }
+        if nweb_text(mut vm,s,"state") != "readable" { let _ = nweb_reset(mut vm,target,"done") }
+        nweb_settle(mut vm,target,"done",e,true)
+    } else if reader { return nweb_ask(mut vm,s,q) }
+    else if op == 6138 { return nweb_room(mut vm,s) }
+    else if op == 6139 { return nweb_enqueue(mut vm,s,a) }
+    else if op == 6140 {
+        if nweb_bool(mut vm,s,"closing") || nweb_text(mut vm,s,"state") != "readable" { return nweb_wrong(mut vm,"Controller is already closed") }
+        nd_set(mut vm,s,"closing",SLOT_TRUE)
+        nweb_finish(mut vm,s)
+    } else { nweb_end(mut vm,s,true,a) }
+    SLOT_UNDEF
+}

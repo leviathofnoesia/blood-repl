@@ -1,0 +1,293 @@
+namespace blood_repl
+
+// Raw memory shared with native code. Every address is a plain C pointer.
+priv shareable extern service Win {
+    fn aes_key(provider: u64, mut key: u64, object: u64, size: u32, @ptr secret: [u8], n: u32, flags: u32) -> i32 = "BCryptGenerateSymmetricKey"
+    fn aes_close(key: u64) -> i32 = "BCryptDestroyKey"
+    fn aes_encrypt(key: u64, @ptr data: [u8], n: u32, pad: u64, @ptr mut iv: [u8], iv_len: u32, @ptr mut output: [u8], cap: u32, mut count: u32, flags: u32) -> i32 = "BCryptEncrypt"
+    fn aes_decrypt(key: u64, @ptr data: [u8], n: u32, pad: u64, @ptr mut iv: [u8], iv_len: u32, @ptr mut output: [u8], cap: u32, mut count: u32, flags: u32) -> i32 = "BCryptDecrypt"
+    fn open_hash(mut provider: u64, @ptr algorithm: [u16], implementation: u64, flags: u32) -> i32 = "BCryptOpenAlgorithmProvider"
+    fn close_hash(provider: u64, flags: u32) -> i32 = "BCryptCloseAlgorithmProvider"
+    fn digest_len(provider: u64, @ptr property: [u16], mut n: u32, cap: u32, mut written: u32, flags: u32) -> i32 = "BCryptGetProperty"
+    fn hash_bytes(provider: u64, @ptr key: Option<[u8]>, size: u32, @ptr data: [u8], len: u32, @ptr mut out: [u8], cap: u32) -> i32 = "BCryptHash"
+    fn random_bytes(provider: u64, @ptr mut out: [u8], size: u32, flags: u32) -> i32 = "BCryptGenRandom"
+    fn find_byte(@ptr data: [u8], value: i32, size: u64) -> u64 = "memchr"
+    fn parse_ip(family: i32, @ptr text: [u16], @ptr mut out: [u8]) -> i32 = "InetPtonW"
+    fn query_file(file: u64, status: u64, out: u64, size: u32, kind: u32) -> i32 = "NtQueryInformationFile"
+    fn child_pipe(read_end: u64, write_end: u64, security: u64, size: u32) -> i32 = "CreatePipe"
+    fn child_read_pipe(file: u64, @ptr mut data: [u8], size: u32, mut done: u32, overlapped: u64) -> i32 = "ReadFile"
+    fn init_child_attrs(list: u64, count: u32, flags: u32, mut bytes: u64) -> i32 = "InitializeProcThreadAttributeList"
+    fn set_child_attr(list: u64, flags: u32, key: u64, data: u64, size: u64, prev: u64, returned: u64) -> i32 = "UpdateProcThreadAttribute"
+    fn drop_child_attrs(list: u64) = "DeleteProcThreadAttributeList"
+    fn end_child_job(job: u64, code: u32) -> i32 = "TerminateJobObject"
+
+    fn root_store(provider: u64, @ptr name: [u16]) -> u64 = "CertOpenSystemStoreW"
+    fn close_store(store: u64, flags: u32) -> i32 = "CertCloseStore"
+    fn next_certificate(store: u64, previous: u64) -> u64 = "CertEnumCertificatesInStore"
+    fn pem_text(bytes: u64, n: u32, flags: u32, output: u64, mut size: u32) -> i32 = "CryptBinaryToStringA"
+    fn cipher_list(table: u32, @ptr context: [u16], interface_id: u32, mut size: u32, mut result: u64) -> i32 = "BCryptEnumContextFunctions"
+    fn cipher_free(result: u64) = "BCryptFreeBuffer"
+    fn sch_cert(encoding: u32, @ptr der: [u8], size: u32) -> u64 = "CertCreateCertificateContext"
+    fn sch_property(cert: u64, key: u32, flags: u32, info: u64) -> i32 = "CertSetCertificateContextProperty"
+    fn sch_free_cert(cert: u64) -> i32 = "CertFreeCertificateContext"
+    fn sch_credentials(name: u64, @ptr package_name: [u16], role: u32, logon: u64, auth: u64, callback: u64, arg: u64, credentials: u64, expiry: u64) -> i32 = "AcquireCredentialsHandleW"
+    fn sch_free_credentials(credentials: u64) -> i32 = "FreeCredentialsHandle"
+    fn sch_delete(context: u64) -> i32 = "DeleteSecurityContext"
+    fn sch_accept(credentials: u64, old: u64, input: u64, request: u32, format: u32, context: u64, output: u64, mut flags: u32, expiry: u64) -> u32 = "AcceptSecurityContext"
+    fn sch_connect(credentials: u64, old: u64, target: u64, request: u32, reserved: u32, format: u32, input: u64, padding: u32, context: u64, output: u64, mut flags: u32, expiry: u64) -> u32 = "InitializeSecurityContextW"
+    fn sch_query(context: u64, attr: u32, out: u64) -> i32 = "QueryContextAttributesW"
+    fn sch_release(buffer: u64) -> i32 = "FreeContextBuffer"
+    fn sch_decrypt(context: u64, message: u64, seq: u32, qop: u64) -> u32 = "DecryptMessage"
+    fn sch_encrypt(context: u64, qop: u32, message: u64, seq: u32) -> i32 = "EncryptMessage"
+    fn sch_control(context: u64, token: u64) -> i32 = "ApplyControlToken"
+    fn sch_move(to: u64, from: u64, size: u64) -> u64 = "memmove"
+
+    fn ws_set_context(h: u64, key: u32, mut value: u64, bytes: u32) -> i32 = "WinHttpSetOption"
+    fn ws_option(h: u64, key: u32, data: u64, bytes: u32) -> i32 = "WinHttpSetOption"
+    fn ws_observe(h: u64, callback: u64, flags: u32, reserved: u64) -> u64 = "WinHttpSetStatusCallback"
+    fn ws_headers(req: u64, @ptr headers: [u16], size: u32, flags: u32) -> i32 = "WinHttpAddRequestHeaders"
+    fn ws_start(req: u64, headers: u64, count: u32, data: u64, size: u32, total: u32, ctx: u64) -> i32 = "WinHttpSendRequest"
+    fn ws_status(req: u64, level: u32, name: u64, mut status: u32, mut size: u32, index: u64) -> i32 = "WinHttpQueryHeaders"
+    fn ws_protocol(req: u64, level: u32, @ptr name: [u16], @ptr mut out: [u16], mut size: u32, index: u64) -> i32 = "WinHttpQueryHeaders"
+    fn ws_upgrade(req: u64, ctx: u64) -> u64 = "WinHttpWebSocketCompleteUpgrade"
+    fn ws_send(h: u64, kind: u32, data: u64, size: u32) -> u32 = "WinHttpWebSocketSend"
+    fn ws_receive(h: u64, data: u64, size: u32, received: u64, kind: u64) -> u32 = "WinHttpWebSocketReceive"
+    fn ws_close_code(h: u64, mut code: u16, @ptr mut reason: [u8], size: u32, mut received: u32) -> u32 = "WinHttpWebSocketQueryCloseStatus"
+    fn ws_shutdown(h: u64, code: u16, reason: u64, size: u32) -> u32 = "WinHttpWebSocketShutdown"
+
+    fn heap() -> u64 = "GetProcessHeap"
+    fn heap_alloc(heap: u64, flags: u32, size: u64) -> u64 = "HeapAlloc"
+    fn heap_free(heap: u64, flags: u32, address: u64) -> i32 = "HeapFree"
+    fn virtual_alloc(at: u64, size: u64, kind: u32, protect: u32) -> u64 = "VirtualAlloc"
+    fn copy(to: u64, from: u64, size: u64) -> u64 = "memcpy"
+    fn copy_in(to: u64, @ptr from: [u8], size: u64) -> u64 = "memcpy"
+    fn copy_out(@ptr mut to: [u8], from: u64, size: u64) -> u64 = "memcpy"
+    fn last_error() -> u32 = "GetLastError"
+    fn set_error(code: u32) = "SetLastError"
+    fn thread_id() -> u32 = "GetCurrentThreadId"
+    fn module(name: u64) -> u64 = "GetModuleHandleW"
+    fn proc(module: u64, name: std.ffi.CStr) -> u64 = "GetProcAddress"
+    fn proc_at(module: u64, name: u64) -> u64 = "GetProcAddress"
+    fn load_library(path: u64, reserved: u64, flags: u32) -> u64 = "LoadLibraryExW"
+    fn free_library(module: u64) -> i32 = "FreeLibrary"
+    fn to_fiber(arg: u64) -> u64 = "ConvertThreadToFiber"
+    fn new_fiber(commit: u64, reserve: u64, flags: u32, start: u64, arg: u64) -> u64 = "CreateFiberEx"
+    fn switch(fiber: u64) = "SwitchToFiber"
+    fn lock(at: u64) = "AcquireSRWLockExclusive"
+    fn unlock(at: u64) = "ReleaseSRWLockExclusive"
+    fn wait_var(var: u64, lock: u64, ms: u32, flags: u32) -> i32 = "SleepConditionVariableSRW"
+    fn wake_one(var: u64) = "WakeConditionVariable"
+    fn wake_all(var: u64) = "WakeAllConditionVariable"
+    fn new_work(callback: u64, context: u64, env: u64) -> u64 = "CreateThreadpoolWork"
+    fn submit_work(work: u64) = "SubmitThreadpoolWork"
+    fn wait_work(work: u64, cancel: i32) = "WaitForThreadpoolWorkCallbacks"
+    fn close_work(work: u64) = "CloseThreadpoolWork"
+    fn new_event(security: u64, manual: i32, set: i32, name: u64) -> u64 = "CreateEventW"
+    fn set_event(event: u64) -> i32 = "SetEvent"
+    fn wait(handle: u64, ms: u32) -> u32 = "WaitForSingleObject"
+    fn close_handle(handle: u64) -> i32 = "CloseHandle"
+    fn widen(page: u32, flags: u32, from: u64, size: i32, to: u64, cap: i32) -> i32 = "MultiByteToWideChar"
+    fn narrow(page: u32, flags: u32, from: u64, size: i32, to: u64, cap: i32, missing: u64, used: u64) -> i32 = "WideCharToMultiByte"
+    fn std_handle(which: u32) -> u64 = "GetStdHandle"
+    fn write_file(file: u64, data: u64, size: u32, mut done: u32, overlapped: u64) -> i32 = "WriteFile"
+    fn exit(code: u32) = "ExitProcess"
+    fn counter(mut n: i64) -> i32 = "QueryPerformanceCounter"
+    fn frequency(mut n: i64) -> i32 = "QueryPerformanceFrequency"
+    fn new_port(file: u64, port: u64, key: u64, threads: u32) -> u64 = "CreateIoCompletionPort"
+    fn completions(port: u64, entries: u64, cap: u32, mut count: u32, ms: i32, alertable: i32) -> i32 = "GetQueuedCompletionStatusEx"
+    fn post(port: u64, size: u32, key: u64, overlapped: u64) -> i32 = "PostQueuedCompletionStatus"
+    fn skip_port(file: u64, flags: u8) -> i32 = "SetFileCompletionNotificationModes"
+    fn dos_error(status: u32) -> u32 = "RtlNtStatusToDosError"
+    fn random(alg: u64, at: u64, size: u32, flags: u32) -> i32 = "BCryptGenRandom"
+    fn new_pipe(name: u64, access: u32, mode: u32, count: u32, out: u32, input: u32, ms: u32, security: u64) -> u64 = "CreateNamedPipeW"
+    fn connect_pipe(file: u64, overlapped: u64) -> i32 = "ConnectNamedPipe"
+    fn wait_pipe(name: u64, ms: u32) -> i32 = "WaitNamedPipeW"
+    fn peek_pipe(file: u64, data: u64, size: u32, got: u64, mut ready: u32, left: u64) -> i32 = "PeekNamedPipe"
+    fn pipe_client(file: u64, mut id: u32) -> i32 = "GetNamedPipeClientProcessId"
+    fn pipe_server(file: u64, mut id: u32) -> i32 = "GetNamedPipeServerProcessId"
+    fn open_file(name: u64, access: u32, share: u32, security: u64, how: u32, flags: u32, template: u64) -> u64 = "CreateFileW"
+
+    fn handle_info(file: u64, mask: u32, flags: u32) -> i32 = "SetHandleInformation"
+    fn duplicate(from: u64, file: u64, to: u64, mut out: u64, access: u32, inherit: i32, options: u32) -> i32 = "DuplicateHandle"
+    fn file_type(file: u64) -> u32 = "GetFileType"
+    fn fd_handle(fd: i32) -> u64 = "_get_osfhandle"
+    fn open_fd(file: u64, flags: i32) -> i32 = "_open_osfhandle"
+    fn close_fd(fd: i32) -> i32 = "_close"
+    fn invalid_handler(callback: u64) -> u64 = "_set_invalid_parameter_handler"
+    fn sleep(ms: u32) = "Sleep"
+    fn local_free(p: u64) -> u64 = "LocalFree"
+    fn make_security(text: u64, revision: u32, out: u64, size: u64) -> i32 = "ConvertStringSecurityDescriptorToSecurityDescriptorA"
+    fn set_security(file: u64, what: u32, descriptor: u64) -> i32 = "SetKernelObjectSecurity"
+    fn console_mode(file: u64, mut mode: u32) -> i32 = "GetConsoleMode"
+    fn set_console_mode(file: u64, mode: u32) -> i32 = "SetConsoleMode"
+    fn read_console(file: u64, data: u64, size: u32, mut got: u32, control: u64) -> i32 = "ReadConsoleW"
+    fn console_write(file: u64, data: u64, size: u32, mut done: u32, reserved: u64) -> i32 = "WriteConsoleW"
+    fn console_events(file: u64, mut count: u32) -> i32 = "GetNumberOfConsoleInputEvents"
+    fn console_size(file: u64, out: u64) -> i32 = "GetConsoleScreenBufferInfo"
+    fn console_title(out: u64, size: u32) -> u32 = "GetConsoleTitleW"
+    fn set_console_title(text: u64) -> i32 = "SetConsoleTitleW"
+    fn control_handler(callback: u64, add: i32) -> i32 = "SetConsoleCtrlHandler"
+    fn get_env(name: u64, out: u64, size: u32) -> u32 = "GetEnvironmentVariableW"
+    fn set_env(name: u64, value: u64) -> i32 = "SetEnvironmentVariableW"
+    fn env_strings() -> u64 = "GetEnvironmentStringsW"
+    fn free_env(p: u64) -> i32 = "FreeEnvironmentStringsW"
+    fn create_process(app: u64, line: u64, a: u64, b: u64, inherit: i32, flags: u32, env: u64, dir: u64, startup: u64, info: u64) -> i32 = "CreateProcessW"
+    fn open_process(access: u32, inherit: i32, id: u32) -> u64 = "OpenProcess"
+    fn end_process(process: u64, code: u32) -> i32 = "TerminateProcess"
+    fn exit_code(process: u64, mut code: u32) -> i32 = "GetExitCodeProcess"
+    fn process() -> u64 = "GetCurrentProcess"
+    fn process_id() -> u32 = "GetCurrentProcessId"
+    fn thread() -> u64 = "GetCurrentThread"
+    fn watch(mut out: u64, handle: u64, callback: u64, context: u64, ms: u32, flags: u32) -> i32 = "RegisterWaitForSingleObject"
+    fn unwatch(wait: u64, event: u64) -> i32 = "UnregisterWaitEx"
+    fn new_job(security: u64, name: u64) -> u64 = "CreateJobObjectW"
+    fn job_limits(job: u64, kind: i32, info: u64, size: u32) -> i32 = "SetInformationJobObject"
+    fn join_job(job: u64, process: u64) -> i32 = "AssignProcessToJobObject"
+    fn attributes(path: u64) -> u32 = "GetFileAttributesW"
+    fn set_attributes(path: u64, value: u32) -> i32 = "SetFileAttributesW"
+    fn short_path(path: u64, out: u64, size: u32) -> u32 = "GetShortPathNameW"
+    fn watch_dir(file: u64, out: u64, size: u32, tree: i32, filter: u32, got: u64, overlapped: u64, done: u64) -> i32 = "ReadDirectoryChangesW"
+    fn compare(a: u64, na: i32, b: u64, nb: i32, ignore: i32) -> i32 = "CompareStringOrdinal"
+    fn make_dir(path: u64, security: u64) -> i32 = "CreateDirectoryW"
+    fn remove_dir(path: u64) -> i32 = "RemoveDirectoryW"
+    fn move_file(from: u64, to: u64, flags: u32) -> i32 = "MoveFileExW"
+    fn copy_file(from: u64, to: u64, fail: i32) -> i32 = "CopyFileW"
+    fn hard_link(to: u64, from: u64, security: u64) -> i32 = "CreateHardLinkW"
+    fn symbolic_link(path: u64, target: u64, flags: u32) -> u8 = "CreateSymbolicLinkW"
+    fn device(file: u64, code: u32, input: u64, input_size: u32, out: u64, out_size: u32, mut got: u32, overlapped: u64) -> i32 = "DeviceIoControl"
+    fn final_name(file: u64, out: u64, size: u32, flags: u32) -> u32 = "GetFinalPathNameByHandleW"
+    fn volume_path(path: u64, out: u64, size: u32) -> i32 = "GetVolumePathNameW"
+    fn disk_space(root: u64, a: u64, b: u64, c: u64, d: u64) -> i32 = "GetDiskFreeSpaceW"
+    fn find_first(path: u64, level: i32, out: u64, op: i32, filter: u64, flags: u32) -> u64 = "FindFirstFileExW"
+    fn find_next(search: u64, out: u64) -> i32 = "FindNextFileW"
+    fn find_close(search: u64) -> i32 = "FindClose"
+    fn file_basics(file: u64, out: u64) -> i32 = "GetFileInformationByHandle"
+    fn file_info(file: u64, kind: i32, out: u64, size: u32) -> i32 = "GetFileInformationByHandleEx"
+    fn set_file_info(file: u64, kind: i32, info: u64, size: u32) -> i32 = "SetFileInformationByHandle"
+    fn flush(file: u64) -> i32 = "FlushFileBuffers"
+    fn seek(file: u64, to: i64, mut at: i64, how: u32) -> i32 = "SetFilePointerEx"
+    fn set_times(file: u64, created: u64, read: u64, written: u64) -> i32 = "SetFileTime"
+    fn system_time(mut t: i64) = "GetSystemTimePreciseAsFileTime"
+    fn ticks() -> u64 = "GetTickCount64"
+    fn section_new(m: u64) = "InitializeCriticalSection"
+    fn section_drop(m: u64) = "DeleteCriticalSection"
+    fn section_enter(m: u64) = "EnterCriticalSection"
+    fn section_try(m: u64) -> i32 = "TryEnterCriticalSection"
+    fn section_leave(m: u64) = "LeaveCriticalSection"
+    fn wait_section(var: u64, m: u64, ms: u32) -> i32 = "SleepConditionVariableCS"
+    fn lock_shared(at: u64) = "AcquireSRWLockShared"
+    fn unlock_shared(at: u64) = "ReleaseSRWLockShared"
+    fn try_shared(at: u64) -> u8 = "TryAcquireSRWLockShared"
+    fn try_lock(at: u64) -> u8 = "TryAcquireSRWLockExclusive"
+    fn new_semaphore(security: u64, count: i32, max: i32, name: u64) -> u64 = "CreateSemaphoreW"
+    fn release_semaphore(s: u64, count: i32, before: u64) -> i32 = "ReleaseSemaphore"
+    fn once_begin(at: u64, flags: u32, mut pending: i32, context: u64) -> i32 = "InitOnceBeginInitialize"
+    fn once_end(at: u64, flags: u32, context: u64) -> i32 = "InitOnceComplete"
+    fn tls_new() -> u32 = "TlsAlloc"
+    fn tls_drop(slot: u32) -> i32 = "TlsFree"
+    fn tls_get(slot: u32) -> u64 = "TlsGetValue"
+    fn tls_set(slot: u32, value: u64) -> i32 = "TlsSetValue"
+    fn new_thread(security: u64, stack: u64, start: u64, arg: u64, flags: u32, mut id: u32) -> u64 = "CreateThread"
+    fn resume(t: u64) -> u32 = "ResumeThread"
+    fn name_thread(t: u64, name: u64) -> i32 = "SetThreadDescription"
+    fn thread_name(t: u64, out: u64) -> i32 = "GetThreadDescription"
+    fn current_cpu() -> u32 = "GetCurrentProcessorNumber"
+    fn set_affinity(t: u64, mask: u64) -> u64 = "SetThreadAffinityMask"
+    fn process_affinity(process: u64, mut mine: u64, mut system: u64) -> i32 = "GetProcessAffinityMask"
+    fn thread_priority(t: u64) -> i32 = "GetThreadPriority"
+    fn set_thread_priority(t: u64, level: i32) -> i32 = "SetThreadPriority"
+    fn module_name(module: u64, out: u64, size: u32) -> u32 = "GetModuleFileNameW"
+    fn current_dir(size: u32, out: u64) -> u32 = "GetCurrentDirectoryW"
+    fn set_dir(path: u64) -> i32 = "SetCurrentDirectoryW"
+    fn temp_dir(size: u32, out: u64) -> u32 = "GetTempPathW"
+    fn memory_status(p: u64) -> i32 = "GlobalMemoryStatusEx"
+    fn process_memory(process: u64, p: u64, size: u32) -> i32 = "K32GetProcessMemoryInfo"
+    fn process_times(process: u64, a: u64, b: u64, c: u64, d: u64) -> i32 = "GetProcessTimes"
+    fn thread_times(t: u64, a: u64, b: u64, c: u64, d: u64) -> i32 = "GetThreadTimes"
+    fn process_io(process: u64, p: u64) -> i32 = "GetProcessIoCounters"
+    fn query_process(process: u64, kind: i32, out: u64, size: u32, got: u64) -> i32 = "NtQueryInformationProcess"
+    fn system_info(kind: i32, out: u64, size: u32, got: u64) -> u32 = "NtQuerySystemInformation"
+    fn version(p: u64) -> i32 = "RtlGetVersion"
+    fn open_token(process: u64, access: u32, mut token: u64) -> i32 = "OpenProcessToken"
+    fn profile_dir(token: u64, out: u64, mut size: u32) -> i32 = "GetUserProfileDirectoryW"
+    fn user_name(out: u64, mut size: u32) -> i32 = "GetUserNameW"
+    fn priority_class(process: u64) -> u32 = "GetPriorityClass"
+    fn set_priority_class(process: u64, value: u32) -> i32 = "SetPriorityClass"
+    fn registry(key: u64, path: u64, name: u64, flags: u32, kind: u64, out: u64, mut size: u32) -> i32 = "RegGetValueW"
+    fn cpu_count(group: u16) -> u32 = "GetActiveProcessorCount"
+    fn adapters(family: u32, flags: u32, reserved: u64, out: u64, mut size: u32) -> u32 = "GetAdaptersAddresses"
+    fn index_luid(index: u32, out: u64) -> u32 = "ConvertInterfaceIndexToLuid"
+    fn luid_name(luid: u64, out: u64, size: u64) -> u32 = "ConvertInterfaceLuidToNameW"
+    fn format_message(flags: u32, source: u64, code: u32, language: u32, out: u64, size: u32, args: u64) -> u32 = "FormatMessageW"
+    fn read_file(file: u64, data: u64, size: u32, done: u64, overlapped: u64) -> i32 = "ReadFile"
+    fn read_file_now(file: u64, data: u64, size: u32, mut done: u32, overlapped: u64) -> i32 = "ReadFile"
+    fn write_file_at(file: u64, data: u64, size: u32, done: u64, overlapped: u64) -> i32 = "WriteFile"
+    fn cancel_io(file: u64, overlapped: u64) -> i32 = "CancelIoEx"
+    fn overlapped_result(file: u64, overlapped: u64, mut done: u32, wait: i32) -> i32 = "GetOverlappedResult"
+}
+
+priv fn load64(p: u64) -> u64 needs { std.Unsafe } { std.ffi.Ptr.from_raw<u64>(p).read() }
+priv fn load32(p: u64) -> u32 needs { std.Unsafe } { std.ffi.Ptr.from_raw<u32>(p).read() }
+priv fn load16(p: u64) -> u16 needs { std.Unsafe } { std.ffi.Ptr.from_raw<u16>(p).read() }
+priv fn load8(p: u64) -> u8 needs { std.Unsafe } { std.ffi.Ptr.from_raw<u8>(p).read() }
+priv fn loadf(p: u64) -> f64 needs { std.Unsafe } { std.ffi.Ptr.from_raw<f64>(p).read() }
+priv fn store64(p: u64, v: u64) needs { std.Unsafe } { std.ffi.MutPtr.from_raw<u64>(p).write(v) }
+priv fn store32(p: u64, v: u32) needs { std.Unsafe } { std.ffi.MutPtr.from_raw<u32>(p).write(v) }
+priv fn store16(p: u64, v: u16) needs { std.Unsafe } { std.ffi.MutPtr.from_raw<u16>(p).write(v) }
+priv fn store8(p: u64, v: u8) needs { std.Unsafe } { std.ffi.MutPtr.from_raw<u8>(p).write(v) }
+priv fn storef(p: u64, v: f64) needs { std.Unsafe } { std.ffi.MutPtr.from_raw<f64>(p).write(v) }
+
+/// Zeroed process-heap memory, or 0 when the allocation fails.
+priv fn alloc(size: u64) -> u64 needs { Win } { Win.heap_alloc(Win.heap(),8u32,size) }
+priv fn free_mem(p: u64) needs { Win } { if p != 0 { let _ = Win.heap_free(Win.heap(),0u32,p) } }
+
+/// The length of a NUL-terminated string of bytes or UTF-16 units.
+priv fn c_len(p: u64) -> u64 needs { std.Unsafe } {
+    let n = 0u64
+    while load8(p + n) != 0 { n += 1u64 }
+    n
+}
+priv fn wide_len(p: u64) -> u64 needs { std.Unsafe } {
+    let n = 0u64
+    while load16(p + n * 2u64) != 0 { n += 1u64 }
+    n
+}
+
+priv fn bytes_at(p: u64, size: u64) -> Vec<u8> needs { Win } {
+    let out = Vec.filled<u8>(size,0u8)
+    if size > 0 { let _ = Win.copy_out(mut out,p,size) }
+    out
+}
+priv fn text_at(p: u64, size: u64) -> str needs { Win } { std.text.from_utf8_lossy(bytes_at(p,size)) }
+
+/// A NUL-terminated heap copy. The caller releases it.
+priv fn c_copy(data: [u8]) -> u64 needs { Win } {
+    let p = alloc(data.len() + 2u64)
+    if p != 0 && data.len() > 0 { let _ = Win.copy_in(p,data,data.len()) }
+    p
+}
+
+/// Converts between UTF-8 and UTF-16 in fresh heap memory. The second value is the length.
+priv fn to_wide(p: u64, size: u64) -> (u64, u64) needs { Win } {
+    if size == 0 { return (alloc(2u64),0u64) }
+    let n = Win.widen(65001u32,0u32,p,size.to_i32(),0u64,0i32)
+    let out = alloc(n.to_u64() * 2u64 + 2u64)
+    if out != 0 { let _ = Win.widen(65001u32,0u32,p,size.to_i32(),out,n) }
+    (out,n.to_u64())
+}
+priv fn from_wide(p: u64, size: u64) -> (u64, u64) needs { Win } {
+    if size == 0 { return (alloc(2u64),0u64) }
+    let n = Win.narrow(65001u32,0u32,p,size.to_i32(),0u64,0i32,0u64,0u64)
+    let out = alloc(n.to_u64() + 2u64)
+    if out != 0 { let _ = Win.narrow(65001u32,0u32,p,size.to_i32(),out,n,0u64,0u64) }
+    (out,n.to_u64())
+}
+
+/// The address of one of this program's exported functions, for use as a C callback.
+priv fn own_proc(name: std.ffi.CStr) -> u64 needs { Win } { Win.proc(Win.module(0u64),name) }
+priv fn loadi(p: u64) -> i32 needs { std.Unsafe } { std.ffi.Ptr.from_raw<i32>(p).read() }
+priv fn storei(p: u64, v: i32) needs { std.Unsafe } { std.ffi.MutPtr.from_raw<i32>(p).write(v) }
+priv fn loadl(p: u64) -> i64 needs { std.Unsafe } { std.ffi.Ptr.from_raw<i64>(p).read() }
+priv fn storel(p: u64, v: i64) needs { std.Unsafe } { std.ffi.MutPtr.from_raw<i64>(p).write(v) }
+/// The 32 bits of a C int, for storage in a wider field.
+@overflow(wrap) priv fn flag_bits(n: i32) -> u64 { if n >= 0 { n.to_u64() } else { 4294967296u64 - (0i64 - n.to_i64()).to_u64() } }

@@ -1,0 +1,302 @@
+namespace blood_repl
+
+// Path-level filesystem work: links, directories, temporary names and volume data.
+
+priv fn unlink_path(path: u64) -> i32 needs { std.Unsafe, Win } {
+    let file = Win.open_file(path,0x10080u32,7u32,0u64,3u32,0x02200000u32,0u64)
+    if file == 0xffffffffffffffffu64 { return last_status() }
+    let p = alloc(56u64)
+    if Win.file_basics(file,p) == 0 { let status = last_status()
+free_mem(p)
+let _ = Win.close_handle(file)
+return status }
+    let a = load32(p)
+    // A plain directory needs rmdir. A directory link is removed like a file.
+    if (a & 16u32) != 0 && (a & 1024u32) == 0 { free_mem(p)
+let _ = Win.close_handle(file)
+Win.set_error(5u32)
+return -4048 }
+    // Delete with POSIX rules: the name goes away at once and read-only files are allowed.
+    store32(p,0x13u32)
+    let status = 0i32
+    if Win.set_file_info(file,21i32,p,4u32) == 0 {
+        store32(p,1u32)
+        if (a & 1u32) != 0 { let _ = Win.set_attributes(path,a & 0xfffffffeu32) }
+        if Win.set_file_info(file,4i32,p,1u32) == 0 { status = last_status() }
+    }
+    free_mem(p)
+    let _ = Win.close_handle(file)
+    status
+}
+priv fn rmdir_path(path: u64) -> i32 needs { std.Unsafe, Win } {
+    let a = Win.attributes(path)
+    if a == 0xffffffffu32 { return last_status() }
+    if (a & 16u32) == 0 { Win.set_error(267u32)
+return -4058 }
+    if Win.remove_dir(path) == 0 { last_status() } else { 0i32 }
+}
+priv fn copy_path(req: u64, from: u64, to: u64, flags: u64) -> i32 needs { std.Unsafe, Win } {
+    if (flags & 4u64) != 0 { return refuse(50u32,-4054i32) }
+    if Win.copy_file(from,to,if (flags & 1u64) != 0 { 1i32 } else { 0i32 }) != 0 { return 0 }
+    let status = last_status()
+    let code = Win.last_error()
+    // Copying a file onto itself succeeds, as it does in libuv.
+    if code == 32 && (flags & 1u64) == 0 {
+        let a = alloc(256u64)
+        let same = stat_path(from,a,true) == 0 && stat_path(to,a + 128u64,true) == 0 && load64(a) == load64(a + 128u64) && load64(a + 48u64) == load64(a + 176u64)
+        free_mem(a)
+        if same { store32(req + R_ERRNO,code); return 0 }
+    }
+    status
+}
+
+/// Replaces a trailing XXXXXX until a new directory or file can be made.
+priv fn make_temp(req: u64, file: bool) -> i64 needs { std.Unsafe, Win } {
+    let path = load64(req + R_WIDE)
+    let n = wide_len(path)
+    if n < 6 { return refuse(87u32,-4071i32).to_i64() }
+    for i in (n - 6u64)..n { if load16(path + i * 2u64) != 88 { return refuse(87u32,-4071i32).to_i64() } }
+    let letters = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789"
+    let seed = alloc(8u64)
+    let result = -4075i64
+    for _try in 0u32..200u32 {
+        let _ = Win.random(0u64,seed,8u32,2u32)
+        let v = load64(seed)
+        for i in (n - 6u64)..n { store16(path + i * 2u64,letters.byte(v % 62u64).to_u16())
+v = v / 62u64 }
+        if file {
+            let made_file = Win.open_file(path,0x12019fu32,7u32,0u64,1u32,128u32,0u64)
+            if made_file != 0xffffffffffffffffu64 { quiet_crt()
+result = Win.open_fd(made_file,2i32).to_i64()
+break }
+        } else if Win.make_dir(path,0u64) != 0 { result = 0
+break }
+        let code = Win.last_error()
+        if code != 183 && code != 80 && code != 5 { result = sys_error(code).to_i64()
+break }
+    }
+    free_mem(seed)
+    if result >= 0 {
+        free_mem(load64(req + R_PATH))
+        store64(req + R_PATH,from_wide(path,n).0)
+    }
+    result
+}
+
+/// The type code of a directory entry.
+priv fn entry_type(attributes: u32) -> i32 { if (attributes & 1024u32) != 0 { 3i32 } else if (attributes & 16u32) != 0 { 2i32 } else if (attributes & 64u32) != 0 { 6i32 } else { 1i32 } }
+priv fn dot_name(p: u64) -> bool needs { std.Unsafe } { load16(p) == 46 && (load16(p + 2u64) == 0 || (load16(p + 2u64) == 46 && load16(p + 4u64) == 0)) }
+/// Starts a listing. Returns the search handle, 0 for an empty directory, or a status.
+priv fn start_listing(path: u64, found: u64, mut status: i32) -> u64 needs { std.Unsafe, Win } {
+    let a = Win.attributes(path)
+    if a == 0xffffffffu32 { status = last_status()
+return 0 }
+    if (a & 16u32) == 0 { status = refuse(267u32,-4052i32)
+return 0 }
+    let n = wide_len(path)
+    let pattern = alloc(n * 2u64 + 8u64)
+    if n > 0 { let _ = Win.copy(pattern,path,n * 2u64) }
+    let last = if n > 0 { load16(path + n * 2u64 - 2u64) } else { 0u16 }
+    if last != 92 && last != 47 && last != 58 { store16(pattern + n * 2u64,92u16)
+n += 1u64 }
+    store16(pattern + n * 2u64,42u16)
+    let search = Win.find_first(pattern,1i32,found,0i32,0u64,2u32)
+    free_mem(pattern)
+    if search != 0xffffffffffffffffu64 { return search }
+    let code = Win.last_error()
+    if code != 2 { status = sys_error(code) }
+    0
+}
+/// Lists a directory into one block: offset and type pairs, then the names.
+priv fn scan_dir(req: u64, path: u64) -> i64 needs { std.Unsafe, Win } {
+    let found = alloc(600u64)
+    let status = 0i32
+    let search = start_listing(path,found,mut status)
+    if search == 0 { free_mem(found)
+return status.to_i64() }
+    let names: Vec<u64> = []
+    let sizes: Vec<u64> = []
+    let kinds: Vec<i32> = []
+    let total = 0u64
+    loop {
+        if !dot_name(found + 44u64) {
+            let text = from_wide(found + 44u64,wide_len(found + 44u64))
+            names.push(text.0)
+            sizes.push(text.1)
+            kinds.push(entry_type(load32(found)))
+            total += text.1 + 1u64
+        }
+        if Win.find_next(search,found) == 0 { break }
+    }
+    let _ = Win.find_close(search)
+    free_mem(found)
+    let count = names.len()
+    if count == 0 { return 0 }
+    let list = alloc(count * 16u64 + total)
+    let at = count * 16u64
+    for i in 0u64..count {
+        store64(list + i * 16u64,at)
+        storei(list + i * 16u64 + 8u64,kinds[i])
+        let _ = Win.copy(list + at,names[i],sizes[i] + 1u64)
+        free_mem(names[i])
+        at += sizes[i] + 1u64
+    }
+    store64(req + R_PTR,list)
+    store32(req + R_OWNS,load32(req + R_OWNS) | 1u32)
+    store64(req + R_A,0u64)
+    count.to_i64()
+}
+// uv_dir_t: entries 0, capacity 8, search handle 16, names handed out 24, finished 32, next 40.
+priv fn open_dir(req: u64, path: u64) -> i32 needs { std.Unsafe, Win } {
+    let found = alloc(600u64)
+    let status = 0i32
+    let search = start_listing(path,found,mut status)
+    if status != 0 { free_mem(found)
+if Win.last_error() == 2 { Win.set_error(3u32) }
+return status }
+    let dir = alloc(656u64)
+    store64(dir + 16u64,if search == 0 { 1u64 } else { search })
+    if search == 0 { store64(dir + 32u64,1u64) }
+    store64(dir + 40u64,found)
+    store64(req + R_PTR,dir)
+    0
+}
+priv fn next_entries(dir: u64) -> i64 needs { std.Unsafe, Win } {
+    let count = 0u64
+    let found = load64(dir + 40u64)
+    while count < load64(dir + 8u64) && load64(dir + 32u64) == 0 {
+        if !dot_name(found + 44u64) {
+            let entry = load64(dir) + count * 16u64
+            store64(entry,from_wide(found + 44u64,wide_len(found + 44u64)).0)
+            storei(entry + 8u64,entry_type(load32(found)))
+            count += 1u64
+        }
+        if Win.find_next(load64(dir + 16u64),found) == 0 { let _ = Win.find_close(load64(dir + 16u64))
+store64(dir + 32u64,1u64) }
+    }
+    store64(dir + 24u64,count)
+    count.to_i64()
+}
+
+/// The target of a symbolic link, junction or app execution alias, or nothing.
+priv fn link_target(file: u64) -> str needs { std.Unsafe, Win } {
+    let p = alloc(16384u64)
+    let n: u32 = 0u32
+    if Win.device(file,0x900a8u32,0u64,0u32,p,16384u32,mut n,0u64) == 0 { free_mem(p)
+return "" }
+    let tag = load32(p)
+    let out = ""
+    if tag == 0xa000000c || tag == 0xa0000003 {
+        let names = p + if tag == 0xa000000c { 20u64 } else { 16u64 }
+        let at = names + load16(p + 8u64).to_u64()
+        let size = load16(p + 10u64).to_u64() / 2u64
+        let text = from_wide(at,size)
+        out = text_at(text.0,text.1)
+        free_mem(text.0)
+        if out.starts_with("\\??\\") {
+            let rest = out[4u64..out.len()].clone()
+            if rest.len() > 1 && rest.byte(1) == ':' && (rest.len() == 2 || rest.byte(2) == '\\') { out = rest }
+            else if std.text.upper(rest).starts_with("UNC\\") { out = "\\${rest[3u64..rest.len()]}" }
+            else if tag == 0xa0000003 { out = "" }
+        }
+    } else if tag == 0x8000001b {
+        // The alias stores four strings. The third one is the program path.
+        let at = p + 12u64
+        for _skip in 0u32..2u32 { at += wide_len(at) * 2u64 + 2u64 }
+        out = wide_text(at)
+    }
+    free_mem(p)
+    out
+}
+priv fn give_text(req: u64, text: str) needs { std.Unsafe, Win } {
+    store64(req + R_PTR,c_copy(std.bytes.of_str(text)))
+    store32(req + R_OWNS,load32(req + R_OWNS) | 1u32)
+}
+priv fn read_link(req: u64, path: u64) -> i32 needs { std.Unsafe, Win } {
+    let file = Win.open_file(path,0u32,0u32,0u64,3u32,0x02200000u32,0u64)
+    if file == 0xffffffffffffffffu64 { return last_status() }
+    let target = link_target(file)
+    let code = Win.last_error()
+    let _ = Win.close_handle(file)
+    if target.len() == 0 { return if code == 4390 || code == 0 { -4071i32 } else { sys_error(code) } }
+    give_text(req,target)
+    0
+}
+priv fn final_path(file: u64) -> str needs { std.Unsafe, Win } {
+    let p = alloc(65536u64)
+    let n = Win.final_name(file,p,32767u32,0u32)
+    let out = if n == 0 { "" } else { wide_text(p) }
+    free_mem(p)
+    if out.starts_with("\\\\?\\UNC\\") { return "\\${out[7u64..out.len()]}" }
+    if out.starts_with("\\\\?\\") { return out[4u64..out.len()].clone() }
+    out
+}
+priv fn real_path(req: u64, path: u64) -> i32 needs { std.Unsafe, Win } {
+    let file = Win.open_file(path,0u32,0u32,0u64,3u32,0x02000080u32,0u64)
+    if file == 0xffffffffffffffffu64 { return last_status() }
+    let out = final_path(file)
+    let status = if out.len() == 0 { last_status() } else { 0i32 }
+    let _ = Win.close_handle(file)
+    if status == 0 { give_text(req,out) }
+    status
+}
+/// Flags: 1 directory link, 2 junction.
+priv fn make_link(target: u64, path: u64, flags: u64) -> i32 needs { std.Unsafe, Win } {
+    if (flags & 2u64) != 0 { return make_junction(target,path) }
+    let kind = if (flags & 1u64) != 0 { 1u32 } else { 0u32 }
+    if Win.symbolic_link(path,target,kind | 2u32) != 0 { return 0 }
+    // Older systems reject the unprivileged flag.
+    if Win.last_error() == 87 && Win.symbolic_link(path,target,kind) != 0 { return 0 }
+    last_status()
+}
+priv fn make_junction(target: u64, path: u64) -> i32 needs { std.Unsafe, Win } {
+    let text = wide_text(target).replace("/","\\")
+    if !absolute(text) { return refuse(50u32,-4071i32) }
+    while text.len() > 3 && text.ends_with("\\") { text = text[0u64..(text.len() - 1u64)].clone() }
+    let real = wide_of("\\??\\$text")
+    let shown = wide_of(text)
+    let a = wide_len(real) * 2u64
+    let b = wide_len(shown) * 2u64
+    let p = alloc(a + b + 32u64)
+    store32(p,0xa0000003u32)
+    store16(p + 4u64,(a + b + 12u64).to_u16())
+    store16(p + 10u64,a.to_u16())
+    store16(p + 12u64,(a + 2u64).to_u16())
+    store16(p + 14u64,b.to_u16())
+    let _ = Win.copy(p + 16u64,real,a)
+    let _ = Win.copy(p + 18u64 + a,shown,b)
+    free_mem(real)
+    free_mem(shown)
+    let status = 0i32
+    if Win.make_dir(path,0u64) == 0 { status = last_status() } else {
+        let file = Win.open_file(path,0x40000000u32,0u32,0u64,3u32,0x02200000u32,0u64)
+        let n: u32 = 0u32
+        if file == 0xffffffffffffffffu64 { status = last_status() }
+        else {
+            if Win.device(file,0x900a4u32,p,(a + b + 20u64).to_u32(),0u64,0u32,mut n,0u64) == 0 { status = last_status() }
+            let _ = Win.close_handle(file)
+        }
+        if status != 0 { let _ = Win.remove_dir(path) }
+    }
+    free_mem(p)
+    status
+}
+/// Fills a uv_statfs_t for the volume that holds a path.
+priv fn disk_info(req: u64, path: u64) -> i32 needs { std.Unsafe, Win } {
+    let p = alloc(1100u64)
+    let ok = Win.volume_path(path,p + 32u64,260u32) != 0 && Win.attributes(path) != 0xffffffffu32 && Win.disk_space(p + 32u64,p,p + 4u64,p + 8u64,p + 12u64) != 0
+    if !ok { let status = last_status()
+free_mem(p)
+return status }
+    let out = alloc(88u64)
+    let unit = load32(p).to_u64() * load32(p + 4u64).to_u64()
+    store64(out + 8u64,unit)
+    store64(out + 16u64,load32(p + 12u64).to_u64())
+    store64(out + 24u64,load32(p + 8u64).to_u64())
+    store64(out + 32u64,load32(p + 8u64).to_u64())
+    store64(out + 56u64,unit)
+    free_mem(p)
+    store64(req + R_PTR,out)
+    store32(req + R_OWNS,load32(req + R_OWNS) | 1u32)
+    0
+}

@@ -1,0 +1,218 @@
+namespace ps
+
+// Both URL APIs share the web built-ins and the session's path implementations.
+priv fn nmime_module(mut vm: Vm, name: str) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    let out = nd_obj(mut vm)
+    if name == "internal/mime" {
+        nmime_classes(mut vm,out)
+        return out
+    }
+    let cls = nd_ctor(mut vm,"Url",2100u64,0u8)
+    let proto = nd_obj(mut vm)
+    bi_col_link(mut vm,val_as_id(cls),val_as_id(proto))
+    nd_set(mut vm,out,"Url",cls)
+    for key in ["URL","URLSearchParams"] {
+        let value = nd_global(mut vm,key)
+        nd_set(mut vm,out,key,value)
+    }
+    let getter = nd_func(mut vm,"get URLPattern",2115u64,0u8)
+    let pattern = str_intern(mut vm.strs,"URLPattern")
+    vm_define_accessor(mut vm,out,pattern,false,getter,false)
+    nd_method(mut vm,out,"parse",2101u64,3u8)
+    nd_method(mut vm,out,"resolve",2102u64,2u8)
+    nd_method(mut vm,out,"resolveObject",2103u64,2u8)
+    nd_method(mut vm,out,"format",2104u64,2u8)
+    nd_method(mut vm,proto,"parse",2105u64,3u8)
+    nd_method(mut vm,proto,"resolve",2106u64,1u8)
+    nd_method(mut vm,proto,"resolveObject",2107u64,1u8)
+    nd_method(mut vm,proto,"format",2108u64,0u8)
+    nd_method(mut vm,out,"domainToASCII",2109u64,1u8)
+    nd_method(mut vm,out,"domainToUnicode",2110u64,1u8)
+    nd_method(mut vm,out,"fileURLToPath",2111u64,2u8)
+    nd_method(mut vm,out,"fileURLToPathBuffer",2112u64,2u8)
+    nd_method(mut vm,out,"pathToFileURL",2113u64,2u8)
+    nd_method(mut vm,out,"urlToHttpOptions",2114u64,1u8)
+    out
+}
+
+priv fn nmime_call(mut vm: Vm, op: u64, receiver: Slot, args: Vec<Slot>, ctor: bool) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    if op >= 2120u64 { return nmime_dispatch(mut vm,op,receiver,args,ctor) }
+    let a = bi_core_arg(args,0u64)
+    let b = bi_core_arg(args,1u64)
+    if op == 2100u64 { return nmime_legacy(mut vm) }
+    if op == 2101u64 || op == 2105u64 {
+        if op == 2101u64 && nmime_is_legacy(mut vm,a) { return a }
+        let obj = if op == 2101u64 { nmime_legacy(mut vm) } else { receiver }
+        return nmime_parse(mut vm,obj,a,ops_truthy(vm,b),ops_truthy(vm,bi_core_arg(args,2u64)))
+    }
+    if op == 2104u64 {
+        if val_is_str(a) {
+            let obj = nmime_legacy(mut vm)
+            let _ = nmime_parse(mut vm,obj,a,false,false)
+            return nd_get(mut vm,obj,"href")
+        }
+        if !val_is_obj(a) { return nmime_argument(mut vm,"urlObject","of type object or string",a) }
+        let result = if bi_web_url_of(vm,a) is .Some(_) { nmime_format_url(mut vm,a,b) } else { nmime_format(mut vm,a) }
+        return nd_str(mut vm,result)
+    }
+    if op == 2108u64 {
+        let result = nmime_format(mut vm,receiver)
+        return nd_str(mut vm,result)
+    }
+    if op <= 2107u64 {
+        let source = if op <= 2103u64 { nmime_source(mut vm,a) } else { receiver }
+        let rel = if op <= 2103u64 { b } else { a }
+        let result = nmime_resolve(mut vm,source,rel)
+        if op == 2102u64 || op == 2106u64 { return nd_get(mut vm,result,"href") }
+        return result
+    }
+    if op == 2109u64 || op == 2110u64 {
+        let text = nd_text(mut vm,a)
+        let domain = nmime_domain(mut vm,text,op == 2110u64)
+        return nd_str(mut vm,domain)
+    }
+    if op == 2114u64 { return nmime_http(mut vm,a) }
+    if op == 2115u64 {
+        let pattern = nd_load(mut vm,"internal/urlpattern")
+        return nd_get(mut vm,pattern,"URLPattern")
+    }
+    let win = nmime_option(mut vm,b,"windows",true)
+    if op == 2113u64 { return nmime_to_file(mut vm,a,win) }
+    nmime_from_file(mut vm,a,win,op == 2112u64)
+}
+
+priv fn nmime_argument(mut vm: Vm, name: str, expected: str, value: Slot) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    let bad = nd_internal(mut vm,"badType")
+    let a = nd_str(mut vm,name)
+    let b = nd_str(mut vm,expected)
+    let err = nd_call(mut vm,bad,SLOT_UNDEF,[a,b,value])
+    if !vm.has_exception { vm_throw(mut vm,err) }
+    SLOT_UNDEF
+}
+
+priv fn nmime_error(mut vm: Vm, code: str, msg: str) -> Slot {
+    if !vm.has_exception {
+        let err = std_make_coded_error(mut vm,"TypeError",msg,code)
+        vm_throw(mut vm,err)
+    }
+    SLOT_UNDEF
+}
+
+priv fn nmime_field(mut vm: Vm, obj: Slot, key: str) -> str needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    let v = nd_get(mut vm,obj,key)
+    if val_is_nullish(v) { "" } else { nd_text(mut vm,v) }
+}
+priv fn nmime_put(mut vm: Vm, obj: Slot, key: str, text: str) {
+    let v = nd_str(mut vm,text)
+    nd_set(mut vm,obj,key,v)
+}
+priv fn nmime_option(mut vm: Vm, obj: Slot, key: str, fallback: bool) -> bool needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    if val_is_nullish(obj) { return fallback }
+    let v = nd_get(mut vm,obj,key)
+    if val_is_nullish(v) { fallback } else { ops_truthy(vm,v) }
+}
+priv fn nmime_instance(mut vm: Vm, module_name: str, key: str) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    let exports = nd_load(mut vm,module_name)
+    let cls = nd_get(mut vm,exports,key)
+    let prototype = nd_get(mut vm,cls,"prototype")
+    let obj = nd_obj(mut vm)
+    if val_is_obj(prototype) { vm.heap.objs[val_as_id(obj).to_u64()].proto = val_as_id(prototype).to_i32() }
+    obj
+}
+priv fn nmime_domain(mut vm: Vm, input: str, unicode: bool) -> str needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    let .Some(url) = bi_web_parse_url("ws://$input",.None) else { return "" }
+    if !unicode || url.hostname.len() == 0 { return url.hostname }
+    let puny = nd_load(mut vm,"punycode")
+    let host = nd_str(mut vm,url.hostname)
+    let decoded = nd_invoke(mut vm,puny,"toUnicode",[host])
+    nd_text(mut vm,decoded)
+}
+
+priv fn nmime_http(mut vm: Vm, url: Slot) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    let out = nd_obj(mut vm)
+    vm.heap.objs[val_as_id(out).to_u64()].proto = -1i32
+    let _ = bi_core_object_assign(mut vm,[out,url])
+    for k in ["protocol","hostname","hash","search","pathname","href"] {
+        let v = nd_get(mut vm,url,k)
+        nd_set(mut vm,out,k,v)
+    }
+    let host = nmime_field(mut vm,out,"hostname")
+    if host.starts_with("[") && host.ends_with("]") { nmime_put(mut vm,out,"hostname",host[1u64..(host.len()-1u64)].clone()) }
+    let path = nmime_field(mut vm,out,"pathname")
+    let search = nmime_field(mut vm,out,"search")
+    nmime_put(mut vm,out,"path","$path$search")
+    let port = nd_get(mut vm,url,"port")
+    if !val_is_str(port) || nd_text(mut vm,port) != "" {
+        if ops_to_number(mut vm,port) is .Some(n) { nd_set(mut vm,out,"port",val_num(n)) }
+    }
+    let user = nmime_field(mut vm,url,"username")
+    let password = nmime_field(mut vm,url,"password")
+    if user != "" || password != "" {
+        let .Some(u) = bi_web_uri_decode(mut vm,user,false) else { return SLOT_UNDEF }
+        let .Some(p) = bi_web_uri_decode(mut vm,password,false) else { return SLOT_UNDEF }
+        nmime_put(mut vm,out,"auth","$u:$p")
+    }
+    out
+}
+
+priv fn nmime_to_file(mut vm: Vm, input: Slot, win: bool) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    if !val_is_str(input) { return nmime_argument(mut vm,"path","of type string",input) }
+    let path = nd_internal(mut vm,if win { "win32" } else { "posix" })
+    let resolved = nd_invoke(mut vm,path,"resolve",[input])
+    let s = nd_text(mut vm,input)
+    let p = nd_text(mut vm,resolved)
+    if (s.ends_with("/") || (win && s.ends_with("\\"))) && !p.ends_with("/") && !(win && p.ends_with("\\")) { p.push("/") }
+    let enc = std.text.with_capacity(p.len())
+    let i = 0u64
+    while i < p.len() {
+        let b = p.byte(i)
+        if b == 92u8 && win { enc.push("/") }
+        else if b == 37u8 || b == 10u8 || b == 13u8 || b == 9u8 || b == 63u8 || b == 35u8 || b == 92u8 {
+            bi_web_push_pct(mut enc,b)
+        } else { i = bi_re_copy_scalar(p,i,mut enc); continue }
+        i += 1u64
+    }
+    let href = if !win { "file://$enc" } else if enc.starts_with("//") { "file:$enc" } else { "file:///$enc" }
+    let text = nd_str(mut vm,href)
+    let cls = nd_global(mut vm,"URL")
+    nd_new(mut vm,cls,[text])
+}
+
+priv fn nmime_from_file(mut vm: Vm, input: Slot, win: bool, buffer: bool) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    let url = input
+    if val_is_str(input) {
+        let cls = nd_global(mut vm,"URL")
+        url = nd_new(mut vm,cls,[input])
+        if vm.has_exception { return SLOT_UNDEF }
+    }
+    if !val_is_obj(url) || nmime_field(mut vm,url,"href") == "" || nmime_field(mut vm,url,"protocol") == "" {
+        return nmime_argument(mut vm,"path","of type string or an instance of URL",url)
+    }
+    if nmime_field(mut vm,url,"protocol") != "file:" { return nmime_error(mut vm,"ERR_INVALID_URL_SCHEME","The URL must be of scheme file") }
+    let p = nmime_field(mut vm,url,"pathname")
+    let host = nmime_field(mut vm,url,"hostname")
+    if !win && host != "" { return nmime_error(mut vm,"ERR_INVALID_FILE_URL_HOST","File URL host must be \"localhost\" or empty on linux") }
+    let lower = bi_web_lower_ascii(p)
+    if lower.contains("%2f") || (win && lower.contains("%5c")) {
+        return nmime_error(mut vm,"ERR_INVALID_FILE_URL_PATH",if win { "File URL path must not include encoded \\ or / characters" } else { "File URL path must not include encoded / characters" })
+    }
+    if win {
+        p = std.text.replace(p,"/","\\")
+        if host != "" {
+            let domain = nmime_domain(mut vm,host,true)
+            p = "\\\\$domain$p"
+        } else {
+            if p.len() < 3 || p.byte(0u64) != 92u8 || !bi_web_is_alpha(p.byte(1u64)) || p.byte(2u64) != 58u8 {
+                return nmime_error(mut vm,"ERR_INVALID_FILE_URL_PATH","File URL path must be absolute")
+            }
+            p = p[1u64..p.len()].clone()
+        }
+    }
+    if buffer {
+        let qs = nd_load(mut vm,"querystring")
+        let path = nd_str(mut vm,p)
+        return nd_invoke(mut vm,qs,"unescapeBuffer",[path])
+    }
+    let .Some(decoded) = bi_web_uri_decode(mut vm,p,false) else { return SLOT_UNDEF }
+    nd_str(mut vm,decoded)
+}

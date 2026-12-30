@@ -1,0 +1,270 @@
+namespace ps
+
+// TLS wraps a real Duplex or net.Server. The host keeps the Schannel context.
+// Retain the original constructors even if callers replace the module exports.
+priv fn ntls_state(vm: Vm) -> Slot { vm.modules_loaded.lookup_str("!tls") ?? SLOT_UNDEF }
+
+priv fn ntls_options_copy(mut vm: Vm, value: Slot) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    let out = nd_obj(mut vm)
+    if val_is_obj(value) && !ops_is_callable(vm,value) { let _ = ops_object_spread(mut vm,out,value) }
+    out
+}
+
+priv fn ntls_secure_context(mut vm: Vm, options: Slot) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    let context = vm_new_instance(mut vm,nd_get(mut vm,nd_load(mut vm,"tls"),"SecureContext"))
+    vm.stack.push(context)
+    nd_hide(mut vm,context,"_options",ntls_options_copy(mut vm,options))
+    context
+}
+
+priv fn ntls_extra(mut vm: Vm, op: u64, receiver: Slot, args: Vec<Slot>) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    let a = bi_core_arg(args,0u64)
+    if op == 7680 {
+        if !val_is_undef(a) && nd_text(mut vm,a) != "system" && nd_text(mut vm,a) != "default" {
+            return nl_error(mut vm,"ERR_NOT_SUPPORTED","Only the Windows system trust store is available")
+        }
+        return nd_host(mut vm,"tls.roots",[])
+    }
+    if op == 7681 { return nd_host(mut vm,"tls.ciphers",[]) }
+    if op == 7682 {
+        let suites = nd_host(mut vm,"tls.ciphers",[])
+        return nd_invoke(mut vm,suites,"join",[nd_str(mut vm,":")])
+    }
+    if op == 7600 { return ntls_secure_context(mut vm,a) }
+    if op == 7606 {
+        if ntls_flag(mut vm,receiver,"secureConnecting") { return SLOT_NULL }
+        return nd_get(mut vm,receiver,"_protocol")
+    }
+    if op == 7607 {
+        let cipher = nd_get(mut vm,receiver,"_cipher")
+        if !val_is_str(cipher) || !ops_truthy(vm,cipher) { return SLOT_NULL }
+        let out = nd_obj(mut vm)
+        nd_set(mut vm,out,"name",cipher)
+        nd_set(mut vm,out,"standardName",cipher)
+        nd_set(mut vm,out,"version",nd_get(mut vm,receiver,"_protocol"))
+        return out
+    }
+    if op == 7614 {
+        let callback = bi_core_arg(args,1u64)
+        if ops_is_callable(vm,callback) {
+            let tick = nd_internal(mut vm,"nextTick")
+            let err = vm_make_error(mut vm,"Error","TLS renegotiation is not supported by Schannel")
+            vm.stack.push(err)
+            let _ = nd_call(mut vm,tick,SLOT_UNDEF,[callback,err])
+        }
+        return SLOT_FALSE
+    }
+    SLOT_UNDEF
+}
+
+priv fn ntls_class(mut vm: Vm, exports: Slot, state: Slot, name: str, op: u64, base: Slot) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    let ctor = nd_ctor(mut vm,name,op,if op == 2600 { 1u8 } else { 2u8 })
+    let proto = nd_obj(mut vm)
+    let parent = nd_get(mut vm,base,"prototype")
+    if val_is_obj(base) && val_is_obj(parent) {
+        vm.heap.objs[val_as_id(ctor)].proto = val_as_id(base).to_i32()
+        vm.heap.objs[val_as_id(proto)].proto = val_as_id(parent).to_i32()
+    }
+    nd_hide(mut vm,ctor,"prototype",proto)
+    nd_hide(mut vm,proto,"constructor",ctor)
+    nd_set(mut vm,state,name,ctor)
+    nd_set(mut vm,exports,name,ctor)
+    proto
+}
+
+priv fn ntls_module(mut vm: Vm, _name: str) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    let exports = nd_obj(mut vm)
+    let state = nd_obj(mut vm)
+    let net = nd_load(mut vm,"net")
+    let stream = nd_load(mut vm,"stream")
+    let base = nd_get(mut vm,net,"Server")
+    let duplex = nd_get(mut vm,stream,"Duplex")
+    if vm.has_exception || vm.has_fatal { return SLOT_UNDEF }
+    nd_set(mut vm,state,"net",net)
+    nd_set(mut vm,state,"netServer",base)
+    nd_set(mut vm,state,"Duplex",duplex)
+    let proto = ntls_class(mut vm,exports,state,"TLSSocket",2600u64,duplex)
+    let _ = ntls_class(mut vm,exports,state,"Server",2601u64,base)
+    vm.modules_loaded.insert("!tls",state)
+    vm.module_roots.push(state)
+    for entry in [("remoteAddress",2604i64),("remotePort",2605i64),("localAddress",2606i64),("localPort",2607i64)] {
+        bi_core_getter(mut vm,val_as_id(proto),entry.0,BI_GLOBAL_FN,entry.1,0u32,0i64)
+    }
+    for entry in [("address",2608i64,0u8),("setTimeout",2609i64,2u8),("_process",2610i64,1u8),
+        ("_read",2611i64,0u8),("_write",2612i64,3u8),("_final",2613i64,1u8),("destroy",2614i64,1u8)] {
+        bi_core_method(mut vm,val_as_id(proto),entry.0,BI_GLOBAL_FN,entry.1,entry.2)
+    }
+    for entry in [("getProtocol",7606i64,0u8),("getCipher",7607i64,0u8),
+        ("renegotiate",7614i64,2u8)] {
+        bi_core_method(mut vm,val_as_id(proto),entry.0,BI_GLOBAL_FN,entry.1,entry.2)
+    }
+    nd_method(mut vm,exports,"connect",2602u64,0u8)
+    nd_method(mut vm,exports,"createServer",2603u64,0u8)
+    nd_method(mut vm,exports,"getCACertificates",7680,1)
+    nd_method(mut vm,exports,"getCiphers",7681,0)
+    for item in [("rootCertificates",7680u64),("DEFAULT_CIPHERS",7682u64)] {
+        let getter = nd_func(mut vm,item.0,item.1,0)
+        let pair = heap_alloc_accessor(mut vm.heap,getter,SLOT_UNDEF)
+        let key = str_intern(mut vm.strs,item.0)
+        obj_define_prop(mut vm.heap,val_as_id(exports),key,false,Slot { raw: pair.to_u64() },PROP_ACCESSOR | PROP_ENUM)
+    }
+    nd_method(mut vm,exports,"createSecureContext",7600u64,1u8)
+    let secure_class = nd_ctor(mut vm,"SecureContext",9514,3)
+    let secure_proto = nd_obj(mut vm)
+    nd_hide(mut vm,secure_class,"prototype",secure_proto)
+    nd_hide(mut vm,secure_proto,"constructor",secure_class)
+    nd_set(mut vm,exports,"SecureContext",secure_class)
+    nd_set(mut vm,exports,"CLIENT_RENEG_LIMIT",val_u32(3))
+    nd_set(mut vm,exports,"CLIENT_RENEG_WINDOW",val_u32(600))
+    nd_set(mut vm,exports,"DEFAULT_MIN_VERSION",nd_str(mut vm,"TLSv1.2"))
+    nd_set(mut vm,exports,"DEFAULT_MAX_VERSION",nd_str(mut vm,"TLSv1.3"))
+    nd_set(mut vm,exports,"DEFAULT_ECDH_CURVE",nd_str(mut vm,"auto"))
+    nd_method(mut vm,exports,"convertALPNProtocols",9515,2)
+    exports
+}
+
+priv fn ntls_base(mut vm: Vm, state: Slot, parent: str, name: str, args: Vec<Slot>) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    let base = nd_get(mut vm,state,parent)
+    let ctor = nd_get(mut vm,state,name)
+    let proto = nd_get(mut vm,ctor,"prototype")
+    let obj = nd_new(mut vm,base,args)
+    if val_is_obj(obj) && val_is_obj(proto) {
+        vm.heap.objs[val_as_id(obj)].proto = val_as_id(proto).to_i32()
+    }
+    obj
+}
+
+priv fn ntls_flag(mut vm: Vm, obj: Slot, key: str) -> bool needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    let value = nd_get(mut vm,obj,key)
+    ops_truthy(vm,value)
+}
+
+priv fn ntls_listen(mut vm: Vm, obj: Slot, method: str, event: str, callback: Slot) needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    let key = nd_str(mut vm,event)
+    let _ = nd_invoke(mut vm,obj,method,[key,callback])
+}
+
+priv fn ntls_catch(mut vm: Vm) -> Slot {
+    let err = vm.exception
+    vm.has_exception = false
+    vm.exception = SLOT_UNDEF
+    nd_root(mut vm,err)
+}
+
+priv fn ntls_cert(mut vm: Vm, cert: Slot) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    let buffer = nd_global(mut vm,"Buffer")
+    if !ops_truthy(vm,cert) { return nd_invoke(mut vm,buffer,"alloc",[val_num(0.0)]) }
+    let bytes = nd_invoke(mut vm,buffer,"from",[cert])
+    let first = nd_get(mut vm,bytes,"0")
+    if !val_is_str(cert) && !(val_is_num(first) && val_as_num(first) == 45.0) { return bytes }
+    let text = nd_text(mut vm,bytes)
+    let begin = "-----BEGIN CERTIFICATE-----"
+    let end = "-----END CERTIFICATE-----"
+    let at = std.bytes.find(text,0u64,text.len(),begin)
+    if at == text.len() { vm_throw_type(mut vm,"Invalid PEM certificate"); return SLOT_UNDEF }
+    let start = at + begin.len()
+    let stop = std.bytes.find(text,start,text.len(),end)
+    if stop == text.len() { vm_throw_type(mut vm,"Invalid PEM certificate"); return SLOT_UNDEF }
+    let value = nd_str(mut vm,text[start..stop].clone())
+    let encoding = nd_str(mut vm,"base64")
+    nd_invoke(mut vm,buffer,"from",[value,encoding])
+}
+
+priv fn ntls_socket(mut vm: Vm, socket: Slot, options: Slot) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    let opts = if val_is_nullish(options) { nd_obj(mut vm) } else { options }
+    let context = nd_get(mut vm,opts,"secureContext")
+    if val_is_obj(context) {
+        let context_options = nd_get(mut vm,context,"_options")
+        if val_is_obj(context_options) {
+            let merged = nd_obj(mut vm)
+            let _ = bi_core_object_assign(mut vm,[merged,context_options,opts])
+            opts = merged
+        }
+    }
+    let state = ntls_state(vm)
+    let stream = ntls_base(mut vm,state,"Duplex","TLSSocket",[])
+    let server = ntls_flag(mut vm,opts,"isServer")
+    let host = nd_get(mut vm,opts,"servername")
+    if !ops_truthy(vm,host) { host = nd_get(mut vm,opts,"host") }
+    if !ops_truthy(vm,host) { host = nd_str(mut vm,"localhost") }
+    let cert = nd_get(mut vm,opts,"cert")
+    let reject = nd_get(mut vm,opts,"rejectUnauthorized")
+    let invalid = (!server && ops_truthy(vm,cert)) || reject.raw == SLOT_FALSE.raw
+    for key in ["ca","pfx","key","requestCert","checkServerIdentity","ALPNProtocols"] {
+        if ntls_flag(mut vm,opts,key) { invalid = true; break }
+    }
+    if vm.has_exception || vm.has_fatal { return SLOT_UNDEF }
+    if invalid {
+        vm_throw_err(mut vm,"Error","TLS requires Windows trust and a Windows server key")
+        return SLOT_UNDEF
+    }
+    let der = ntls_cert(mut vm,cert)
+    if vm.has_exception { return SLOT_UNDEF }
+    let role = val_num(if server { 1.0 } else { 0.0 })
+    let id = nd_host(mut vm,"tls.open",[role,host,der])
+    if vm.has_exception || vm.has_fatal { return SLOT_UNDEF }
+    nd_set(mut vm,stream,"_socket",socket)
+    nd_set(mut vm,stream,"encrypted",SLOT_TRUE)
+    nd_set(mut vm,stream,"authorized",SLOT_FALSE)
+    nd_set(mut vm,stream,"authorizationError",SLOT_UNDEF)
+    nd_set(mut vm,stream,"_protocol",SLOT_NULL)
+    nd_set(mut vm,stream,"alpnProtocol",SLOT_FALSE)
+    nd_set(mut vm,stream,"_server",val_bool(server))
+    nd_set(mut vm,stream,"secureConnecting",SLOT_TRUE)
+    nd_set(mut vm,stream,"servername",host)
+    nd_set(mut vm,stream,"_id",id)
+    for entry in [("error",2620u64,1u8),("data",2621u64,1u8),("end",2622u64,0u8),("close",2623u64,0u8)] {
+        let cb = nd_closure(mut vm,"",entry.1,entry.2,stream)
+        ntls_listen(mut vm,socket,"on",entry.0,cb)
+    }
+    let end = nd_closure(mut vm,"",2624u64,0u8,stream)
+    ntls_listen(mut vm,stream,"on","end",end)
+    if !server {
+        if ntls_flag(mut vm,socket,"connecting") {
+            let start = nd_closure(mut vm,"",2625u64,0u8,stream)
+            ntls_listen(mut vm,socket,"once","connect",start)
+        } else { ntls_schedule(mut vm,stream,false) }
+    }
+    if vm.has_exception && !vm.has_fatal {
+        let err = ntls_catch(mut vm)
+        let _ = nd_host(mut vm,"tls.drop",[id])
+        nd_set(mut vm,stream,"_id",val_num(0.0))
+        vm_throw(mut vm,err)
+        return SLOT_UNDEF
+    }
+    stream
+}
+
+priv fn ntls_call(mut vm: Vm, op: u64, receiver: Slot, args: Vec<Slot>, ctor: bool) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    let a = bi_core_arg(args,0u64)
+    let b = bi_core_arg(args,1u64)
+    if op >= 7600 && op < 7700 { return ntls_extra(mut vm,op,receiver,args) }
+    if op == 2600 || op == 2601 {
+        if !ctor {
+            let cls = if op == 2600 { "TLSSocket" } else { "Server" }
+            vm_throw_type(mut vm,"Class constructor $cls cannot be invoked without 'new'")
+            return SLOT_UNDEF
+        }
+        if op == 2600 { return ntls_socket(mut vm,a,b) }
+        return ntls_server(mut vm,a,b)
+    }
+    if op == 2602 { return ntls_connect(mut vm,args) }
+    if op == 2603 { return ntls_server(mut vm,a,b) }
+    if op >= 2630 { ntls_server_event(mut vm,op,a); return SLOT_UNDEF }
+    if op >= 2620 { ntls_socket_event(mut vm,op,a); return SLOT_UNDEF }
+    let socket = nd_get(mut vm,receiver,"_socket")
+    if op >= 2604 && op <= 2607 {
+        let fields = ["remoteAddress","remotePort","localAddress","localPort"]
+        return nd_get(mut vm,socket,fields[op - 2604u64])
+    }
+    if op == 2608 { return nd_invoke(mut vm,socket,"address",[]) }
+    if op == 2609 {
+        let _ = nd_invoke(mut vm,socket,"setTimeout",[a,b])
+        return receiver
+    }
+    if op == 2610 { ntls_process(mut vm,receiver,socket,a) }
+    if op == 2611 { ntls_read(mut vm,receiver,socket) }
+    if op == 2612 || op == 2613 { ntls_write(mut vm,receiver,socket,op,args) }
+    if op == 2614 { return ntls_destroy(mut vm,receiver,socket,a) }
+    SLOT_UNDEF
+}

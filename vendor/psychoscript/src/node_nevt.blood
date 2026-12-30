@@ -1,0 +1,195 @@
+namespace ps
+
+// EventEmitter, its module-level helpers and EventEmitterAsyncResource.
+priv fn nevt_module(mut vm: Vm, _name: str) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    let emitter = nd_ctor(mut vm,"EventEmitter",1600u64,1u8)
+    let proto = nd_obj(mut vm)
+    nd_hide(mut vm,emitter,"prototype",proto)
+    nd_hide(mut vm,proto,"constructor",emitter)
+    nd_set(mut vm,emitter,"EventEmitter",emitter)
+    nd_set(mut vm,emitter,"captureRejections",SLOT_FALSE)
+    nd_set(mut vm,emitter,"usingDomains",SLOT_FALSE)
+    for item in [("errorMonitor","events.errorMonitor"),("kMaxEventTargetListeners","events.maxEventTargetListeners"),("kMaxEventTargetListenersWarned","events.maxEventTargetListenersWarned")] {
+        let sym = sym_new(mut vm,.Some(item.1.clone()))
+        nd_set(mut vm,emitter,item.0,sym)
+    }
+    let key = nd_str(mut vm,"nodejs.rejection")
+    let reject = sym_call(mut vm,1i64,key)
+    nd_set(mut vm,emitter,"captureRejectionSymbol",reject)
+    let state = nd_obj(mut vm)
+    let capture = sym_new(mut vm,.Some("kCapture"))
+    let weak = nd_global(mut vm,"WeakMap")
+    let targets = nd_new(mut vm,weak,[])
+    nd_set(mut vm,state,"capture",capture)
+    nd_set(mut vm,state,"max",val_num(10.0))
+    nd_set(mut vm,state,"targets",targets)
+    nd_set(mut vm,state,"emitter",emitter)
+    vm.modules_loaded.insert("!events",state)
+    vm.module_roots.push(state)
+    let get = nd_func(mut vm,"get defaultMaxListeners",1627u64,0u8)
+    let set = nd_func(mut vm,"set defaultMaxListeners",1628u64,1u8)
+    let access = heap_alloc_accessor(mut vm.heap,get,set)
+    bi_core_def(mut vm,val_as_id(emitter),"defaultMaxListeners",Slot { raw: access.to_u64() },PROP_ACCESSOR | PROP_FIXED | PROP_ENUM)
+    for item in [("init",1601u64,1u8),("addAbortListener",1620u64,2u8),("once",1621u64,2u8),("on",1622u64,2u8),
+        ("getEventListeners",1623u64,2u8),("getMaxListeners",1624u64,1u8),("listenerCount",1625u64,2u8),("setMaxListeners",1626u64,0u8)] {
+        nd_method(mut vm,emitter,item.0,item.1,item.2)
+    }
+    nd_set(mut vm,proto,"_events",SLOT_UNDEF)
+    nd_set(mut vm,proto,"_eventsCount",val_num(0.0))
+    nd_set(mut vm,proto,"_maxListeners",SLOT_UNDEF)
+    for item in [("setMaxListeners",1602u64,1u8),("getMaxListeners",1603u64,0u8),("emit",1604u64,1u8),
+        ("on",1605u64,2u8),("addListener",1606u64,2u8),("prependListener",1607u64,2u8),("once",1608u64,2u8),
+        ("prependOnceListener",1609u64,2u8),("removeListener",1610u64,2u8),("removeAllListeners",1611u64,1u8),
+        ("listeners",1612u64,1u8),("rawListeners",1613u64,1u8),("listenerCount",1614u64,2u8),("eventNames",1615u64,0u8)] {
+        nd_method(mut vm,proto,item.0,item.1,item.2)
+    }
+    let off = nd_get(mut vm,proto,"removeListener")
+    nd_set(mut vm,proto,"off",off)
+    let ac = nd_ctor(mut vm,"EventEmitterAsyncResource",1630u64,0u8)
+    let ap = nd_obj(mut vm)
+    vm.heap.objs[val_as_id(ac)].proto = val_as_id(emitter).to_i32()
+    vm.heap.objs[val_as_id(ap)].proto = val_as_id(proto).to_i32()
+    nd_hide(mut vm,ac,"prototype",ap)
+    nd_hide(mut vm,ap,"constructor",ac)
+    bi_core_method(mut vm,val_as_id(ap),"emit",BI_GLOBAL_FN,1631i64,0u8)
+    bi_core_method(mut vm,val_as_id(ap),"emitDestroy",BI_GLOBAL_FN,1632i64,0u8)
+    for item in [("asyncId",1633i64),("triggerAsyncId",1634i64),("asyncResource",1635i64)] {
+        bi_core_getter(mut vm,val_as_id(ap),item.0,BI_GLOBAL_FN,item.1,0u32,0i64)
+    }
+    nd_set(mut vm,emitter,"EventEmitterAsyncResource",ac)
+    emitter
+}
+
+priv fn nevt_state(vm: Vm) -> Slot { vm.modules_loaded.lookup_str("!events") ?? SLOT_UNDEF }
+
+priv fn nevt_get(mut vm: Vm, target: Slot, key: Slot) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    if val_is_nullish(target) { return SLOT_UNDEF }
+    let .Some(k) = ops_to_prop_key(mut vm,key) else { return SLOT_UNDEF }
+    let v = ops_get_prop(mut vm,target,k.key,k.is_sym) ?? SLOT_UNDEF
+    vm.stack.push(v)
+    v
+}
+
+priv fn nevt_set(mut vm: Vm, target: Slot, key: Slot, value: Slot) needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    let .Some(k) = ops_to_prop_key(mut vm,key) else { return }
+    let _ = ops_set_prop(mut vm,target,k.key,k.is_sym,value)
+}
+
+priv fn nevt_option(mut vm: Vm, target: Slot, name: str) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    if val_is_nullish(target) { SLOT_UNDEF } else { nd_get(mut vm,target,name) }
+}
+
+priv fn nevt_has(mut vm: Vm, target: Slot, name: str) -> bool needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    let value = nevt_option(mut vm,target,name)
+    ops_is_callable(vm,value)
+}
+
+priv fn nevt_array(mut vm: Vm, values: Vec<Slot>) -> Slot {
+    let arr = as_array(mut vm,values.clone())
+    vm.stack.push(arr)
+    arr
+}
+
+priv fn nevt_items(vm: Vm, arr: Slot) -> Vec<Slot> {
+    if !bi_arr_is_array(vm,arr) { return [] }
+    let idx = bi_core_array_store(vm,val_as_id(arr))
+    vm.heap.arrays[idx].clone()
+}
+
+priv fn nevt_bound(mut vm: Vm, state: Slot, op: u64) -> Slot {
+    let f = nd_func(mut vm,"",op,0u8)
+    let proto = vm.protos.function_proto.to_i32()
+    let bound = val_obj(heap_alloc_bound(mut vm.heap,proto,f,state,[]))
+    vm.stack.push(bound)
+    bound
+}
+
+priv fn nevt_bad(mut vm: Vm, key: str, name: str, expected: str, got: Slot) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    let f = nd_internal(mut vm,key)
+    let n = nd_str(mut vm,name)
+    let k = nd_str(mut vm,expected)
+    let error = nd_call(mut vm,f,SLOT_UNDEF,[n,k,got])
+    vm_throw(mut vm,error)
+    SLOT_UNDEF
+}
+
+priv fn nevt_init(mut vm: Vm, t: Slot, opts: Slot) needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    if !val_is_obj(t) {
+        vm_throw_type(mut vm,"EventEmitter requires an object receiver")
+        return
+    }
+    let proto = vm.heap.objs[val_as_id(t)].proto
+    let old = nd_get(mut vm,t,"_events")
+    if val_is_undef(old) || (proto >= 0 && nd_get(mut vm,val_obj(proto.to_u32()),"_events").raw == old.raw) {
+        let _ = nevt_reset(mut vm,t)
+    }
+    let max = nd_get(mut vm,t,"_maxListeners")
+    if !ops_truthy(vm,max) { nd_set(mut vm,t,"_maxListeners",SLOT_UNDEF) }
+    let state = nevt_state(vm)
+    let capture = nd_get(mut vm,state,"capture")
+    let flag = nevt_option(mut vm,opts,"captureRejections")
+    if ops_truthy(vm,flag) {
+        if !val_is_bool(flag) {
+            let _ = nevt_bad(mut vm,"badType","options.captureRejections","of type boolean",flag)
+            return
+        }
+    } else {
+        let emitter = nd_get(mut vm,state,"emitter")
+        flag = nd_get(mut vm,emitter,"captureRejections")
+    }
+    bi_core_def_sym(mut vm,val_as_id(t),val_as_id(capture),flag,PROP_HIDDEN)
+}
+
+priv fn nevt_call(mut vm: Vm, op: u64, receiver: Slot, args: Vec<Slot>, ctor: bool) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    let a = bi_core_arg(args,0u64)
+    let b = bi_core_arg(args,1u64)
+    if op == 1600 || op == 1601 || op == 1630 {
+        let t = receiver
+        if ctor {
+            let state = nevt_state(vm)
+            let cls = nd_get(mut vm,state,"emitter")
+            if op == 1630 { cls = nd_get(mut vm,cls,"EventEmitterAsyncResource") }
+            t = vm_new_instance(mut vm,cls)
+            vm.stack.push(t)
+        }
+        if op == 1601 { nevt_init(mut vm,t,a) }
+        else {
+            let state = nevt_state(vm)
+            let emitter = nd_get(mut vm,state,"emitter")
+            let init = nd_get(mut vm,emitter,"init")
+            let _ = nd_call(mut vm,init,t,[a])
+        }
+        if vm.has_exception { return SLOT_UNDEF }
+        if op == 1630 {
+            let hooks = nd_load(mut vm,"async_hooks")
+            let cls = nd_get(mut vm,hooks,"AsyncResource")
+            let key = if val_is_str(a) { a } else { nevt_option(mut vm,a,"name") }
+            if !ops_truthy(vm,key) { key = nd_str(mut vm,"EventEmitterAsyncResource") }
+            let resource = nd_new(mut vm,cls,[key,a])
+            nd_hide(mut vm,t,"_resource",resource)
+        }
+        return if ctor { t } else { SLOT_UNDEF }
+    }
+    if op == 1604 { return nevt_emit(mut vm,receiver,args) }
+    if op >= 1605 && op <= 1616 { return nevt_listeners(mut vm,op,receiver,args) }
+    if op == 1617 || op == 1618 { return nevt_rejection(mut vm,op,receiver,a) }
+    if op >= 1631 && op <= 1635 {
+        let resource = nd_get(mut vm,receiver,"_resource")
+        if op == 1635 { return resource }
+        if op == 1631 {
+            let state = nevt_state(vm)
+            let emitter = nd_get(mut vm,state,"emitter")
+            let proto = nd_get(mut vm,emitter,"prototype")
+            let emit = nd_get(mut vm,proto,"emit")
+            let params: Vec<Slot> = [emit,receiver]
+            for v in args { params.push(v) }
+            return nd_invoke(mut vm,resource,"runInAsyncScope",params)
+        }
+        let name = if op == 1632 { "emitDestroy" } else if op == 1633 { "asyncId" } else { "triggerAsyncId" }
+        let value = nd_invoke(mut vm,resource,name,[])
+        return if op == 1632 { SLOT_UNDEF } else { value }
+    }
+    if op == 1623 || op == 1625 { return nevt_get_listeners(mut vm,a,b,op == 1625) }
+    if op == 1602 || op == 1603 || (op >= 1624 && op <= 1628) { return nevt_limits(mut vm,op,receiver,args) }
+    nevt_async(mut vm,op,receiver,args)
+}

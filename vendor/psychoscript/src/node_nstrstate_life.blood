@@ -1,0 +1,154 @@
+namespace ps
+
+// Construction is shared by both sides of a Duplex. The construct symbol is
+// session-local, so users of the same emitter cannot accidentally signal it.
+priv fn ns_tick(mut vm: Vm, callback: Slot, args: Vec<Slot>) needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    let tick = nd_internal(mut vm,"nextTick")
+    let argv: Vec<Slot> = [callback]
+    for arg in args { argv.push(arg) }
+    let _ = nd_call(mut vm,tick,SLOT_UNDEF,argv)
+}
+
+priv fn ns_bind(mut vm: Vm, ctx: Slot, op: u64) -> Slot {
+    nd_closure(mut vm,"",op,1u8,ctx)
+}
+
+priv fn ns_set_sides(mut vm: Vm, stream: Slot, key: str, value: Slot) needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    for field in ["_writableState","_readableState"] {
+        let side = nd_get(mut vm,stream,field)
+        if !val_is_obj(side) || (key == "errored" && ns_bool(mut vm,side,key)) { continue }
+        nd_set(mut vm,side,key,value)
+    }
+}
+priv fn ns_mark(mut vm: Vm, stream: Slot, err: Slot) needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    if ops_truthy(vm,err) {
+        let _ = nd_get(mut vm,err,"stack")
+        ns_set_sides(mut vm,stream,"errored",err)
+    }
+}
+priv fn ns_emit_error(mut vm: Vm, stream: Slot, err: Slot) needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    if ns_either(mut vm,stream,"errorEmitted") { return }
+    ns_set_sides(mut vm,stream,"errorEmitted",SLOT_TRUE)
+    let event = nd_str(mut vm,"error")
+    let _ = nd_invoke(mut vm,stream,"emit",[event,err])
+}
+priv fn ns_fail_stream(mut vm: Vm, stream: Slot, err: Slot, sync: bool) needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    if ns_either(mut vm,stream,"destroyed") { return }
+    if ns_either(mut vm,stream,"autoDestroy") {
+        let _ = nd_invoke(mut vm,stream,"destroy",[err])
+    } else if ops_truthy(vm,err) {
+        ns_mark(mut vm,stream,err)
+        if sync {
+            let post = ns_bind(mut vm,stream,4233u64)
+            ns_tick(mut vm,post,[err])
+        } else { ns_emit_error(mut vm,stream,err) }
+    }
+}
+priv fn ns_destroy_done(mut vm: Vm, state: Slot, stream: Slot, err: Slot) needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    if ns_bool(mut vm,state,"called") { return }
+    nd_set(mut vm,state,"called",SLOT_TRUE)
+    ns_mark(mut vm,stream,err)
+    ns_set_sides(mut vm,stream,"closed",SLOT_TRUE)
+    let cb = nd_get(mut vm,state,"callback")
+    if !val_is_nullish(cb) { let _ = nd_call(mut vm,cb,SLOT_UNDEF,[err]) }
+    let close = ns_bind(mut vm,state,4232u64)
+    ns_tick(mut vm,close,[err])
+}
+
+priv fn ns_life(mut vm: Vm, op: u64, state: Slot, receiver: Slot, a: Slot, b: Slot, c: Slot) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    if op == 4233 { ns_emit_error(mut vm,state,a); return SLOT_UNDEF }
+    if op == 4219 {
+        let sync = ops_truthy(vm,c)
+        ns_fail_stream(mut vm,a,b,sync)
+        return SLOT_UNDEF
+    }
+    if op == 4221 {
+        if !ops_truthy(vm,a) || ns_destroyed(mut vm,a) { return SLOT_UNDEF }
+        let e = if !ops_truthy(vm,b) && !(ns_ended(mut vm,a,true) && ns_ended(mut vm,a,false)) { ns_abort(mut vm,SLOT_UNDEF) } else { b }
+        if ns_method(mut vm,a,"destroy") { let _ = nd_invoke(mut vm,a,"destroy",[e]) }
+        else if ns_method(mut vm,a,"close") { let _ = nd_invoke(mut vm,a,"close",[]) }
+        return SLOT_UNDEF
+    }
+    let ctx = if op < 4230 { nd_obj(mut vm) } else { state }
+    if op < 4230 {
+        nd_set(mut vm,ctx,"stream",if op == 4218 { receiver } else { a })
+        let key = nd_get(mut vm,state,"construct")
+        nd_set(mut vm,ctx,"key",key)
+    }
+    let s = nd_get(mut vm,ctx,"stream")
+    let key = nd_get(mut vm,ctx,"key")
+    if op == 4231 { ns_destroy_done(mut vm,ctx,s,a); return SLOT_UNDEF }
+    if op == 4232 {
+        if ops_truthy(vm,a) { ns_emit_error(mut vm,s,a) }
+        ns_set_sides(mut vm,s,"closeEmitted",SLOT_TRUE)
+        if ns_either(mut vm,s,"emitClose") {
+            let close = nd_str(mut vm,"close")
+            let _ = nd_invoke(mut vm,s,"emit",[close])
+        }
+        return SLOT_UNDEF
+    }
+    if op == 4220 {
+        if !ns_method(mut vm,s,"_construct") { return SLOT_UNDEF }
+        ns_set_sides(mut vm,s,"constructed",SLOT_FALSE)
+        let _ = nd_invoke(mut vm,s,"once",[key,b])
+        let n = nd_invoke(mut vm,s,"listenerCount",[key])
+        if val_is_num(n) && val_as_num(n) > 1.0 { return SLOT_UNDEF }
+        let start = ns_bind(mut vm,ctx,4234u64)
+        ns_tick(mut vm,start,[])
+        return SLOT_UNDEF
+    }
+    if op == 4234 {
+        let schedule = ns_bind(mut vm,ctx,4235u64)
+        let _ = nd_invoke(mut vm,s,"_construct",[schedule])
+        if vm.has_exception {
+            let err = ns_take(mut vm)
+            let done = ns_bind(mut vm,ctx,4236u64)
+            ns_tick(mut vm,done,[err])
+        }
+        return SLOT_UNDEF
+    }
+    if op == 4235 {
+        let done = ns_bind(mut vm,ctx,4236u64)
+        ns_tick(mut vm,done,[a])
+        return SLOT_UNDEF
+    }
+    if op == 4236 {
+        if ns_bool(mut vm,ctx,"called") {
+            let err = if val_is_nullish(a) { ns_err(mut vm,"Error","ERR_MULTIPLE_CALLBACK","Callback called multiple times") } else { a }
+            ns_fail_stream(mut vm,s,err,false)
+            return SLOT_UNDEF
+        }
+        nd_set(mut vm,ctx,"called",SLOT_TRUE)
+        ns_set_sides(mut vm,s,"constructed",SLOT_TRUE)
+        if ns_either(mut vm,s,"destroyed") { let _ = nd_invoke(mut vm,s,"emit",[key,a]) }
+        else if ops_truthy(vm,a) { ns_fail_stream(mut vm,s,a,true) }
+        else { let _ = nd_invoke(mut vm,s,"emit",[key]) }
+        return SLOT_UNDEF
+    }
+    if op == 4218 {
+        if ns_either(mut vm,s,"destroyed") {
+            if !val_is_nullish(b) { let _ = nd_call(mut vm,b,SLOT_UNDEF,[]) }
+            return s
+        }
+        nd_set(mut vm,ctx,"callback",b)
+        let err = if ops_truthy(vm,a) { a } else { SLOT_NULL }
+        nd_set(mut vm,ctx,"err",err)
+        ns_mark(mut vm,s,a)
+        ns_set_sides(mut vm,s,"destroyed",SLOT_TRUE)
+        let side = nd_get(mut vm,s,"_writableState")
+        if !ops_truthy(vm,side) { side = nd_get(mut vm,s,"_readableState") }
+        if ops_truthy(vm,side) && !ns_bool(mut vm,side,"constructed") {
+            let after = ns_bind(mut vm,ctx,4230u64)
+            let _ = nd_invoke(mut vm,s,"once",[key,after])
+            return s
+        }
+    }
+    let done = ns_bind(mut vm,ctx,4231u64)
+    let err = nd_get(mut vm,ctx,"err")
+    let _ = nd_invoke(mut vm,s,"_destroy",[err,done])
+    if vm.has_exception {
+        let thrown = ns_take(mut vm)
+        ns_destroy_done(mut vm,ctx,s,thrown)
+    }
+    if op == 4218 { s } else { SLOT_UNDEF }
+}

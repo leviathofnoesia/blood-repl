@@ -1,0 +1,181 @@
+namespace ps
+
+priv fn ntls_schedule(mut vm: Vm, stream: Slot, delayed: bool) needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    let start = nd_closure(mut vm,"",2625u64,0u8,stream)
+    if delayed {
+        let timer = nd_global(mut vm,"setTimeout")
+        let _ = nd_call(mut vm,timer,SLOT_UNDEF,[start,val_num(1.0)])
+    } else {
+        let queue = nd_global(mut vm,"queueMicrotask")
+        let _ = nd_call(mut vm,queue,SLOT_UNDEF,[start])
+    }
+}
+
+priv fn ntls_socket_event(mut vm: Vm, op: u64, value: Slot) needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    let stream = nd_env(vm)
+    if op == 2620 {
+        let _ = nd_invoke(mut vm,stream,"destroy",[value])
+    } else if op == 2621 {
+        let _ = nd_invoke(mut vm,stream,"_process",[value])
+    } else if op == 2622 {
+        if !ntls_flag(mut vm,stream,"_eof") && !ntls_flag(mut vm,stream,"destroyed") {
+            let error = vm_make_error(mut vm,"Error","TLS connection truncated")
+            vm.stack.push(error)
+            let _ = nd_invoke(mut vm,stream,"destroy",[error])
+        }
+    } else if op == 2623 {
+        if ntls_flag(mut vm,stream,"_id") && !ntls_flag(mut vm,stream,"destroyed") {
+            let _ = nd_invoke(mut vm,stream,"destroy",[])
+        }
+    } else if op == 2624 {
+        if !ntls_flag(mut vm,stream,"writableEnded") { let _ = nd_invoke(mut vm,stream,"end",[]) }
+    } else if op == 2625 {
+        let _ = nd_invoke(mut vm,stream,"_process",[])
+    }
+}
+
+priv fn ntls_destroy(mut vm: Vm, stream: Slot, socket: Slot, err: Slot) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    let id = nd_get(mut vm,stream,"_id")
+    if !ops_truthy(vm,id) || ntls_flag(mut vm,stream,"destroyed") { return stream }
+    let _ = nd_host(mut vm,"tls.drop",[id])
+    if vm.has_exception || vm.has_fatal { return SLOT_UNDEF }
+    nd_set(mut vm,stream,"_id",val_num(0.0))
+    let _ = nd_invoke(mut vm,socket,"destroy",[])
+    let state = ntls_state(vm)
+    let base = nd_get(mut vm,state,"Duplex")
+    let proto = nd_get(mut vm,base,"prototype")
+    let destroy = nd_get(mut vm,proto,"destroy")
+    nd_call(mut vm,destroy,stream,[err])
+}
+
+priv fn ntls_read(mut vm: Vm, stream: Slot, socket: Slot) needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    let paused = nd_invoke(mut vm,socket,"isPaused",[])
+    if ops_truthy(vm,paused) {
+        let _ = nd_invoke(mut vm,socket,"resume",[])
+        ntls_schedule(mut vm,stream,false)
+    }
+}
+
+priv fn ntls_data(mut vm: Vm, record: Slot) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    let data = nd_get(mut vm,record,"data")
+    let buffer = nd_global(mut vm,"Buffer")
+    nd_invoke(mut vm,buffer,"from",[data])
+}
+
+priv fn ntls_failed(mut vm: Vm, stream: Slot) -> bool needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    if vm.has_fatal { return true }
+    if !vm.has_exception { return false }
+    let error = ntls_catch(mut vm)
+    let _ = nd_invoke(mut vm,stream,"destroy",[error])
+    true
+}
+
+// A handshake may emit wire data before the secure event. Limit each turn
+// to 64 records and let the readable side resume processing after backpressure.
+priv fn ntls_process(mut vm: Vm, stream: Slot, socket: Slot, data: Slot) needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    if ntls_flag(mut vm,stream,"destroyed") || ntls_flag(mut vm,stream,"_eof") { return }
+    let id = nd_get(mut vm,stream,"_id")
+    if ops_truthy(vm,data) {
+        let _ = nd_host(mut vm,"tls.feed",[id,data])
+        if ntls_failed(mut vm,stream) { return }
+    }
+    let mark = vm.stack.len()
+    for _ in 0u64..64u64 {
+        vm.stack.truncate(mark)
+        if vm.has_exception || vm.has_fatal || ntls_flag(mut vm,stream,"destroyed") { return }
+        let record = nd_host(mut vm,"tls.step",[id])
+        if ntls_failed(mut vm,stream) { return }
+        let kind = nd_get(mut vm,record,"kind")
+        if !val_is_num(kind) { return }
+        let code = val_as_num(kind)
+        if code == 0.0 { return }
+        if code == 1.0 {
+            let bytes = ntls_data(mut vm,record)
+            let _ = nd_invoke(mut vm,socket,"write",[bytes])
+        } else if code == 2.0 {
+            let bytes = ntls_data(mut vm,record)
+            let ready = nd_invoke(mut vm,stream,"push",[bytes])
+            if !ops_truthy(vm,ready) {
+                let _ = nd_invoke(mut vm,socket,"pause",[])
+                return
+            }
+        } else if code == 3.0 {
+            let client = !ntls_flag(mut vm,stream,"_server")
+            nd_set(mut vm,stream,"secureConnecting",SLOT_FALSE)
+            nd_set(mut vm,stream,"authorized",val_bool(client))
+            let protocol = nd_get(mut vm,record,"protocol")
+            if ops_truthy(vm,protocol) { nd_set(mut vm,stream,"_protocol",protocol) }
+            let cipher = nd_get(mut vm,record,"cipher")
+            nd_set(mut vm,stream,"_cipher",cipher)
+            let secure = nd_str(mut vm,"secure")
+            let _ = nd_invoke(mut vm,stream,"emit",[secure])
+            if client {
+                let event = nd_str(mut vm,"secureConnect")
+                let _ = nd_invoke(mut vm,stream,"emit",[event])
+            }
+        } else if code == 4.0 {
+            nd_set(mut vm,stream,"_eof",SLOT_TRUE)
+            let _ = nd_invoke(mut vm,stream,"push",[SLOT_NULL])
+            return
+        }
+    }
+    if !ntls_flag(mut vm,stream,"destroyed") { ntls_schedule(mut vm,stream,true) }
+}
+
+priv fn ntls_end(mut vm: Vm, socket: Slot, id: Slot, cb: Slot) needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    let _ = nd_host(mut vm,"tls.finish",[id])
+    let record = nd_host(mut vm,"tls.step",[id])
+    let kind = nd_get(mut vm,record,"kind")
+    let wire = if val_is_num(kind) && val_as_num(kind) == 1.0 { ntls_data(mut vm,record) } else { SLOT_UNDEF }
+    let _ = nd_invoke(mut vm,socket,"end",[wire,cb])
+}
+
+// A write may span several TLS records. Only the last write owns the callback.
+priv fn ntls_send(mut vm: Vm, socket: Slot, id: Slot, bytes: Slot, cb: Slot) needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    let len = nd_get(mut vm,bytes,"length")
+    if !ops_truthy(vm,len) {
+        let _ = nd_call(mut vm,cb,SLOT_UNDEF,[])
+        return
+    }
+    if !val_is_num(len) || !(val_as_num(len) >= 0.0 && val_as_num(len) <= 4294967295.0) {
+        vm_throw_type(mut vm,"Expected binary TLS input")
+        return
+    }
+    let size = val_as_num(len).to_u64()
+    let offset = 0u64
+    let mark = vm.stack.len()
+    while offset < size {
+        vm.stack.truncate(mark)
+        if !vm_budget_point(mut vm,offset / 16384u64) { return }
+        let end = offset + 16384u64
+        let part = nd_invoke(mut vm,bytes,"subarray",[val_num(offset.to_f64()),val_num(end.to_f64())])
+        let record = nd_host(mut vm,"tls.write",[id,part])
+        let wire = ntls_data(mut vm,record)
+        let done = if end >= size { cb } else { SLOT_UNDEF }
+        let _ = nd_invoke(mut vm,socket,"write",[wire,done])
+        if vm.has_exception || vm.has_fatal { return }
+        offset = end
+    }
+}
+
+priv fn ntls_write(mut vm: Vm, stream: Slot, socket: Slot, op: u64, args: Vec<Slot>) needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    let ending = op == 2613
+    let cb = bi_core_arg(args,if ending { 0u64 } else { 2u64 })
+    let bytes = bi_core_arg(args,0u64)
+    if ntls_flag(mut vm,stream,"secureConnecting") {
+        let method = nd_get(mut vm,stream,if ending { "_final" } else { "_write" })
+        let bound = if ending {
+            nd_invoke(mut vm,method,"bind",[stream,cb])
+        } else {
+            nd_invoke(mut vm,method,"bind",[stream,bytes,bi_core_arg(args,1u64),cb])
+        }
+        ntls_listen(mut vm,stream,"once","secure",bound)
+        return
+    }
+    let id = nd_get(mut vm,stream,"_id")
+    if ending { ntls_end(mut vm,socket,id,cb) } else { ntls_send(mut vm,socket,id,bytes,cb) }
+    if vm.has_exception && !vm.has_fatal {
+        let err = ntls_catch(mut vm)
+        let _ = nd_call(mut vm,cb,SLOT_UNDEF,[err])
+    }
+}

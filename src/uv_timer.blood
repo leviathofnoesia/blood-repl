@@ -1,0 +1,260 @@
+namespace blood_repl
+
+// libuv timers, async wakeups and the thread pool.
+
+// uv_timer_t keeps its place in the sorted timer list in its private node.
+priv const T_NEXT: u64 = 96u64
+priv const T_PREV: u64 = 104u64
+priv const T_DUE: u64 = 128u64
+priv const T_REPEAT: u64 = 136u64
+priv const T_ID: u64 = 144u64
+priv const T_CALL: u64 = 152u64
+
+priv const TIMER_READY: u32 = 65536u32
+
+priv fn unlink_timer(h: u64) needs { std.Unsafe } {
+    let ready = has(h,TIMER_READY)
+    if !ready && !has(h,ACTIVE) { return }
+    let head = if ready { I_READY } else { I_TIMERS }
+    let next = load64(h + T_NEXT)
+    let previous = load64(h + T_PREV)
+    if next != 0 { store64(next + T_PREV,previous) }
+    if previous != 0 { store64(previous + T_NEXT,next) } else { store64(load64(load64(h + U_LOOP) + L_INNER) + head,next) }
+    if ready { mark(h,TIMER_READY,false) } else { stop_handle(h) }
+}
+priv fn start_timer(h: u64, callback: u64, delay: u64, again: u64) -> i32 needs { std.Unsafe } {
+    if has(h,CLOSING) || callback == 0 { return -4071 }
+    unlink_timer(h)
+    let l = load64(h + U_LOOP)
+    let inner = load64(l + L_INNER)
+    let now = load64(l + L_TIME)
+    let due = if delay > 0xffffffffffffffffu64 - now { 0xffffffffffffffffu64 } else { now + delay }
+    store64(h + T_CALL,callback)
+    store64(h + T_DUE,due)
+    store64(h + T_REPEAT,again)
+    store64(h + T_ID,load64(inner + I_COUNTER))
+    store64(inner + I_COUNTER,load64(inner + I_COUNTER) + 1u64)
+    // Equal deadlines keep their start order.
+    let previous = 0u64
+    let next = load64(inner + I_TIMERS)
+    while next != 0 && load64(next + T_DUE) <= due { previous = next
+next = load64(next + T_NEXT) }
+    store64(h + T_NEXT,next)
+    store64(h + T_PREV,previous)
+    if next != 0 { store64(next + T_PREV,h) }
+    if previous != 0 { store64(previous + T_NEXT,h) } else { store64(inner + I_TIMERS,h) }
+    start_handle(h)
+    0
+}
+priv fn run_timers(l: u64) needs { std.Unsafe, Uv } {
+    let inner = load64(l + L_INNER)
+    // Detach the complete due set before invoking any callback. A callback can
+    // cancel or restart another ready handle, or advance the loop clock.
+    let now = load64(l + L_TIME)
+    let tail = 0u64
+    loop {
+        let h = load64(inner + I_TIMERS)
+        if h == 0 || load64(h + T_DUE) > now { break }
+        unlink_timer(h)
+        mark(h,TIMER_READY,true)
+        store64(h + T_PREV,tail)
+        store64(h + T_NEXT,0u64)
+        if tail == 0 { store64(inner + I_READY,h) } else { store64(tail + T_NEXT,h) }
+        tail = h
+    }
+    loop {
+        let h = load64(inner + I_READY)
+        if h == 0 { return }
+        let again = load64(h + T_REPEAT)
+        unlink_timer(h)
+        if again != 0 { let _ = start_timer(h,load64(h + T_CALL),again,again) }
+        Uv.one(load64(h + T_CALL),h)
+    }
+}
+@export("uv_timer_init") pub fn uv_timer_init(l: u64, h: u64) -> i32 { provide { std.Unsafe } { provide { Win, Uv, Sock } {
+setup_handle(l,h,13u32)
+store64(h + T_CALL,0u64)
+store64(h + T_DUE,0u64)
+store64(h + T_REPEAT,0u64)
+0i32
+} } }
+@export("uv_timer_start") pub fn uv_timer_start(h: u64, callback: u64, delay: u64, again: u64) -> i32 { provide { std.Unsafe } { provide { Win, Uv, Sock } {
+start_timer(h,callback,delay,again)
+} } }
+@export("uv_timer_stop") pub fn uv_timer_stop(h: u64) -> i32 { provide { std.Unsafe } { provide { Win, Uv, Sock } {
+unlink_timer(h)
+0i32
+} } }
+@export("uv_timer_again") pub fn uv_timer_again(h: u64) -> i32 { provide { std.Unsafe } { provide { Win, Uv, Sock } {
+if load64(h + T_CALL) == 0 { return -4071 }
+let again = load64(h + T_REPEAT)
+if again != 0 { unlink_timer(h)
+let _ = start_timer(h,load64(h + T_CALL),again,again) }
+0i32
+} } }
+@export("uv_timer_set_repeat") pub fn uv_timer_set_repeat(h: u64, again: u64) { provide { std.Unsafe } { provide { Win, Uv, Sock } {
+store64(h + T_REPEAT,again)
+} } }
+@export("uv_timer_get_repeat") pub fn uv_timer_get_repeat(h: u64) -> u64 { provide { std.Unsafe } { provide { Win, Uv, Sock } {
+load64(h + T_REPEAT)
+} } }
+@export("uv_timer_get_due_in") pub fn uv_timer_get_due_in(h: u64) -> u64 { provide { std.Unsafe } { provide { Win, Uv, Sock } {
+let now = load64(load64(h + U_LOOP) + L_TIME)
+if load64(h + T_DUE) <= now { 0u64 } else { load64(h + T_DUE) - now }
+} } }
+
+// uv_async_t: record at 96, callback at 208, sent flag at 216. Any thread may send.
+@export("uv_async_init") pub fn uv_async_init(l: u64, h: u64, callback: u64) -> i32 { provide { std.Unsafe } { provide { Win, Uv, Sock } {
+setup_handle(l,h,1u32)
+store64(h + 208u64,callback)
+store8(h + 216u64,0u8)
+let o = new_op(OP_ASYNC,l,0u64,0u64)
+if o == 0 { return -4057 }
+store64(o + O_HANDLE,h)
+store64(h + 96u64,o)
+start_handle(h)
+0i32
+} } }
+@export("uv_async_send") pub fn uv_async_send(h: u64) -> i32 { provide { std.Unsafe } { provide { Win, Uv, Sock } {
+let lock = process_state() + G_LOCK
+Win.lock(lock)
+let first = load8(h + 216u64) == 0
+store8(h + 216u64,1u8)
+Win.unlock(lock)
+if first { post(load64(h + 96u64),0i32) }
+0i32
+} } }
+priv fn close_async(h: u64) needs { std.Unsafe, Win } {
+    // A wakeup already in the port still refers to the handle, so wait for it.
+    if load8(h + 216u64) != 0 { store32(h + U_OPS,1u32) } else { free_mem(load64(h + 96u64)) }
+}
+priv fn finish_async(o: u64) needs { std.Unsafe, Win, Uv } {
+    let h = load64(o + O_HANDLE)
+    if has(h,CLOSING) { free_mem(o)
+store32(h + U_OPS,0u32)
+try_finish(h)
+return }
+    let lock = process_state() + G_LOCK
+    Win.lock(lock)
+    store8(h + 216u64,0u8)
+    Win.unlock(lock)
+    if load64(h + 208u64) != 0 { Uv.one(load64(h + 208u64),h) }
+}
+
+// Thread pool jobs. State 0 is queued, 1 running and 2 cancelled.
+priv const WORK_USER: u32 = 1u32
+priv const WORK_FS: u32 = 2u32
+priv const WORK_LOOKUP: u32 = 3u32
+priv const WORK_NAME: u32 = 4u32
+priv const WORK_RANDOM: u32 = 5u32
+priv const WORK_WATCH: u32 = 6u32
+priv const WORK_NAPI: u32 = 7u32
+priv const WORK_READ: u32 = 8u32
+priv const WORK_PIPE: u32 = 9u32
+priv const WORK_POLL: u32 = 10u32
+priv const WORK_FLUSH: u32 = 11u32
+
+/// Runs a job that belongs to a handle's own operation.
+priv fn submit_op(o: u64, job: u32) needs { std.Unsafe, Win } {
+    store32(o + O_JOB,job)
+    store32(o + O_REFS,2u32)
+    let work = Win.new_work(own_proc(c"br_worker"),o,0u64)
+    if work == 0 { store32(o + O_REFS,1u32)
+soon(o,-4057i32) } else { Win.submit_work(work) }
+}
+/// Runs `job` for a request on the system thread pool and completes it on the loop thread.
+priv fn submit(l: u64, req: u64, job: u32) -> i32 needs { std.Unsafe, Win } {
+    let o = new_op(OP_WORK,l,0u64,req)
+    if o == 0 { return -4057 }
+    store32(o + O_JOB,job)
+    store32(o + O_REFS,2u32)
+    let work = Win.new_work(own_proc(c"br_worker"),o,0u64)
+    if work == 0 { free_mem(o)
+return -4057 }
+    // Requests keep their operation in the private link at 104 so uv_cancel can find it.
+    if job < WORK_WATCH { store64(req + 104u64,o) } else if job == WORK_NAPI { store64(req + W_OP,o) }
+    count_req(l,true)
+    Win.submit_work(work)
+    0
+}
+@export("br_worker") pub fn br_worker(_instance: u64, o: u64, work: u64) { provide { std.Unsafe } { provide { Win, Uv, Sock } {
+Win.close_work(work)
+let lock = process_state() + G_LOCK
+Win.lock(lock)
+let run = load32(o + O_STATE) == 0
+if run { store32(o + O_STATE,1u32) }
+Win.unlock(lock)
+if run { run_job(o)
+post(o,loadi(o + O_STATUS)) }
+drop_op(o)
+} } }
+priv fn run_job(o: u64) needs { std.Unsafe, Win, Uv, Sock } {
+    let job = load32(o + O_JOB)
+    let req = load64(o + O_REQ)
+    if job == WORK_USER { Uv.one(load64(req + 120u64),req) }
+    else if job == WORK_FS { run_fs(req) }
+    else if job == WORK_LOOKUP { run_lookup(req) }
+    else if job == WORK_NAME { run_name(req) }
+    else if job == WORK_RANDOM { storei(req + 120u64,fill_random(load64(req + 128u64),load64(req + 136u64))) }
+    else if job == WORK_WATCH { run_watch(req) }
+    else if job == WORK_NAPI { Uv.two(load64(req + W_RUN),load64(req + W_ENV),load64(req + W_DATA)) }
+    else if job == WORK_READ { run_read(o) }
+    else if job == WORK_PIPE { run_connect(o) }
+    else if job == WORK_POLL { run_poll(o) }
+    else if job == WORK_FLUSH { let _ = Win.flush(load64(o + O_A)) }
+}
+/// Cancels a job that no thread has picked up yet.
+priv fn cancel_op(o: u64) -> i32 needs { std.Unsafe, Win } {
+    if o == 0 { return -4071 }
+    let lock = process_state() + G_LOCK
+    Win.lock(lock)
+    let queued = load32(o + O_STATE) == 0
+    if queued { store32(o + O_STATE,2u32) }
+    Win.unlock(lock)
+    if !queued { return -4082 }
+    soon(o,-4081i32)
+    0
+}
+priv fn finish_work(o: u64) needs { std.Unsafe, Win, Uv, Sock } {
+    let req = load64(o + O_REQ)
+    let job = load32(o + O_JOB)
+    let status = loadi(o + O_STATUS)
+    count_req(load64(o + O_LOOP),false)
+    drop_op(o)
+    if job < WORK_WATCH { store64(req + 104u64,0u64) }
+    if job == WORK_USER { if load64(req + 128u64) != 0 { Uv.status(load64(req + 128u64),req,status) } }
+    else if job == WORK_FS { if status != 0 { storel(req + 136u64,status.to_i64()) }
+Uv.one(load64(req + 128u64),req) }
+    else if job == WORK_LOOKUP { finish_lookup(req,status) }
+    else if job == WORK_NAME { finish_name(req,status) }
+    else if job == WORK_RANDOM { Uv.filled(load64(req + 144u64),req,if status != 0 { status } else { loadi(req + 120u64) },load64(req + 128u64),load64(req + 136u64)) }
+    else if job == WORK_WATCH { finish_watch(req) }
+    else if job == WORK_NAPI { finish_napi_work(req,status) }
+}
+priv fn setup_req(req: u64, kind: u32) needs { std.Unsafe } { store32(req + 8u64,kind)
+store64(req + 104u64,0u64) }
+@export("uv_queue_work") pub fn uv_queue_work(l: u64, req: u64, work: u64, after: u64) -> i32 { provide { std.Unsafe } { provide { Win, Uv, Sock } {
+if work == 0 { return -4071 }
+setup_req(req,7u32)
+store64(req + 112u64,l)
+store64(req + 120u64,work)
+store64(req + 128u64,after)
+submit(l,req,WORK_USER)
+} } }
+@export("uv_cancel") pub fn uv_cancel(req: u64) -> i32 { provide { std.Unsafe } { provide { Win, Uv, Sock } {
+let kind = load32(req + 8u64)
+if kind < 6 || kind > 10 { -4071i32 } else { cancel_op(load64(req + 104u64)) }
+} } }
+priv fn fill_random(p: u64, size: u64) -> i32 needs { Win } { if size == 0 || Win.random(0u64,p,size.to_u32(),2u32) == 0 { 0i32 } else { -4070i32 } }
+@export("uv_random") pub fn uv_random(l: u64, req: u64, p: u64, size: u64, flags: u32, callback: u64) -> i32 { provide { std.Unsafe } { provide { Win, Uv, Sock } {
+if size > 0x7fffffffu64 { return -4093 }
+if flags != 0 { return -4071 }
+if callback == 0 { return fill_random(p,size) }
+setup_req(req,10u32)
+store64(req + 112u64,l)
+store32(req + 120u64,0u32)
+store64(req + 128u64,p)
+store64(req + 136u64,size)
+store64(req + 144u64,callback)
+submit(l,req,WORK_RANDOM)
+} } }

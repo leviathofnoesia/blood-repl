@@ -1,0 +1,170 @@
+namespace ps
+
+priv fn nwr_item(mut vm: Vm, chunk: Slot, enc: Slot, cb: Slot) -> Slot {
+    let item = nd_obj(mut vm)
+    nd_set(mut vm,item,"chunk",chunk)
+    nd_set(mut vm,item,"encoding",enc)
+    if !val_is_undef(cb) { nd_set(mut vm,item,"callback",cb) }
+    item
+}
+priv fn nwr_len(mut vm: Vm, s: Slot, chunk: Slot) -> f64 needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    if nwr_yes(mut vm,s,"objectMode") { 1.0 } else { nwr_num(mut vm,chunk,"length") }
+}
+priv fn nwr_encoding(mut vm: Vm, enc: Slot) -> bool needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    let buffer = nd_global(mut vm,"Buffer")
+    let ok = nd_invoke(mut vm,buffer,"isEncoding",[enc])
+    if ops_truthy(vm,ok) { return true }
+    let name = nd_text(mut vm,enc)
+    let err = nwr_error(mut vm,"ERR_UNKNOWN_ENCODING","Unknown encoding: $name")
+    vm_throw(mut vm,err)
+    false
+}
+priv fn nwr_write(mut vm: Vm, stream: Slot, s: Slot, value: Slot, encoding: Slot, callback: Slot) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    let enc = encoding
+    let cb = callback
+    if ops_is_callable(vm,enc) { cb = enc; enc = SLOT_UNDEF }
+    let binary = nd_str(mut vm,"buffer")
+    if !ops_truthy(vm,enc) { enc = nd_get(mut vm,s,"defaultEncoding") }
+    else if enc.raw != binary.raw && !nwr_encoding(mut vm,enc) { return SLOT_UNDEF }
+    let noop = nd_get(mut vm,nwr_base(vm),"none")
+    if !ops_is_callable(vm,cb) { cb = noop }
+    let chunk = value
+    if val_is_null(chunk) {
+        let err = nwr_error(mut vm,"ERR_STREAM_NULL_VALUES","May not write null values to stream")
+        vm_throw(mut vm,err)
+        return SLOT_UNDEF
+    }
+    if !nwr_yes(mut vm,s,"objectMode") {
+        let buffer = nd_global(mut vm,"Buffer")
+        if val_is_str(chunk) {
+            if nwr_default(mut vm,s,"decodeStrings") { chunk = nd_invoke(mut vm,buffer,"from",[chunk,enc]); enc = binary }
+        } else if val_is_obj(chunk) && bi_typed_view_of(vm,val_as_id(chunk)) is .Some(_) {
+            let is_buffer = nd_invoke(mut vm,buffer,"isBuffer",[chunk])
+            if !ops_truthy(vm,is_buffer) {
+                let storage = nd_get(mut vm,chunk,"buffer")
+                let offset = nd_get(mut vm,chunk,"byteOffset")
+                let len = nd_get(mut vm,chunk,"byteLength")
+                chunk = nd_invoke(mut vm,buffer,"from",[storage,offset,len])
+            }
+            enc = binary
+        } else {
+            let bad = nd_internal(mut vm,"badType")
+            let key = nd_str(mut vm,"chunk")
+            let kind = nd_str(mut vm,"of type string or an instance of Buffer, TypedArray, or DataView")
+            let err = nd_call(mut vm,bad,SLOT_UNDEF,[key,kind,chunk])
+            vm_throw(mut vm,err)
+            return SLOT_UNDEF
+        }
+    }
+    if vm.has_exception { return SLOT_UNDEF }
+    let ending = nwr_yes(mut vm,s,"ending")
+    if ending || nwr_yes(mut vm,s,"destroyed") {
+        let err = if ending { nwr_error(mut vm,"ERR_STREAM_WRITE_AFTER_END","write after end") }
+            else { nwr_error(mut vm,"ERR_STREAM_DESTROYED","Cannot call write after a stream was destroyed") }
+        nwr_tick(mut vm,[cb,err])
+        nwr_fail(mut vm,stream,err,true)
+        return err
+    }
+    nwr_add(mut vm,s,"pendingcb",1.0)
+    let len = nwr_len(mut vm,s,chunk)
+    nwr_add(mut vm,s,"length",len)
+    let below = nwr_num(mut vm,s,"length") < nwr_num(mut vm,s,"highWaterMark")
+    if !below { nd_set(mut vm,s,"needDrain",SLOT_TRUE) }
+    if nwr_yes(mut vm,s,"writing") || nwr_yes(mut vm,s,"corked") || nwr_yes(mut vm,s,"errored") || !nwr_yes(mut vm,s,"constructed") {
+        let list = nd_get(mut vm,s,"buffered")
+        let item = nwr_item(mut vm,chunk,enc,cb)
+        let _ = nd_invoke(mut vm,list,"push",[item])
+        if enc.raw != binary.raw { nd_set(mut vm,s,"allBuffers",SLOT_FALSE) }
+        if cb.raw != noop.raw { nd_set(mut vm,s,"allNoop",SLOT_FALSE) }
+    } else { nwr_submit(mut vm,stream,s,chunk,enc,cb,len,false) }
+    val_bool(below && !nwr_yes(mut vm,s,"errored") && !nwr_yes(mut vm,s,"destroyed"))
+}
+
+priv fn nwr_submit(mut vm: Vm, stream: Slot, s: Slot, chunk: Slot, enc: Slot, cb: Slot, length: f64, batch: bool) needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    nd_set(mut vm,s,"writelen",val_num(length))
+    nd_set(mut vm,s,"writecb",cb)
+    nd_set(mut vm,s,"writing",SLOT_TRUE)
+    nd_set(mut vm,s,"sync",SLOT_TRUE)
+    let done = nd_get(mut vm,s,"onwrite")
+    if batch { let _ = nd_invoke(mut vm,stream,"_writev",[chunk,done]) }
+    else { let _ = nd_invoke(mut vm,stream,"_write",[chunk,enc,done]) }
+    nd_set(mut vm,s,"sync",SLOT_FALSE)
+}
+
+priv fn nwr_reset_queue(mut vm: Vm, s: Slot) {
+    let empty = nwr_array(mut vm,[])
+    nd_set(mut vm,s,"buffered",empty)
+    nd_set(mut vm,s,"bufferedIndex",val_num(0.0))
+}
+priv fn nwr_count(mut vm: Vm, s: Slot) -> f64 needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    let list = nd_get(mut vm,s,"buffered")
+    nwr_num(mut vm,list,"length") - nwr_num(mut vm,s,"bufferedIndex")
+}
+priv fn nwr_clear(mut vm: Vm, stream: Slot, s: Slot) needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    if nwr_yes(mut vm,s,"corked") || nwr_yes(mut vm,s,"bufferProcessing") || nwr_yes(mut vm,s,"destroyed") || !nwr_yes(mut vm,s,"constructed") { return }
+    let list = nd_get(mut vm,s,"buffered")
+    let index = nwr_num(mut vm,s,"bufferedIndex")
+    let left = nwr_num(mut vm,list,"length") - index
+    if left <= 0.0 || vm.has_exception { return }
+    nd_set(mut vm,s,"bufferProcessing",SLOT_TRUE)
+    if left > 1.0 && nwr_yes(mut vm,stream,"_writev") {
+        nwr_add(mut vm,s,"pendingcb",1.0-left)
+        let chunks = nd_invoke(mut vm,list,"slice",[val_num(index)])
+        let cb = if nwr_yes(mut vm,s,"allNoop") { nd_get(mut vm,nwr_base(vm),"none") }
+            else { nd_closure(mut vm,"",5316u64,1u8,chunks) }
+        let all = nd_get(mut vm,s,"allBuffers")
+        nd_set(mut vm,chunks,"allBuffers",all)
+        let len = nwr_num(mut vm,s,"length")
+        nwr_reset_queue(mut vm,s)
+        nd_set(mut vm,s,"allBuffers",SLOT_TRUE)
+        nd_set(mut vm,s,"allNoop",SLOT_TRUE)
+        nwr_submit(mut vm,stream,s,chunks,SLOT_UNDEF,cb,len,true)
+    } else {
+        while index < nwr_num(mut vm,list,"length") && !vm.has_exception && !vm.has_fatal {
+            // The queue and in-flight state own each chunk after submission.
+            let mark = vm.stack.len()
+            let key = val_f64_to_str(index)
+            let item = nd_get(mut vm,list,key)
+            let chunk = nd_get(mut vm,item,"chunk")
+            let encoding = nd_get(mut vm,item,"encoding")
+            let cb = nd_get(mut vm,item,"callback")
+            let len = nwr_len(mut vm,s,chunk)
+            let id = str_intern(mut vm.strs,key)
+            let _ = ops_set_prop(mut vm,list,id,false,SLOT_NULL)
+            index += 1.0
+            nd_set(mut vm,s,"bufferedIndex",val_num(index))
+            nwr_submit(mut vm,stream,s,chunk,encoding,cb,len,false)
+            vm.stack.truncate(mark)
+            if nwr_yes(mut vm,s,"writing") || nwr_yes(mut vm,s,"errored") { break }
+        }
+        if index == nwr_num(mut vm,list,"length") { nwr_reset_queue(mut vm,s) }
+        else if index > 256.0 {
+            let _ = nd_invoke(mut vm,list,"splice",[val_num(0.0),val_num(index)])
+            nd_set(mut vm,s,"bufferedIndex",val_num(0.0))
+        }
+    }
+    nd_set(mut vm,s,"bufferProcessing",SLOT_FALSE)
+}
+priv fn nwr_error_buffer(mut vm: Vm, s: Slot) needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    if nwr_yes(mut vm,s,"writing") { return }
+    let list = nd_get(mut vm,s,"buffered")
+    let index = nwr_num(mut vm,s,"bufferedIndex").to_u64()
+    let count = nwr_num(mut vm,list,"length").to_u64()
+    nwr_reset_queue(mut vm,s)
+    for i in index..count {
+        if vm.has_exception || vm.has_fatal { return }
+        let mark = vm.stack.len()
+        let item = nd_get(mut vm,list,"$i")
+        let chunk = nd_get(mut vm,item,"chunk")
+        let len = nwr_len(mut vm,s,chunk)
+        nwr_add(mut vm,s,"length",-len)
+        nwr_add(mut vm,s,"pendingcb",-1.0)
+        let err = nd_get(mut vm,s,"errored")
+        if val_is_nullish(err) { err = nwr_error(mut vm,"ERR_STREAM_DESTROYED","Cannot call write after a stream was destroyed") }
+        let cb = nd_get(mut vm,item,"callback")
+        let _ = nd_call(mut vm,cb,SLOT_UNDEF,[err])
+        vm.stack.truncate(mark)
+    }
+    let error = nd_get(mut vm,s,"errored")
+    nwr_end_callbacks(mut vm,s,error,true)
+}

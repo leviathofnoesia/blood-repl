@@ -1,0 +1,187 @@
+namespace ps
+
+// A synchronous _write must return before drain, user callbacks and finish.
+priv fn nwr_onwrite(mut vm: Vm, stream: Slot, err: Slot) needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    let s = nd_get(mut vm,stream,"_writableState")
+    let sync = nwr_yes(mut vm,s,"sync")
+    let cb = nd_get(mut vm,s,"writecb")
+    if !ops_is_callable(vm,cb) {
+        let error = nwr_error(mut vm,"ERR_MULTIPLE_CALLBACK","Callback called multiple times")
+        nwr_fail(mut vm,stream,error,false)
+        return
+    }
+    nd_set(mut vm,s,"writing",SLOT_FALSE)
+    nd_set(mut vm,s,"writecb",SLOT_NULL)
+    let length = nwr_num(mut vm,s,"writelen")
+    nwr_add(mut vm,s,"length",-length)
+    nd_set(mut vm,s,"writelen",val_num(0.0))
+    if ops_truthy(vm,err) {
+        if !nwr_yes(mut vm,s,"errored") { nd_set(mut vm,s,"errored",err) }
+        let r = nd_get(mut vm,stream,"_readableState")
+        if val_is_obj(r) && !nwr_yes(mut vm,r,"errored") { nd_set(mut vm,r,"errored",err) }
+        let state = nd_obj(mut vm)
+        nd_set(mut vm,state,"stream",stream)
+        nd_set(mut vm,state,"error",err)
+        nd_set(mut vm,state,"cb",cb)
+        if sync { nwr_queue(mut vm,5314u64,state) } else { nwr_write_error(mut vm,state) }
+        return
+    }
+    if nwr_count(mut vm,s) > 0.0 { nwr_clear(mut vm,stream,s) }
+    if !sync { nwr_after(mut vm,stream,s,1u64,cb); return }
+    let info = nd_get(mut vm,s,"afterWriteTickInfo")
+    if val_is_obj(info) && nd_get(mut vm,info,"cb").raw == cb.raw {
+        nwr_add(mut vm,info,"count",1.0)
+    } else {
+        let tick = nd_obj(mut vm)
+        nd_set(mut vm,tick,"stream",stream)
+        nd_set(mut vm,tick,"cb",cb)
+        nd_set(mut vm,tick,"count",val_num(1.0))
+        nd_set(mut vm,s,"afterWriteTickInfo",tick)
+        nwr_queue(mut vm,5313u64,tick)
+    }
+}
+priv fn nwr_write_error(mut vm: Vm, state: Slot) needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    let stream = nd_get(mut vm,state,"stream")
+    let s = nd_get(mut vm,stream,"_writableState")
+    let cb = nd_get(mut vm,state,"cb")
+    let err = nd_get(mut vm,state,"error")
+    nwr_add(mut vm,s,"pendingcb",-1.0)
+    let _ = nd_call(mut vm,cb,SLOT_UNDEF,[err])
+    nwr_error_buffer(mut vm,s)
+    nwr_fail(mut vm,stream,err,false)
+}
+priv fn nwr_after(mut vm: Vm, stream: Slot, s: Slot, count: u64, cb: Slot) needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    if !nwr_yes(mut vm,s,"ending") && !nwr_yes(mut vm,stream,"destroyed") && nwr_num(mut vm,s,"length") == 0.0 && nwr_yes(mut vm,s,"needDrain") {
+        nd_set(mut vm,s,"needDrain",SLOT_FALSE)
+        nwr_emit(mut vm,stream,"drain")
+    }
+    for _i in 0u64..count {
+        if vm.has_exception || vm.has_fatal { return }
+        nwr_add(mut vm,s,"pendingcb",-1.0)
+        let _ = nd_call(mut vm,cb,SLOT_UNDEF,[SLOT_NULL])
+    }
+    if nwr_yes(mut vm,s,"destroyed") { nwr_error_buffer(mut vm,s) }
+    nwr_finish_maybe(mut vm,stream,s,false)
+}
+priv fn nwr_end(mut vm: Vm, stream: Slot, s: Slot, first: Slot, second: Slot, third: Slot) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    let chunk = first
+    let enc = second
+    let cb = third
+    if ops_is_callable(vm,chunk) { cb = chunk; chunk = SLOT_NULL; enc = SLOT_NULL }
+    else if ops_is_callable(vm,enc) { cb = enc; enc = SLOT_NULL }
+    let err = SLOT_UNDEF
+    if !val_is_nullish(chunk) {
+        let result = nwr_write(mut vm,stream,s,chunk,enc,SLOT_UNDEF)
+        if vm.has_exception { return SLOT_UNDEF }
+        if val_is_obj(result) { err = result }
+    }
+    if nwr_yes(mut vm,s,"corked") {
+        nd_set(mut vm,s,"corked",val_num(1.0))
+        let _ = nd_invoke(mut vm,stream,"uncork",[])
+    }
+    if val_is_undef(err) {
+        if !nwr_yes(mut vm,s,"errored") && !nwr_yes(mut vm,s,"ending") {
+            nd_set(mut vm,s,"ending",SLOT_TRUE)
+            nwr_finish_maybe(mut vm,stream,s,true)
+            nd_set(mut vm,s,"ended",SLOT_TRUE)
+        } else if nwr_yes(mut vm,s,"finished") {
+            err = nwr_error(mut vm,"ERR_STREAM_ALREADY_FINISHED","Cannot call end after a stream was finished")
+        } else if nwr_yes(mut vm,s,"destroyed") {
+            err = nwr_error(mut vm,"ERR_STREAM_DESTROYED","Cannot call end after a stream was destroyed")
+        }
+    }
+    if ops_is_callable(vm,cb) {
+        if !val_is_undef(err) { nwr_tick(mut vm,[cb,err]) }
+        else if nwr_yes(mut vm,s,"finished") { nwr_tick(mut vm,[cb]) }
+        else {
+            let callbacks = nd_get(mut vm,s,"finish")
+            let _ = nd_invoke(mut vm,callbacks,"push",[cb])
+        }
+    }
+    stream
+}
+
+priv fn nwr_end_callbacks(mut vm: Vm, s: Slot, err: Slot, destroyed: bool) needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    let finish = nd_get(mut vm,s,"finish")
+    let callbacks = nd_invoke(mut vm,finish,"splice",[val_num(0.0)])
+    let count = nwr_num(mut vm,callbacks,"length").to_u64()
+    for i in 0u64..count {
+        if vm.has_exception || vm.has_fatal { return }
+        let mark = vm.stack.len()
+        let cb = nd_get(mut vm,callbacks,"$i")
+        let arg = if destroyed && val_is_nullish(err) {
+            nwr_error(mut vm,"ERR_STREAM_DESTROYED","Cannot call end after a stream was destroyed")
+        } else { err }
+        let _ = nd_call(mut vm,cb,SLOT_UNDEF,[arg])
+        vm.stack.truncate(mark)
+    }
+}
+priv fn nwr_ready(mut vm: Vm, s: Slot) -> bool needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    nwr_yes(mut vm,s,"ending") && !nwr_yes(mut vm,s,"destroyed") && nwr_yes(mut vm,s,"constructed")
+        && nwr_num(mut vm,s,"length") == 0.0 && !nwr_yes(mut vm,s,"errored") && nwr_count(mut vm,s) == 0.0
+        && !nwr_yes(mut vm,s,"finished") && !nwr_yes(mut vm,s,"writing") && !nwr_yes(mut vm,s,"errorEmitted") && !nwr_yes(mut vm,s,"closeEmitted")
+}
+priv fn nwr_final_done(mut vm: Vm, ctx: Slot, error: Slot) needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    let stream = nd_get(mut vm,ctx,"stream")
+    let s = nd_get(mut vm,stream,"_writableState")
+    if nwr_yes(mut vm,ctx,"called") {
+        let e = if val_is_nullish(error) { nwr_error(mut vm,"ERR_MULTIPLE_CALLBACK","Callback called multiple times") } else { error }
+        nwr_fail(mut vm,stream,e,false)
+        return
+    }
+    nd_set(mut vm,ctx,"called",SLOT_TRUE)
+    nwr_add(mut vm,s,"pendingcb",-1.0)
+    if ops_truthy(vm,error) {
+        nwr_end_callbacks(mut vm,s,error,false)
+        let sync = nwr_yes(mut vm,s,"sync")
+        nwr_fail(mut vm,stream,error,sync)
+    } else if nwr_ready(mut vm,s) {
+        nd_set(mut vm,s,"prefinished",SLOT_TRUE)
+        nwr_emit(mut vm,stream,"prefinish")
+        nwr_add(mut vm,s,"pendingcb",1.0)
+        nwr_queue(mut vm,5312u64,stream)
+    }
+}
+priv fn nwr_finish_maybe(mut vm: Vm, stream: Slot, s: Slot, sync: bool) needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    if !nwr_ready(mut vm,s) { return }
+    if !nwr_yes(mut vm,s,"prefinished") && !nwr_yes(mut vm,s,"finalCalled") {
+        let final_cb = nd_get(mut vm,stream,"_final")
+        if ops_is_callable(vm,final_cb) {
+            nd_set(mut vm,s,"finalCalled",SLOT_TRUE)
+            nd_set(mut vm,s,"sync",SLOT_TRUE)
+            nwr_add(mut vm,s,"pendingcb",1.0)
+            let ctx = nd_obj(mut vm)
+            nd_set(mut vm,ctx,"stream",stream)
+            let done = nd_closure(mut vm,"",5317u64,1u8,ctx)
+            let _ = nd_call(mut vm,final_cb,stream,[done])
+            if vm.has_exception && !vm.has_fatal {
+                let err = vm.exception
+                vm.stack.push(err)
+                vm.has_exception = false
+                vm.exception = SLOT_UNDEF
+                nwr_final_done(mut vm,ctx,err)
+            }
+            nd_set(mut vm,s,"sync",SLOT_FALSE)
+        } else {
+            nd_set(mut vm,s,"prefinished",SLOT_TRUE)
+            nwr_emit(mut vm,stream,"prefinish")
+        }
+    }
+    if nwr_num(mut vm,s,"pendingcb") == 0.0 && nwr_ready(mut vm,s) {
+        nwr_add(mut vm,s,"pendingcb",1.0)
+        if sync { nwr_queue(mut vm,5312u64,stream) } else { nwr_finish(mut vm,stream,s) }
+    }
+}
+priv fn nwr_finish(mut vm: Vm, stream: Slot, s: Slot) needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    nwr_add(mut vm,s,"pendingcb",-1.0)
+    if !nwr_ready(mut vm,s) { return }
+    nd_set(mut vm,s,"finished",SLOT_TRUE)
+    nwr_end_callbacks(mut vm,s,SLOT_NULL,false)
+    nwr_emit(mut vm,stream,"finish")
+    if nwr_yes(mut vm,s,"autoDestroy") {
+        let r = nd_get(mut vm,stream,"_readableState")
+        if val_is_nullish(r) || (nwr_yes(mut vm,r,"autoDestroy") && (nwr_yes(mut vm,r,"endEmitted") || !nwr_default(mut vm,r,"readable"))) {
+            let _ = nd_invoke(mut vm,stream,"destroy",[])
+        }
+    }
+}

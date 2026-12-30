@@ -1,0 +1,125 @@
+namespace ps
+
+priv fn nt_mock_tracker(mut vm: Vm) -> Slot {
+    let tracker = nd_obj(mut vm)
+    nd_set(mut vm,tracker,"_mocks",val_obj(bi_core_new_array(mut vm)))
+    nd_method(mut vm,tracker,"fn",8560u64,2u8)
+    nd_method(mut vm,tracker,"method",8561u64,3u8)
+    nd_method(mut vm,tracker,"getter",8562u64,3u8)
+    nd_method(mut vm,tracker,"setter",8563u64,3u8)
+    nd_method(mut vm,tracker,"reset",8564u64,0u8)
+    nd_method(mut vm,tracker,"restoreAll",8565u64,0u8)
+    tracker
+}
+
+priv fn nt_mock_record(mut vm: Vm, tracker: Slot, original: Slot, implementation: Slot) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    let record = nd_obj(mut vm)
+    nd_set(mut vm,record,"original",original)
+    nd_set(mut vm,record,"implementation",implementation)
+    nd_set(mut vm,record,"calls",val_obj(bi_core_new_array(mut vm)))
+    nd_set(mut vm,record,"results",val_obj(bi_core_new_array(mut vm)))
+    nd_set(mut vm,record,"target",SLOT_UNDEF)
+    nd_set(mut vm,record,"key",SLOT_UNDEF)
+    nd_set(mut vm,record,"restored",SLOT_FALSE)
+    let wrapper = nd_closure(mut vm,"mockFn",8570u64,0u8,record)
+    nd_set(mut vm,record,"fn",wrapper)
+    nd_set(mut vm,wrapper,"mock",record)
+    let restore = nd_closure(mut vm,"restore",8571u64,0u8,record)
+    nd_set(mut vm,record,"restore",restore)
+    if val_is_obj(tracker) {
+        let list = nd_get(mut vm,tracker,"_mocks")
+        bi_core_array_push(mut vm,val_as_id(list),record)
+    }
+    record
+}
+
+priv fn nt_mock_impl(mut vm: Vm, args: Vec<Slot>, start: u64) -> Slot {
+    let value = bi_core_arg(args,start)
+    if ops_is_callable(vm,value) { value } else { SLOT_UNDEF }
+}
+
+priv fn nt_mock_reset_record(mut vm: Vm, record: Slot) needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    let calls = nd_get(mut vm,record,"calls")
+    let results = nd_get(mut vm,record,"results")
+    if bi_arr_is_array(vm,calls) {
+        let payload = vm.heap.objs[val_as_id(calls).to_u64()].payload.to_u64()
+        vm.heap.arrays[payload].clear()
+    }
+    if bi_arr_is_array(vm,results) {
+        let payload = vm.heap.objs[val_as_id(results).to_u64()].payload.to_u64()
+        vm.heap.arrays[payload].clear()
+    }
+}
+
+priv fn nt_mock_restore_record(mut vm: Vm, record: Slot) needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    if nt_bool(mut vm,record,"restored") { return }
+    let target = nd_get(mut vm,record,"target")
+    let key = nd_get(mut vm,record,"key")
+    let original = nd_get(mut vm,record,"original")
+    if val_is_obj(target) && !val_is_undef(key) { nd_set(mut vm,target,nd_text(mut vm,key),original) }
+    nd_set(mut vm,record,"restored",SLOT_TRUE)
+}
+
+priv fn nt_mock_dispatch(mut vm: Vm, op: u64, receiver: Slot, args: Vec<Slot>, ctor: bool) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    if op == 8518u64 {
+        if !ctor { vm_throw_type(mut vm,"MockTracker must be constructed with new"); return SLOT_UNDEF }
+        return nt_mock_tracker(mut vm)
+    }
+    if op == 8570u64 {
+        let record = nd_env(vm)
+        let call = val_obj(bi_core_new_array(mut vm))
+        for item in args { bi_core_array_push(mut vm,val_as_id(call),item) }
+        bi_core_array_push(mut vm,val_as_id(nd_get(mut vm,record,"calls")),call)
+        let implementation = nd_get(mut vm,record,"implementation")
+        let original = nd_get(mut vm,record,"original")
+        let target = if ops_is_callable(vm,implementation) { implementation } else { original }
+        if !ops_is_callable(vm,target) { bi_core_array_push(mut vm,val_as_id(nd_get(mut vm,record,"results")),SLOT_UNDEF); return SLOT_UNDEF }
+        let value = nd_call(mut vm,target,receiver,args)
+        if vm.has_exception {
+            let error = nt_take(mut vm)
+            bi_core_array_push(mut vm,val_as_id(nd_get(mut vm,record,"results")),error)
+            vm_throw(mut vm,error)
+            return SLOT_UNDEF
+        }
+        bi_core_array_push(mut vm,val_as_id(nd_get(mut vm,record,"results")),value)
+        return value
+    }
+    if op == 8571u64 { nt_mock_restore_record(mut vm,nd_env(vm)); return SLOT_UNDEF }
+    if op == 8560u64 {
+        let tracker = receiver
+        let original = if ops_is_callable(vm,bi_core_arg(args,0u64)) { bi_core_arg(args,0u64) } else { SLOT_UNDEF }
+        let implementation = nt_mock_impl(mut vm,args,1u64)
+        let record = nt_mock_record(mut vm,tracker,original,implementation)
+        return nd_get(mut vm,record,"fn")
+    }
+    if op == 8561u64 || op == 8562u64 || op == 8563u64 {
+        let target = bi_core_arg(args,0u64)
+        if !val_is_obj(target) { vm_throw_type(mut vm,"mock.method target must be an object"); return SLOT_UNDEF }
+        let key = nd_text(mut vm,bi_core_arg(args,1u64))
+        let original = nd_get(mut vm,target,key)
+        let implementation = nt_mock_impl(mut vm,args,2u64)
+        let record = nt_mock_record(mut vm,receiver,original,implementation)
+        nd_set(mut vm,record,"target",target)
+        nd_set(mut vm,record,"key",nd_str(mut vm,key))
+        nd_set(mut vm,target,key,nd_get(mut vm,record,"fn"))
+        return record
+    }
+    if op == 8564u64 {
+        let tracker = receiver
+        let list = nd_get(mut vm,tracker,"_mocks")
+        if bi_arr_is_array(vm,list) {
+            for i in 0u64..bi_core_array_len(vm,val_as_id(list)) { nt_mock_reset_record(mut vm,bi_core_array_get(vm,val_as_id(list),i)) }
+        }
+        return SLOT_UNDEF
+    }
+    if op == 8565u64 {
+        let tracker = receiver
+        let list = nd_get(mut vm,tracker,"_mocks")
+        if bi_arr_is_array(vm,list) {
+            for i in 0u64..bi_core_array_len(vm,val_as_id(list)) { nt_mock_restore_record(mut vm,bi_core_array_get(vm,val_as_id(list),i)) }
+        }
+        return SLOT_UNDEF
+    }
+    vm_throw_type(mut vm,"Unknown node:test mock operation")
+    SLOT_UNDEF
+}

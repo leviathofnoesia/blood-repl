@@ -1,0 +1,109 @@
+namespace ps
+
+priv fn nweb_init(mut vm: Vm, obj: Slot, input: Slot, strategy: Slot, read: bool) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    let source = if val_is_undef(input) { nd_obj(mut vm) } else { input }
+    let name = if read { "source" } else { "sink" }
+    if !val_is_obj(source) || ops_is_callable(vm,source) {
+        return nweb_badtype(mut vm,name,"of type object",source)
+    }
+    let kind = nd_get(mut vm,source,"type")
+    let bytes = !val_is_undef(kind)
+    if bytes && (!read || nd_text(mut vm,kind) != "bytes") { return nweb_badvalue(mut vm,"$name.type",kind) }
+    if !val_is_undef(strategy) && (!val_is_obj(strategy) || ops_is_callable(vm,strategy)) {
+        return nweb_badtype(mut vm,"strategy","of type object",strategy)
+    }
+    let size = nweb_opt(mut vm,strategy,"size")
+    if bytes && !val_is_undef(size) { return nweb_badvalue(mut vm,"strategy.size",size) }
+    let mark = nweb_opt(mut vm,strategy,"highWaterMark")
+    let high = if !val_is_undef(mark) { ops_to_number(mut vm,mark) ?? 0.0 } else if bytes { 0.0 } else { 1.0 }
+    if !(high >= 0.0) { return nweb_badvalue(mut vm,"strategy.highWaterMark",val_num(high)) }
+    if !val_is_undef(size) && !ops_is_callable(vm,size) {
+        return nweb_badtype(mut vm,"strategy.size","of type function",size)
+    }
+    let keys = if read { ["start","pull","cancel"] } else { ["write","close","abort"] }
+    for key in keys {
+        let f = nd_get(mut vm,source,key)
+        if !val_is_undef(f) && !ops_is_callable(vm,f) { return nweb_badtype(mut vm,"$name.$key","of type function",f) }
+    }
+    if vm.has_exception { return SLOT_UNDEF }
+    let s = nweb_obj(mut vm,"high",val_num(high))
+    nweb_attach(mut vm,obj,s)
+    nweb_label(mut vm,s,"state",if read { "readable" } else { "writable" })
+    nd_set(mut vm,s,"size",val_num(0.0))
+    nd_set(mut vm,s,"started",SLOT_FALSE)
+    nd_set(mut vm,s,"error",SLOT_UNDEF)
+    nd_set(mut vm,s,"measure",if val_is_undef(size) { SLOT_UNDEF } else { strategy })
+    nd_set(mut vm,s,name,source)
+    if read {
+        nweb_empty(mut vm,s,"requests")
+        nweb_empty(mut vm,s,"queue")
+        nd_set(mut vm,s,"bytes",val_bool(bytes))
+        for key in ["closing","pulling","again","disturbed"] { nd_set(mut vm,s,key,SLOT_FALSE) }
+        for key in ["reader","byob","onend"] { nd_set(mut vm,s,key,SLOT_UNDEF) }
+        let auto = nd_get(mut vm,source,"autoAllocateChunkSize")
+        if val_is_num(auto) && val_as_num(auto) == 0.0 { return nweb_badvalue(mut vm,"source.autoAllocateChunkSize",auto) }
+    } else {
+        let stop = nweb_new(mut vm,"AbortController",[])
+        nweb_empty(mut vm,s,"jobs")
+        nd_set(mut vm,s,"stop",stop)
+        nd_set(mut vm,s,"full",val_bool(high <= 0.0))
+        nd_set(mut vm,s,"busy",SLOT_FALSE)
+        for key in ["writer","closing","abort"] { nd_set(mut vm,s,key,SLOT_UNDEF) }
+    }
+    let index = if !read { 9u64 } else if bytes { 4u64 } else { 5u64 }
+    let controller = nweb_instance(mut vm,index)
+    nweb_attach(mut vm,controller,obj)
+    nd_set(mut vm,s,"controller",controller)
+    let start = nd_get(mut vm,source,"start")
+    let first = if val_is_nullish(start) { SLOT_UNDEF } else { nd_call(mut vm,start,source,[controller]) }
+    if vm.has_exception { return SLOT_UNDEF }
+    let p = nweb_async(mut vm,first)
+    if read { let _ = nweb_then(mut vm,p,s,6150u64,6152u64) }
+    else { let _ = nweb_then(mut vm,p,s,6173u64,6174u64) }
+    obj
+}
+
+priv fn nweb_reader(mut vm: Vm, obj: Slot, st: Slot, byob: bool) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    if !nweb_is(mut vm,st,0u64) { return nweb_badtype(mut vm,"stream","an instance of ReadableStream",st) }
+    let s = nweb_state(mut vm,st)
+    if nweb_bool(mut vm,s,"reader") { return nweb_wrong(mut vm,"ReadableStream is locked") }
+    if byob && !nweb_bool(mut vm,s,"bytes") {
+        let f = nd_internal(mut vm,"badValue")
+        let key = nd_str(mut vm,"stream")
+        let why = nd_str(mut vm,"must be a byte stream")
+        let e = nd_call(mut vm,f,SLOT_UNDEF,[key,st,why])
+        return nweb_throw(mut vm,e)
+    }
+    nd_hide(mut vm,obj,"_st",st)
+    let done = nweb_reset(mut vm,obj,"done")
+    nd_set(mut vm,s,"reader",obj)
+    let state = nweb_text(mut vm,s,"state")
+    if state == "closed" { nweb_done(mut vm,done,SLOT_UNDEF,false) }
+    else if state == "errored" {
+        let e = nd_get(mut vm,s,"error")
+        nweb_done(mut vm,done,e,true)
+    }
+    obj
+}
+
+priv fn nweb_writer(mut vm: Vm, obj: Slot, st: Slot) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    if !nweb_is(mut vm,st,8u64) { return nweb_badtype(mut vm,"stream","an instance of WritableStream",st) }
+    let s = nweb_state(mut vm,st)
+    if nweb_bool(mut vm,s,"writer") { return nweb_wrong(mut vm,"WritableStream is locked") }
+    nd_hide(mut vm,obj,"_st",st)
+    let ready = nweb_reset(mut vm,obj,"_ready")
+    let done = nweb_reset(mut vm,obj,"_done")
+    nd_set(mut vm,s,"writer",obj)
+    let state = nweb_text(mut vm,s,"state")
+    if state == "writable" {
+        if !nweb_bool(mut vm,s,"full") || nweb_bool(mut vm,s,"closing") { nweb_done(mut vm,ready,SLOT_UNDEF,false) }
+    } else if state == "closed" {
+        nweb_done(mut vm,ready,SLOT_UNDEF,false)
+        nweb_done(mut vm,done,SLOT_UNDEF,false)
+    } else {
+        let e = nd_get(mut vm,s,"error")
+        nweb_done(mut vm,ready,e,true)
+        if state == "errored" { nweb_done(mut vm,done,e,true) }
+    }
+    obj
+}

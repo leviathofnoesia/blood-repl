@@ -1,0 +1,51 @@
+namespace ps
+
+// The VM drains this queue before promise jobs. Take each item off the queue
+// before invoking it so nested submissions cannot run the same callback twice.
+priv fn ntimer_tick(mut vm: Vm, op: u64, queue: Slot, args: Vec<Slot>) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    if op != 1441 {
+        let callback = bi_core_arg(args,0u64)
+        if !ops_is_callable(vm,callback) {
+            let need = nd_internal(mut vm,"need")
+            let name = nd_str(mut vm,"callback")
+            let _ = nd_invoke(mut vm,need,"fn",[callback,name])
+            return SLOT_UNDEF
+        }
+        if op == 1442 {
+            prom_queue_microtask(mut vm,callback)
+            return SLOT_UNDEF
+        }
+        let item = nd_obj(mut vm)
+        nd_set(mut vm,item,"callback",callback)
+        let argv = vm_args_array(mut vm,args,1u64)
+        nd_set(mut vm,item,"args",argv)
+        let ctx = vm.async_ctx
+        nd_set(mut vm,item,"context",ctx)
+        nd_set(mut vm,item,"next",SLOT_UNDEF)
+        let tail = nd_get(mut vm,queue,"tail")
+        if val_is_obj(tail) { nd_set(mut vm,tail,"next",item) }
+        else { nd_set(mut vm,queue,"head",item) }
+        nd_set(mut vm,queue,"tail",item)
+        vm.tick_pending = true
+        return SLOT_UNDEF
+    }
+    let outer = vm.async_ctx
+    vm.stack.push(outer)
+    let mark = vm.stack.len()
+    while !vm.has_exception && !vm.has_fatal && vm_check_limits(mut vm,1u64) {
+        let head = nd_get(mut vm,queue,"head")
+        if !val_is_obj(head) { vm.tick_pending = false; break }
+        let next = nd_get(mut vm,head,"next")
+        nd_set(mut vm,queue,"head",next)
+        if !val_is_obj(next) { nd_set(mut vm,queue,"tail",SLOT_UNDEF) }
+        vm.tick_pending = val_is_obj(next)
+        let f = nd_get(mut vm,head,"callback")
+        let argv = nd_get(mut vm,head,"args")
+        let ctx = nd_get(mut vm,head,"context")
+        vm.async_ctx = ctx
+        if bi_core_array_like(mut vm,argv) is .Some(items) { let _ = nd_call(mut vm,f,SLOT_UNDEF,items) }
+        vm.async_ctx = outer
+        vm.stack.truncate(mark)
+    }
+    SLOT_UNDEF
+}

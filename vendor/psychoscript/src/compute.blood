@@ -1,0 +1,202 @@
+namespace ps
+
+priv fn install_compute(mut vm: Vm) {
+    let id = bi_core_new_object(mut vm, vm.protos.object_proto.to_i32())
+    bi_core_method(mut vm, id, "sum", BI_GLOBAL_FN, 10, 1)
+    bi_core_method(mut vm, id, "dot", BI_GLOBAL_FN, 11, 2)
+    bi_core_method(mut vm, id, "stats", BI_GLOBAL_FN, 12, 1)
+    bi_core_method(mut vm, id, "sorted", BI_GLOBAL_FN, 13, 1)
+    bi_core_method(mut vm, id, "matmul", BI_GLOBAL_FN, 14, 5)
+    bi_core_method(mut vm, id, "metrics", BI_GLOBAL_FN, 15, 0)
+    vm_define_global(mut vm, "blood", val_obj(id))
+}
+
+priv fn compute_error(mut vm: Vm, msg: str) -> Slot {
+    vm_throw_type(mut vm, msg)
+    SLOT_UNDEF
+}
+
+priv fn numeric_array(vm: Vm, input: Slot) -> Option<u64> {
+    if !bi_arr_is_dense(vm, input) { return .None }
+    let p = bi_arr_payload(vm, input)
+    if vm.heap.arrays[p].len() > 1048576u64 { return .None }
+    for s in vm.heap.arrays[p] {
+        if !val_is_num(s) || !std.f64.is_finite(val_as_num(s)) { return .None }
+    }
+    .Some(p)
+}
+
+priv fn as_array(mut vm: Vm, move values: Vec<Slot>) -> Slot {
+    let id = bi_core_new_array(mut vm)
+    let p = vm.heap.objs[id].payload
+    vm.heap.arrays[p] = move values
+    val_obj(id)
+}
+
+priv fn matrix_size(v: Slot) -> u64 {
+    if !val_is_num(v) { return 0 }
+    let n = val_as_num(v)
+    if n >= 1.0f64 && n <= 4096.0f64 && n.to_u64().to_f64() == n { return n.to_u64() }
+    0u64
+}
+
+// Flat row-major buffers, preserving the left-to-right sum for each cell.
+priv fn multiply_matrix(mut vm: Vm, a: u64, b: u64, args: Vec<Slot>) -> Slot needs { std.sys.Clock } {
+    let m = matrix_size(bi_arr_arg(args, 2))
+    let k = matrix_size(bi_arr_arg(args, 3))
+    let n = matrix_size(bi_arr_arg(args, 4))
+    if m*k*n == 0 || m*k != vm.heap.arrays[a].len() || k*n != vm.heap.arrays[b].len() || m*n > 1048576 || m*k*n > 268435456 {
+        return compute_error(mut vm, "Expected flat matrices with valid row, inner and column counts")
+    }
+    let out = Vec.filled<Slot>(m*n, val_num(0.0f64))
+    for i in 0..m {
+        for h in 0..k {
+            if h % 32u64 == 0u64 && !vm_check_limits(mut vm, n) { return SLOT_UNDEF }
+            let x = val_as_num(vm.heap.arrays[a][i*k+h])
+            for j in 0..n {
+                let pos = i*n+j
+                out[pos] = val_num(val_as_num(out[pos]) + x * val_as_num(vm.heap.arrays[b][h*n+j]))
+            }
+        }
+    }
+    vm.kernel_items += m*k*n
+    as_array(mut vm, move out)
+}
+
+priv fn compute(mut vm: Vm, op: u64, args: Vec<Slot>) -> Slot needs { std.sys.Clock } {
+    if op == 15 {
+        let id = bi_core_new_object(mut vm, vm.protos.object_proto.to_i32())
+        bi_core_def(mut vm, id, "jitIterations", val_num(vm.jit_iters.to_f64()), 3)
+        bi_core_def(mut vm, id, "fusedIterations", val_num(vm.fused_iters.to_f64()), 3)
+        bi_core_def(mut vm, id, "kernelItems", val_num(vm.kernel_items.to_f64()), 3)
+        return val_obj(id)
+    }
+    let .Some(p) = numeric_array(vm, bi_arr_arg(args, 0)) else {
+        return compute_error(mut vm, "Expected a dense array of up to 1048576 finite numbers")
+    }
+    let n = vm.heap.arrays[p].len()
+    let sum = 0.0f64
+    if op == 11 || op == 14 {
+        let .Some(q) = numeric_array(vm, bi_arr_arg(args, 1)) else {
+            return compute_error(mut vm, "Expected a second dense numeric array")
+        }
+        if op == 14 { return multiply_matrix(mut vm, p, q, args) }
+        if n != vm.heap.arrays[q].len() { return compute_error(mut vm, "Dot product lengths differ") }
+        for i in 0..n {
+            if i % 8192u64 == 0 && !vm_check_limits(mut vm, 8192) { return SLOT_UNDEF }
+            sum += val_as_num(vm.heap.arrays[p][i]) * val_as_num(vm.heap.arrays[q][i])
+        }
+        vm.kernel_items += n
+        return val_num(sum)
+    }
+    if op == 13 {
+        let sorted = vm.heap.arrays[p].clone()
+        if !radix_sort(mut vm, mut sorted) { return SLOT_UNDEF }
+        return as_array(mut vm, move sorted)
+    }
+    if n == 0 && op == 12 { return compute_error(mut vm, "Statistics require at least one number") }
+    let mean = 0.0f64
+    let m2 = 0.0f64
+    let low = 0.0f64
+    let high = 0.0f64
+    for i in 0..n {
+        if i % 8192u64 == 0 && !vm_check_limits(mut vm, 8192) { return SLOT_UNDEF }
+        let x = val_as_num(vm.heap.arrays[p][i])
+        sum += x
+        if op == 12 {
+            let delta = x - mean
+            mean += delta / (i+1u64).to_f64()
+            m2 += delta * (x - mean)
+            if i == 0 || x < low { low = x }
+            if i == 0 || x > high { high = x }
+        }
+    }
+    vm.kernel_items += n
+    if op == 10 { return val_num(sum) }
+    let id = bi_core_new_object(mut vm, vm.protos.object_proto.to_i32())
+    bi_core_def(mut vm, id, "count", val_num(n.to_f64()), 3)
+    bi_core_def(mut vm, id, "sum", val_num(sum), 3)
+    bi_core_def(mut vm, id, "min", val_num(low), 3)
+    bi_core_def(mut vm, id, "max", val_num(high), 3)
+    bi_core_def(mut vm, id, "mean", val_num(mean), 3)
+    bi_core_def(mut vm, id, "variance", val_num(m2/n.to_f64()), 3)
+    val_obj(id)
+}
+
+// Both zero signs compare equal, so retain their original order.
+@inline
+priv fn radix_key(s: Slot) -> u64 {
+    let sign = 0x8000_0000_0000_0000u64
+    if s.raw == sign { return sign }
+    if (s.raw & sign) != 0u64 { return s.raw ^ 0xffff_ffff_ffff_ffffu64 }
+    s.raw ^ sign
+}
+
+priv fn scatter(values: Vec<Slot>, mut other: Vec<Slot>, mut offsets: Vec<u64>, shift: u64) {
+    for i in 0..256u64 { offsets[i] = 0 }
+    for s in values { offsets[(radix_key(s) >> shift) & 255u64] += 1u64 }
+    let offset: u64 = 0
+    for i in 0..256u64 {
+        let freq = offsets[i]
+        offsets[i] = offset
+        offset += freq
+    }
+    for s in values {
+        let bucket = (radix_key(s) >> shift) & 255u64
+        other[offsets[bucket]] = s
+        offsets[bucket] += 1u64
+    }
+}
+
+priv fn radix_sort(mut vm: Vm, mut values: Vec<Slot>) -> bool needs { std.sys.Clock } {
+    let size = values.len()
+    let other = Vec.filled<Slot>(size, SLOT_UNDEF)
+    let offsets = Vec.filled<u64>(256, 0)
+    let shift: u64 = 0
+    while shift < 64 {
+        if !vm_check_limits(mut vm, size) { return false }
+        scatter(values, mut other, mut offsets, shift)
+        scatter(other, mut values, mut offsets, shift + 8u64)
+        shift += 16u64
+    }
+    vm.kernel_items += size
+    vm_check_limits(mut vm, 0)
+}
+
+// A predicate on the complete callback, never on its spelling. Any extra
+// work in the callback requires the normal, observable JS call path.
+priv fn simple_binary(vm: Vm, cb: VmFastCb, kind: u32) -> bool {
+    if !cb.valid || cb.nparams != 2u32 || vm.labels.cfg.enabled || vm.limits.has_max_steps { return false }
+    let p = cb.proto_id
+    let n = vm.program.protos[p].code.len()
+    if n < 2u64 { return false }
+    let first = vm.program.protos[p].code[0u64]
+    let second = vm.program.protos[p].code[1u64]
+    if first.op == OP_ARITH_LOCALS && first.a == (kind | (1u32 << 20u32)) && second.op == OP_RETURN { return true }
+    let op = if kind == BC_ARITH_ADD { OP_ADD } else { OP_SUB }
+    if n < 3u64 { return false }
+    let third = vm.program.protos[p].code[2u64]
+    if first.op == OP_GET_LOCAL2 && first.a == 0 && first.b == 1 && second.op == op && third.op == OP_RETURN { return true }
+    first.op == OP_GET_LOCAL && first.a == 0 && second.op == OP_ARITH_LOCAL_R &&
+        second.a == kind && second.b == 1 && third.op == OP_RETURN
+}
+
+priv fn fast_reduce(mut vm: Vm, p: u64, start: u64, n: u64, initial: Slot) -> Option<Slot> needs { std.sys.Clock } {
+    if !val_is_num(initial) || n != vm.heap.arrays[p].len() { return .None }
+    let sum = val_as_num(initial)
+    for i in start..n {
+        if i % 8192u64 == 0 && !vm_check_limits(mut vm, 8192) { return .Some(SLOT_UNDEF) }
+        let v = vm.heap.arrays[p][i]
+        if !val_is_num(v) { return .None }
+        sum += val_as_num(v)
+    }
+    vm.kernel_items += n - start
+    .Some(val_num(sum))
+}
+
+priv fn sortable_numbers(items: Vec<Slot>) -> bool {
+    for s in items {
+        if !val_is_num(s) || std.f64.is_nan(val_as_num(s)) { return false }
+    }
+    true
+}

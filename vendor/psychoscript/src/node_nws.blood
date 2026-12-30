@@ -1,0 +1,180 @@
+namespace ps
+
+// WebSocket is an EventTarget. Keep the WinHTTP handle in the host pool,
+// passing only its session-local index back through the VM.
+priv fn nws_accessor(mut vm: Vm, proto: Slot, key: str, op: u64) {
+    let get = nd_func(mut vm,"get $key",op,0u8)
+    let set = if key == "binaryType" { nd_func(mut vm,"set $key",2507u64,1u8) } else { SLOT_UNDEF }
+    let index = heap_alloc_accessor(mut vm.heap,get,set)
+    let id = str_intern(mut vm.strs,key)
+    obj_define_prop(mut vm.heap,val_as_id(proto),id,false,Slot { raw: index.to_u64() },PROP_ENUM | PROP_ACCESSOR)
+}
+
+priv fn nws_module(mut vm: Vm, _name: str) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    let events = nd_load(mut vm,"internal/events")
+    let base = nd_get(mut vm,events,"EventTarget")
+    let base_proto = nd_get(mut vm,base,"prototype")
+    if !val_is_obj(base_proto) || vm.has_exception { return SLOT_UNDEF }
+    let f = nd_ctor(mut vm,"WebSocket",2500u64,1u8)
+    let proto = nd_obj(mut vm)
+    vm.heap.objs[val_as_id(proto).to_u64()].proto = val_as_id(base_proto).to_i32()
+    vm.heap.objs[val_as_id(f).to_u64()].proto = val_as_id(base).to_i32()
+    obj_define_prop(mut vm.heap,val_as_id(f),ATOM_PROTOTYPE,false,proto,PROP_FIXED)
+    nd_hide(mut vm,proto,"constructor",f)
+    let tag = nd_str(mut vm,"WebSocket")
+    obj_define_prop(mut vm.heap,val_as_id(proto),SYM_TO_STRING_TAG,true,tag,0u8)
+    let names = ["url","readyState","protocol","bufferedAmount","extensions","binaryType"]
+    for i in 0u64..names.len() { nws_accessor(mut vm,proto,names[i],2501u64 + i) }
+    let constants = ["CONNECTING","OPEN","CLOSING","CLOSED"]
+    for i in 0u64..constants.len() {
+        let key = str_intern(mut vm.strs,constants[i])
+        for obj in [f,proto] {
+            obj_define_prop(mut vm.heap,val_as_id(obj),key,false,val_num(i.to_f64()),PROP_ENUM | PROP_FIXED)
+        }
+    }
+    let methods = ["send","close","_schedule","_fail","_finish"]
+    let arities = [1u8,0u8,0u8,1u8,3u8]
+    for i in 0u64..methods.len() {
+        let fun = nd_func(mut vm,methods[i],2520u64 + i,arities[i])
+        nd_hide(mut vm,proto,methods[i],fun)
+    }
+    for key in ["open","message","error","close"] {
+        let event = nd_str(mut vm,key)
+        let _ = nd_invoke(mut vm,events,"handler",[proto,event])
+    }
+    let result = nd_obj(mut vm)
+    nd_set(mut vm,result,"WebSocket",f)
+    result
+}
+
+priv fn nws_text(mut vm: Vm, obj: Slot, key: str) -> str needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    let v = nd_get(mut vm,obj,key)
+    nd_text(mut vm,v)
+}
+
+priv fn nws_truth(mut vm: Vm, obj: Slot, key: str) -> bool needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    let v = nd_get(mut vm,obj,key)
+    ops_truthy(vm,v)
+}
+
+priv fn nws_state(mut vm: Vm, ws: Slot) -> f64 needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    let v = nd_get(mut vm,ws,"_state")
+    if val_is_num(v) { val_as_num(v) } else { 3.0 }
+}
+
+priv fn nws_defer(mut vm: Vm, env: Slot, op: u64, ms: f64) needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    let f = nd_closure(mut vm,"",op,0u8,env)
+    if ms == 0.0 {
+        let queue = nd_global(mut vm,"queueMicrotask")
+        let _ = nd_call(mut vm,queue,SLOT_UNDEF,[f])
+    } else {
+        let timer = nd_global(mut vm,"setTimeout")
+        let _ = nd_call(mut vm,timer,SLOT_UNDEF,[f,val_num(ms)])
+    }
+}
+
+priv fn nws_protocols(mut vm: Vm, value: Slot) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    let list = if val_is_undef(value) { vm_args_array(mut vm,[],0u64) }
+        else if val_is_str(value) { vm_args_array(mut vm,[value],0u64) }
+        else {
+            let array = nd_global(mut vm,"Array")
+            nd_invoke(mut vm,array,"from",[value])
+        }
+    if vm.has_exception || !val_is_obj(list) { return SLOT_UNDEF }
+    vm.stack.push(list)
+    let len = nd_get(mut vm,list,"length")
+    let set_ctor = nd_global(mut vm,"Set")
+    let set = nd_new(mut vm,set_ctor,[list])
+    let size = nd_get(mut vm,set,"size")
+    if !val_is_num(len) || !ops_strict_eq(vm,len,size) {
+        vm_throw_type(mut vm,"Invalid subprotocol")
+        return SLOT_UNDEF
+    }
+    for i in 0u64..val_as_num(len).to_u64() {
+        let v = ops_get_elem(mut vm,list,val_num(i.to_f64())) ?? SLOT_UNDEF
+        let text = nd_text(mut vm,v)
+        if text.len() == 0 { vm_throw_type(mut vm,"Invalid subprotocol"); return SLOT_UNDEF }
+        for j in 0u64..text.len() {
+            let b = text.byte(j)
+            if !(b >= 65 && b <= 90 || b >= 97 && b <= 122 || b >= 48 && b <= 57 || b == 95 || b == 46 || b == 45) {
+                vm_throw_type(mut vm,"Invalid subprotocol")
+                return SLOT_UNDEF
+            }
+        }
+    }
+    list
+}
+
+priv fn nws_construct(mut vm: Vm, args: Vec<Slot>) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    let permission = nd_internal(mut vm,"canNet")
+    if !ops_truthy(vm,permission) { vm_throw_type(mut vm,"WebSocket requires --allow-net"); return SLOT_UNDEF }
+    let url_ctor = nd_global(mut vm,"URL")
+    let spec = nd_text(mut vm,bi_core_arg(args,0u64))
+    let href = nd_str(mut vm,spec)
+    let url = nd_new(mut vm,url_ctor,[href])
+    if vm.has_exception { return SLOT_UNDEF }
+    let protocol = nws_text(mut vm,url,"protocol")
+    if (protocol != "ws:" && protocol != "wss:") || nws_truth(mut vm,url,"hash") ||
+        nws_truth(mut vm,url,"username") || nws_truth(mut vm,url,"password") {
+        vm_throw_type(mut vm,"Invalid WebSocket URL")
+        return SLOT_UNDEF
+    }
+    let list = nws_protocols(mut vm,bi_core_arg(args,1u64))
+    if vm.has_exception || !val_is_obj(list) { return SLOT_UNDEF }
+    let module = nd_load(mut vm,"internal/websocket")
+    let f = nd_get(mut vm,module,"WebSocket")
+    let proto = nd_get(mut vm,f,"prototype")
+    let base = nd_global(mut vm,"EventTarget")
+    let ws = nd_new(mut vm,base,[])
+    if !val_is_obj(ws) || !val_is_obj(proto) || vm.has_exception { return SLOT_UNDEF }
+    vm.heap.objs[val_as_id(ws).to_u64()].proto = val_as_id(proto).to_i32()
+    let full = nd_get(mut vm,url,"href")
+    let empty = nd_str(mut vm,"")
+    let binary = nd_str(mut vm,"blob")
+    nd_hide(mut vm,ws,"_url",full)
+    nd_hide(mut vm,ws,"_state",val_num(0.0))
+    nd_hide(mut vm,ws,"_protocol",empty)
+    nd_hide(mut vm,ws,"_buffered",val_num(0.0))
+    nd_hide(mut vm,ws,"_binary",binary)
+    nd_hide(mut vm,ws,"_busy",SLOT_FALSE)
+    for k in ["_id","_flushing","_closing"] { nd_hide(mut vm,ws,k,SLOT_UNDEF) }
+    let env = nd_obj(mut vm)
+    nd_set(mut vm,env,"socket",ws)
+    nd_set(mut vm,env,"url",url)
+    nd_set(mut vm,env,"list",list)
+    nws_defer(mut vm,env,2510u64,0.0)
+    ws
+}
+
+priv fn nws_call(mut vm: Vm, op: u64, receiver: Slot, args: Vec<Slot>, ctor: bool) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    if op == 2500 {
+        if !ctor { vm_throw_type(mut vm,"WebSocket requires new"); return SLOT_UNDEF }
+        return nws_construct(mut vm,args)
+    }
+    if op >= 2510 && op <= 2513 {
+        let env = nd_env(vm)
+        if op == 2510 { nws_connect(mut vm,env) }
+        else if op == 2511 { nws_check(mut vm,env) }
+        else if op == 2512 { nws_read(mut vm,env) }
+        else { nws_flush(mut vm,env) }
+        return SLOT_UNDEF
+    }
+    if !val_is_obj(receiver) { vm_throw_type(mut vm,"Invalid WebSocket receiver"); return SLOT_UNDEF }
+    let arg = bi_core_arg(args,0u64)
+    if op == 2501 { return nd_get(mut vm,receiver,"_url") }
+    if op == 2502 { return nd_get(mut vm,receiver,"_state") }
+    if op == 2503 { return nd_get(mut vm,receiver,"_protocol") }
+    if op == 2504 { return nd_get(mut vm,receiver,"_buffered") }
+    if op == 2505 { return nd_str(mut vm,"") }
+    if op == 2506 { return nd_get(mut vm,receiver,"_binary") }
+    if op == 2507 {
+        let binary = if val_is_str(arg) && str_get_utf8(vm.strs,val_as_id(arg)) == "arraybuffer" { arg } else { nd_str(mut vm,"blob") }
+        nd_hide(mut vm,receiver,"_binary",binary)
+    }
+    if op == 2520 { nws_send(mut vm,receiver,arg) }
+    if op == 2521 { nws_close(mut vm,receiver,arg,bi_core_arg(args,1u64)) }
+    if op == 2522 { nws_schedule(mut vm,receiver) }
+    if op == 2523 { nws_fail(mut vm,receiver,arg) }
+    if op == 2524 { nws_finish(mut vm,receiver,arg,bi_core_arg(args,1u64),bi_core_arg(args,2u64)) }
+    SLOT_UNDEF
+}

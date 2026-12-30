@@ -1,0 +1,109 @@
+namespace ps
+
+priv fn repl_meta(mut vm: Vm, source: str) {
+    let name = str_intern(mut vm.strs,"nodeRepl")
+    let .Some(obj) = vm.globals.lookup(name) else { return }
+    if !val_is_obj(obj) { return }
+    let key = str_intern(mut vm.strs,"requestMeta")
+    // A fresh empty object has the same cost as a JS object literal. The
+    // JSON decoder measures the entire reachable heap after a successful parse.
+    let value = if source == "{}" {
+        if !vm_check_obj_limit(mut vm) { return }
+        val_obj(heap_alloc_obj(mut vm.heap,KIND_ORDINARY,vm.protos.object_proto.to_i32(),0u32))
+    } else {
+        let raw = str_intern(mut vm.strs,source)
+        let .Some(parsed) = bi_json_parse_id(mut vm,raw,false) else { return }
+        parsed
+    }
+    obj_define_prop(mut vm.heap,val_as_id(obj),key,false,value,PROP_DEFAULT)
+}
+
+priv fn repl_host_call(mut vm: Vm, op: u64, args: Vec<Slot>) -> Slot
+    needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    let method = bi_core_arg(args,0u64)
+    if !val_is_str(method) { vm_throw_type(mut vm,"Expected a host operation"); return SLOT_UNDEF }
+    let name = str_get_utf8(vm.strs,val_as_id(method))
+    if op == 24 {
+        let value = bi_core_arg(args,1u64)
+        // Host functions share their own Function prototype, as in a separate JS realm.
+        let proto = bi_core_arg(args,2u64)
+        if val_is_obj(proto) && val_is_obj(value) {
+            let keys = ops_own_keys_full(mut vm,val_as_id(value),false,false)
+            for key in keys {
+                let v = ops_get_prop(mut vm,value,key.key,key.is_sym) ?? SLOT_UNDEF
+                if val_is_obj(v) && ops_obj_kind(vm,val_as_id(v)) == KIND_CLOSURE {
+                    vm.heap.objs[val_as_id(v).to_u64()].proto = val_as_id(proto).to_i32()
+                }
+            }
+        }
+        vm.modules_loaded.insert(name,value)
+        vm.module_roots.push(value)
+        return SLOT_UNDEF
+    }
+    let list: Vec<ps.Value> = []
+    for i in 1u64..args.len() {
+        if name == "sqlite" && i == 4u64 && val_is_obj(args[i]) {
+            let .Ok(params) = api_slot_to_value(vm,args[i],4u32,true) else {
+                vm_throw_type(mut vm,"Invalid SQLite parameters")
+                return SLOT_UNDEF
+            }
+            list.push(move params)
+        } else if val_is_str(args[i]) {
+            list.push(ps.Value.Str { value: str_get_utf8(vm.strs,val_as_id(args[i])), utf16: [] })
+        } else if val_is_num(args[i]) { list.push(.Number { value: val_as_num(args[i]) }) }
+        else if bi_typed_any_bytes(mut vm,args[i]) is .Some(b) {
+            list.push(ps.Value.Bytes { data: move b })
+        } else { vm_throw_type(mut vm,"Expected text or bytes"); return SLOT_UNDEF }
+    }
+    match ps.Host.call(name,list) {
+        .Value { value } => api_value_to_slot(mut vm,value,""),
+        .Fail { failure } => {
+            let error = api_make_failure_error(mut vm,failure)
+            vm_throw(mut vm,error)
+            SLOT_UNDEF
+        }
+        _ => { vm_throw_type(mut vm,"Host operation failed"); SLOT_UNDEF }
+    }
+}
+
+priv fn emit_audio(mut vm: Vm, input: Slot) -> Slot
+    needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    if val_is_obj(input) && vm.repl_mcp {
+        let mk = str_intern(mut vm.strs,"mimeType")
+        let bk = str_intern(mut vm.strs,"bytes")
+        let m = ops_get_prop(mut vm,input,mk,false) ?? SLOT_UNDEF
+        let b = ops_get_prop(mut vm,input,bk,false) ?? SLOT_UNDEF
+        if vm.has_exception || vm.has_fatal { return SLOT_UNDEF }
+        if val_is_str(m) && val_is_obj(b) && bi_typed_any_bytes(mut vm,b) is .Some(bytes) {
+            if bytes.len() > 786432 { vm_throw_range(mut vm,"Oversized audio"); return SLOT_UNDEF }
+            let mime = str_get_utf8(vm.strs,val_as_id(m))
+            let data = bi_typed_b64_encode(bytes,false,true)
+            let raw = str_intern(mut vm.strs,"data:$mime;base64,$data")
+            return emit_audio(mut vm,val_str(raw))
+        }
+    }
+    if !vm.repl_mcp || !val_is_str(input) { vm_throw_type(mut vm,"Expected an audio data URL in MCP mode"); return SLOT_UNDEF }
+    let url = str_get_utf8(vm.strs,val_as_id(input))
+    for mime in ["audio/wav","audio/x-wav","audio/mpeg","audio/mp3","audio/ogg","audio/flac","audio/aac","audio/mp4","audio/webm"] {
+        let prefix = "data:$mime;base64,"
+        if !url.starts_with(prefix) { continue }
+        let data = url[prefix.len()..url.len()].clone()
+        if data.len() == 0 || vm.log_bytes+data.len() > vm.limits.max_output_bytes {
+            vm_throw_range(mut vm,"Invalid or oversized audio")
+            return SLOT_UNDEF
+        }
+        let .Some(bytes) = bi_typed_b64_parse(mut vm,data,false,1u32,"emitAudio") else { return SLOT_UNDEF }
+        if bi_typed_b64_encode(bytes,false,true) != data { break }
+        vm.log_bytes += data.len()
+        let at = vm.logs.len()
+        vm.images.push(ReplImage { at: at, kind: "audio", mime: mime.clone(), data: data })
+        vm.write_tail = false
+        vm_push_log(mut vm,"")
+        let pid = prom_new(mut vm)
+        if pid == PROM_BAD { return SLOT_UNDEF }
+        prom_resolve(mut vm,pid,SLOT_UNDEF)
+        return val_obj(pid)
+    }
+    vm_throw_type(mut vm,"Expected a base64 audio data URL")
+    SLOT_UNDEF
+}

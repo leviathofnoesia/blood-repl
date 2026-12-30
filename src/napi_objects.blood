@@ -1,0 +1,258 @@
+namespace blood_repl
+
+// Node-API functions for objects, properties, functions, classes and promises.
+
+@export("napi_create_object") pub fn napi_create_object(e: u64, out: u64) -> i32 { provide { std.Unsafe } { provide { Win, Uv } {
+ask_value(e,out,64u32,.{})
+} } }
+@export("napi_create_array") pub fn napi_create_array(e: u64, out: u64) -> i32 { provide { std.Unsafe } { provide { Win, Uv } {
+ask_value(e,out,65u32,.{})
+} } }
+@export("napi_create_array_with_length") pub fn napi_create_array_with_length(e: u64, size: u64, out: u64) -> i32 { provide { std.Unsafe } { provide { Win, Uv } {
+ask_value(e,out,65u32,.{ n0: size.to_f64() })
+} } }
+@export("node_api_create_object_with_properties") pub fn node_api_create_object_with_properties(e: u64, proto: u64, names: u64, values: u64, count: u64, out: u64) -> i32 { provide { std.Unsafe } { provide { Win, Uv } {
+if count > 0 && (names == 0 || values == 0) { return finish_call(e,BAD_ARG) }
+let list = alloc(count * 16u64 + 8u64)
+if count > 0 { let _ = Win.copy(list,names,count * 8u64)
+let _ = Win.copy(list + count * 8u64,values,count * 8u64) }
+let status = ask_value(e,out,27u32,.{ v0: proto, list: list, count: count * 2u64 })
+free_mem(list)
+status
+} } }
+@export("napi_create_symbol") pub fn napi_create_symbol(e: u64, description: u64, out: u64) -> i32 { provide { std.Unsafe } { provide { Win, Uv } {
+if description != 0 && load32(description) != 4 { return finish_call(e,3i32) }
+ask_value(e,out,66u32,.{ v0: description })
+} } }
+@export("node_api_symbol_for") pub fn node_api_symbol_for(e: u64, p: u64, size: u64, out: u64) -> i32 { provide { std.Unsafe } { provide { Win, Uv } {
+ask_value(e,out,67u32,.{ text: p, size: text_size(p,size) })
+} } }
+@export("napi_create_date") pub fn napi_create_date(e: u64, time: f64, out: u64) -> i32 { provide { std.Unsafe } { provide { Win, Uv } {
+ask_value(e,out,21u32,.{ n0: time })
+} } }
+
+/// Answers one of the numbered `is` questions about a value.
+priv fn is_kind(e: u64, v: u64, what: f64, out: u64) -> i32 needs { std.Unsafe, Win } {
+    if v == 0 || out == 0 { return finish_call(e,BAD_ARG) }
+    ask_bool(e,out,69u32,.{ n0: what, v0: v })
+}
+@export("napi_is_array") pub fn napi_is_array(e: u64, v: u64, out: u64) -> i32 { provide { std.Unsafe } { provide { Win, Uv } {
+is_kind(e,v,0.0,out)
+} } }
+@export("napi_is_error") pub fn napi_is_error(e: u64, v: u64, out: u64) -> i32 { provide { std.Unsafe } { provide { Win, Uv } {
+is_kind(e,v,1.0,out)
+} } }
+@export("napi_is_arraybuffer") pub fn napi_is_arraybuffer(e: u64, v: u64, out: u64) -> i32 { provide { std.Unsafe } { provide { Win, Uv } {
+is_kind(e,v,2.0,out)
+} } }
+@export("napi_is_typedarray") pub fn napi_is_typedarray(e: u64, v: u64, out: u64) -> i32 { provide { std.Unsafe } { provide { Win, Uv } {
+is_kind(e,v,3.0,out)
+} } }
+@export("napi_is_dataview") pub fn napi_is_dataview(e: u64, v: u64, out: u64) -> i32 { provide { std.Unsafe } { provide { Win, Uv } {
+is_kind(e,v,4.0,out)
+} } }
+@export("napi_is_buffer") pub fn napi_is_buffer(e: u64, v: u64, out: u64) -> i32 { provide { std.Unsafe } { provide { Win, Uv } {
+is_kind(e,v,5.0,out)
+} } }
+@export("napi_is_promise") pub fn napi_is_promise(e: u64, v: u64, out: u64) -> i32 { provide { std.Unsafe } { provide { Win, Uv } {
+is_kind(e,v,6.0,out)
+} } }
+@export("napi_is_date") pub fn napi_is_date(e: u64, v: u64, out: u64) -> i32 { provide { std.Unsafe } { provide { Win, Uv } {
+is_kind(e,v,7.0,out)
+} } }
+@export("napi_is_detached_arraybuffer") pub fn napi_is_detached_arraybuffer(e: u64, v: u64, out: u64) -> i32 { provide { std.Unsafe } { provide { Win, Uv } {
+is_kind(e,v,8.0,out)
+} } }
+@export("node_api_is_sharedarraybuffer") pub fn node_api_is_sharedarraybuffer(e: u64, v: u64, out: u64) -> i32 { provide { std.Unsafe } { provide { Win, Uv } {
+is_kind(e,v,9.0,out)
+} } }
+priv fn holds(v: u64, what: f64) -> bool needs { std.Unsafe, Win } { is_object(v) && ask(69u32,.{ n0: what, v0: v }) == OK && answer_number() != 0.0 }
+
+@export("napi_get_date_value") pub fn napi_get_date_value(e: u64, v: u64, out: u64) -> i32 { provide { std.Unsafe } { provide { Win, Uv } {
+if v == 0 || out == 0 { return finish_call(e,BAD_ARG) }
+if !holds(v,7.0) { return finish_call(e,18i32) }
+let status = ask(83u32,.{ v0: v })
+if status == OK { storef(out,answer_number()) }
+finish_call(e,status)
+} } }
+@export("napi_get_array_length") pub fn napi_get_array_length(e: u64, v: u64, out: u64) -> i32 { provide { std.Unsafe } { provide { Win, Uv } {
+if v == 0 || out == 0 { return finish_call(e,BAD_ARG) }
+if !holds(v,0.0) { return finish_call(e,8i32) }
+let status = ask(70u32,.{ v0: v })
+if status == OK { store32(out,answer_number().to_u32()) }
+finish_call(e,status)
+} } }
+@export("napi_get_prototype") pub fn napi_get_prototype(e: u64, v: u64, out: u64) -> i32 { provide { std.Unsafe } { provide { Win, Uv } {
+if v == 0 { finish_call(e,BAD_ARG) } else { ask_value(e,out,71u32,.{ v0: v }) }
+} } }
+@export("node_api_set_prototype") pub fn node_api_set_prototype(e: u64, v: u64, proto: u64) -> i32 { provide { std.Unsafe } { provide { Win, Uv } {
+if v == 0 || proto == 0 { finish_call(e,BAD_ARG) } else { ask_only(e,15u32,.{ v0: v, v1: proto }) }
+} } }
+@export("napi_object_freeze") pub fn napi_object_freeze(e: u64, v: u64) -> i32 { provide { std.Unsafe } { provide { Win, Uv } {
+if v == 0 { finish_call(e,BAD_ARG) } else { ask_only(e,16u32,.{ v0: v }) }
+} } }
+@export("napi_object_seal") pub fn napi_object_seal(e: u64, v: u64) -> i32 { provide { std.Unsafe } { provide { Win, Uv } {
+if v == 0 { finish_call(e,BAD_ARG) } else { ask_only(e,17u32,.{ v0: v }) }
+} } }
+
+/// Undefined and null receivers fail like Node's ToObject step. Primitives are boxed.
+priv fn bad_object(v: u64) -> i32 needs { std.Unsafe } { if v == 0 { BAD_ARG } else if load32(v) < 2 { 2i32 } else { OK } }
+priv fn named(p: u64) -> u64 needs { std.Unsafe, Win } { text_handle(p,0xffffffffffffffffu64) }
+
+@export("napi_set_property") pub fn napi_set_property(e: u64, v: u64, key: u64, value: u64) -> i32 { provide { std.Unsafe } { provide { Win, Uv } {
+if key == 0 || value == 0 || bad_object(v) != OK { finish_call(e,if key == 0 || value == 0 { BAD_ARG } else { bad_object(v) }) } else { ask_only(e,2u32,.{ v0: v, v1: key, v2: value }) }
+} } }
+@export("napi_get_property") pub fn napi_get_property(e: u64, v: u64, key: u64, out: u64) -> i32 { provide { std.Unsafe } { provide { Win, Uv } {
+if key == 0 || bad_object(v) != OK { finish_call(e,if key == 0 { BAD_ARG } else { bad_object(v) }) } else { ask_value(e,out,1u32,.{ v0: v, v1: key }) }
+} } }
+@export("napi_has_property") pub fn napi_has_property(e: u64, v: u64, key: u64, out: u64) -> i32 { provide { std.Unsafe } { provide { Win, Uv } {
+if key == 0 || bad_object(v) != OK { finish_call(e,if key == 0 { BAD_ARG } else { bad_object(v) }) } else { ask_bool(e,out,3u32,.{ v0: v, v1: key }) }
+} } }
+@export("napi_has_own_property") pub fn napi_has_own_property(e: u64, v: u64, key: u64, out: u64) -> i32 { provide { std.Unsafe } { provide { Win, Uv } {
+if key == 0 || bad_object(v) != OK { return finish_call(e,if key == 0 { BAD_ARG } else { bad_object(v) }) }
+if load32(key) != 4 && load32(key) != 5 { return finish_call(e,4i32) }
+ask_bool(e,out,4u32,.{ v0: v, v1: key })
+} } }
+@export("napi_delete_property") pub fn napi_delete_property(e: u64, v: u64, key: u64, out: u64) -> i32 { provide { std.Unsafe } { provide { Win, Uv } {
+if key == 0 || bad_object(v) != OK { finish_call(e,if key == 0 { BAD_ARG } else { bad_object(v) }) } else { ask_bool(e,out,5u32,.{ v0: v, v1: key }) }
+} } }
+@export("napi_set_named_property") pub fn napi_set_named_property(e: u64, v: u64, p: u64, value: u64) -> i32 { provide { std.Unsafe } { provide { Win, Uv } {
+if p == 0 || value == 0 || bad_object(v) != OK { finish_call(e,if p == 0 || value == 0 { BAD_ARG } else { bad_object(v) }) } else { ask_only(e,2u32,.{ v0: v, v1: named(p), v2: value }) }
+} } }
+@export("napi_get_named_property") pub fn napi_get_named_property(e: u64, v: u64, p: u64, out: u64) -> i32 { provide { std.Unsafe } { provide { Win, Uv } {
+if p == 0 || bad_object(v) != OK { finish_call(e,if p == 0 { BAD_ARG } else { bad_object(v) }) } else { ask_value(e,out,1u32,.{ v0: v, v1: named(p) }) }
+} } }
+@export("napi_has_named_property") pub fn napi_has_named_property(e: u64, v: u64, p: u64, out: u64) -> i32 { provide { std.Unsafe } { provide { Win, Uv } {
+if p == 0 || bad_object(v) != OK { finish_call(e,if p == 0 { BAD_ARG } else { bad_object(v) }) } else { ask_bool(e,out,3u32,.{ v0: v, v1: named(p) }) }
+} } }
+@export("napi_set_element") pub fn napi_set_element(e: u64, v: u64, i: u32, value: u64) -> i32 { provide { std.Unsafe } { provide { Win, Uv } {
+if value == 0 || bad_object(v) != OK { finish_call(e,if value == 0 { BAD_ARG } else { bad_object(v) }) } else { ask_only(e,2u32,.{ v0: v, v1: number_handle(i.to_f64()), v2: value }) }
+} } }
+@export("napi_get_element") pub fn napi_get_element(e: u64, v: u64, i: u32, out: u64) -> i32 { provide { std.Unsafe } { provide { Win, Uv } {
+if bad_object(v) != OK { finish_call(e,bad_object(v)) } else { ask_value(e,out,1u32,.{ v0: v, v1: number_handle(i.to_f64()) }) }
+} } }
+@export("napi_has_element") pub fn napi_has_element(e: u64, v: u64, i: u32, out: u64) -> i32 { provide { std.Unsafe } { provide { Win, Uv } {
+if bad_object(v) != OK { finish_call(e,bad_object(v)) } else { ask_bool(e,out,3u32,.{ v0: v, v1: number_handle(i.to_f64()) }) }
+} } }
+@export("napi_delete_element") pub fn napi_delete_element(e: u64, v: u64, i: u32, out: u64) -> i32 { provide { std.Unsafe } { provide { Win, Uv } {
+if bad_object(v) != OK { finish_call(e,bad_object(v)) } else { ask_bool(e,out,5u32,.{ v0: v, v1: number_handle(i.to_f64()) }) }
+} } }
+@export("napi_get_property_names") pub fn napi_get_property_names(e: u64, v: u64, out: u64) -> i32 { provide { std.Unsafe } { provide { Win, Uv } {
+if bad_object(v) != OK { finish_call(e,bad_object(v)) } else { ask_value(e,out,6u32,.{ n1: 18.0, n2: 1.0, v0: v }) }
+} } }
+@export("napi_get_all_property_names") pub fn napi_get_all_property_names(e: u64, v: u64, mode: i32, filter: i32, convert: i32, out: u64) -> i32 { provide { std.Unsafe } { provide { Win, Uv } {
+if bad_object(v) != OK { finish_call(e,bad_object(v)) } else { ask_value(e,out,6u32,.{ n0: mode.to_f64(), n1: filter.to_f64(), n2: convert.to_f64(), v0: v }) }
+} } }
+
+/// Makes a JavaScript function that enters `fp`. Request 12 makes a class.
+priv fn function_handle(e: u64, op: u32, p: u64, size: u64, fp: u64, data: u64) -> u64 needs { std.Unsafe, Win } {
+    if fp == 0 { return 0 }
+    if ask(op,.{ n0: fp.to_f64(), n1: data.to_f64(), n2: e.to_f64(), text: p, size: text_size(p,size) }) == OK { answer() } else { 0u64 }
+}
+/// Defines one 64-byte napi_property_descriptor on an object.
+priv fn define_one(e: u64, target: u64, d: u64) -> i32 needs { std.Unsafe, Win } {
+    let name = load64(d)
+    let key = if name != 0 { named(name) } else { load64(d + 8u64) }
+    if key == 0 || (load32(key) != 4 && load32(key) != 5) { return 4 }
+    let data = load64(d + 56u64)
+    let method = load64(d + 16u64)
+    let getter = load64(d + 24u64)
+    let setter = load64(d + 32u64)
+    let flags = load32(d + 48u64)
+    let list = alloc(24u64)
+    if getter != 0 || setter != 0 {
+        store64(list,function_handle(e,11u32,name,0xffffffffffffffffu64,getter,data))
+        store64(list + 8u64,function_handle(e,11u32,name,0xffffffffffffffffu64,setter,data))
+    } else {
+        store64(list,if method != 0 { function_handle(e,11u32,name,0xffffffffffffffffu64,method,data) } else { load64(d + 40u64) })
+    }
+    let status = ask(7u32,.{ n0: flags.to_f64(), n1: if getter != 0 || setter != 0 { 1.0 } else { 0.0 }, v0: target, v1: key, list: list, count: 2u64 })
+    free_mem(list)
+    status
+}
+@export("napi_define_properties") pub fn napi_define_properties(e: u64, v: u64, count: u64, props: u64) -> i32 { provide { std.Unsafe } { provide { Win, Uv } {
+if !is_object(v) { return finish_call(e,if v == 0 { BAD_ARG } else { 2i32 }) }
+if count > 0 && props == 0 { return finish_call(e,BAD_ARG) }
+for i in 0u64..count { let status = define_one(e,v,props + i * 64u64)
+if status != OK { return finish_call(e,status) } }
+finish_call(e,OK)
+} } }
+@export("napi_create_function") pub fn napi_create_function(e: u64, p: u64, size: u64, fp: u64, data: u64, out: u64) -> i32 { provide { std.Unsafe } { provide { Win, Uv } {
+if fp == 0 || out == 0 { return finish_call(e,BAD_ARG) }
+ask_value(e,out,11u32,.{ n0: fp.to_f64(), n1: data.to_f64(), n2: e.to_f64(), text: p, size: text_size(p,size) })
+} } }
+@export("napi_define_class") pub fn napi_define_class(e: u64, p: u64, size: u64, fp: u64, data: u64, count: u64, props: u64, out: u64) -> i32 { provide { std.Unsafe } { provide { Win, Uv } {
+if fp == 0 || out == 0 || p == 0 || (count > 0 && props == 0) { return finish_call(e,BAD_ARG) }
+let made = function_handle(e,12u32,p,size,fp,data)
+if made == 0 { return finish_call(e,PENDING) }
+if ask(1u32,.{ v0: made, v1: named(c"prototype".as_ptr()) }) != OK { return finish_call(e,PENDING) }
+let proto = answer()
+for i in 0u64..count { let d = props + i * 64u64
+let status = define_one(e,if (load32(d + 48u64) & 1024u32) != 0 { made } else { proto },d)
+if status != OK { return finish_call(e,status) } }
+give(e,out,made)
+} } }
+
+@export("napi_call_function") pub fn napi_call_function(e: u64, this: u64, fp: u64, count: u64, args: u64, out: u64) -> i32 { provide { std.Unsafe } { provide { Win, Uv } {
+if fp == 0 || (count > 0 && args == 0) { return finish_call(e,BAD_ARG) }
+if load32(fp) != 7 { return finish_call(e,5i32) }
+ask_value(e,out,8u32,.{ v0: this, v1: fp, list: args, count: count })
+} } }
+@export("napi_make_callback") pub fn napi_make_callback(e: u64, _context: u64, this: u64, fp: u64, count: u64, args: u64, out: u64) -> i32 { provide { std.Unsafe } { provide { Win, Uv } {
+if this == 0 || fp == 0 || (count > 0 && args == 0) { return finish_call(e,BAD_ARG) }
+if load32(fp) != 7 { return finish_call(e,5i32) }
+ask_value(e,out,8u32,.{ v0: this, v1: fp, list: args, count: count })
+} } }
+@export("napi_new_instance") pub fn napi_new_instance(e: u64, fp: u64, count: u64, args: u64, out: u64) -> i32 { provide { std.Unsafe } { provide { Win, Uv } {
+if fp == 0 || out == 0 || (count > 0 && args == 0) { return finish_call(e,BAD_ARG) }
+if load32(fp) != 7 { return finish_call(e,5i32) }
+ask_value(e,out,9u32,.{ v1: fp, list: args, count: count })
+} } }
+@export("napi_instanceof") pub fn napi_instanceof(e: u64, v: u64, fp: u64, out: u64) -> i32 { provide { std.Unsafe } { provide { Win, Uv } {
+if v == 0 || fp == 0 || out == 0 { return finish_call(e,BAD_ARG) }
+if load32(fp) != 7 { raise(1.0,"Constructor must be a function")
+return finish_call(e,5i32) }
+ask_bool(e,out,10u32,.{ v0: v, v1: fp })
+} } }
+
+// Callback info is the frame. Its handles are this, new.target, then the arguments.
+@export("napi_get_cb_info") pub fn napi_get_cb_info(e: u64, f: u64, count: u64, args: u64, this: u64, data: u64) -> i32 { provide { std.Unsafe } { provide { Win, Uv } {
+if f == 0 { return finish_call(e,BAD_ARG) }
+let first = load64(f + F_ARGS)
+let have = load64(f + F_ARGC) - 2u64
+if count != 0 { if args != 0 { for i in 0u64..load64(count) { store64(args + i * 8u64,if i < have { first + (i + 2u64) * 32u64 } else { constant(0u64) }) } }
+store64(count,have) }
+if this != 0 { store64(this,first) }
+if data != 0 { store64(data,load64(f + F_DATA)) }
+finish_call(e,OK)
+} } }
+@export("napi_get_new_target") pub fn napi_get_new_target(e: u64, f: u64, out: u64) -> i32 { provide { std.Unsafe } { provide { Win, Uv } {
+if f == 0 || out == 0 { return finish_call(e,BAD_ARG) }
+let target = load64(f + F_ARGS) + 32u64
+store64(out,if load32(target) == 0 { 0u64 } else { target })
+finish_call(e,OK)
+} } }
+
+/// A unique id shared with the JavaScript tables for references and promises.
+priv fn next_id() -> u64 needs { std.Unsafe, Win } {
+    let g = process_state()
+    store64(g + G_ID,load64(g + G_ID) + 1u64)
+    load64(g + G_ID)
+}
+@export("napi_create_promise") pub fn napi_create_promise(e: u64, deferred: u64, out: u64) -> i32 { provide { std.Unsafe } { provide { Win, Uv } {
+if deferred == 0 || out == 0 { return finish_call(e,BAD_ARG) }
+let id = next_id()
+store64(deferred,id)
+ask_value(e,out,18u32,.{ n0: id.to_f64() })
+} } }
+@export("napi_resolve_deferred") pub fn napi_resolve_deferred(e: u64, id: u64, v: u64) -> i32 { provide { std.Unsafe } { provide { Win, Uv } {
+if v == 0 { finish_call(e,BAD_ARG) } else { ask_only(e,19u32,.{ n0: id.to_f64(), v0: v }) }
+} } }
+@export("napi_reject_deferred") pub fn napi_reject_deferred(e: u64, id: u64, v: u64) -> i32 { provide { std.Unsafe } { provide { Win, Uv } {
+if v == 0 { finish_call(e,BAD_ARG) } else { ask_only(e,19u32,.{ n0: id.to_f64(), n1: 1.0, v0: v }) }
+} } }
+@export("napi_run_script") pub fn napi_run_script(e: u64, v: u64, out: u64) -> i32 { provide { std.Unsafe } { provide { Win, Uv } {
+if v == 0 || out == 0 { return finish_call(e,BAD_ARG) }
+if load32(v) != 4 { return finish_call(e,3i32) }
+ask_value(e,out,20u32,.{ v0: v })
+} } }

@@ -1,0 +1,68 @@
+namespace ps
+
+priv fn nps_deliver_warning(mut vm: Vm, p: Slot, warning: Slot) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    let event = nd_str(mut vm,"warning")
+    let quiet = nd_get(mut vm,p,"noWarnings")
+    if !ops_truthy(vm,quiet) {
+        let count = nd_invoke(mut vm,p,"listenerCount",[event])
+        if !ops_truthy(vm,count) {
+            let pid = nd_get(mut vm,p,"pid")
+            let code = nd_get(mut vm,warning,"code")
+            let name = nd_get(mut vm,warning,"name")
+            let message = nd_get(mut vm,warning,"message")
+            let detail = nd_get(mut vm,warning,"detail")
+            let id = nd_text(mut vm,pid)
+            let prefix = ""
+            if ops_truthy(vm,code) {
+                let c = nd_text(mut vm,code)
+                prefix = "[$c] "
+            }
+            let label = nd_text(mut vm,name)
+            let text = nd_text(mut vm,message)
+            let extra = ""
+            if ops_truthy(vm,detail) {
+                let d = nd_text(mut vm,detail)
+                extra = "\n$d"
+            }
+            let line = nd_str(mut vm,"(node:$id) $prefix$label: $text$extra")
+            let console = nd_global(mut vm,"console")
+            let _ = nd_invoke(mut vm,console,"error",[line])
+        }
+    }
+    let _ = nd_invoke(mut vm,p,"emit",[event,warning])
+    SLOT_UNDEF
+}
+
+priv fn nps_warning(mut vm: Vm, p: Slot, ctx: Slot, input: Slot, options: Slot, supplied_code: Slot) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    let warning = input
+    let kind = options
+    let code = supplied_code
+    let detail = SLOT_UNDEF
+    if val_is_obj(kind) && !ops_is_callable(vm,kind) && !bi_arr_is_array(vm,kind) {
+        code = nd_get(mut vm,kind,"code")
+        detail = nd_get(mut vm,kind,"detail")
+        kind = nd_get(mut vm,kind,"type")
+    }
+    if !val_is_undef(kind) && !nps_validate(mut vm,"string",kind,"type") { return SLOT_UNDEF }
+    let error = nd_global(mut vm,"Error")
+    if val_is_str(warning) {
+        warning = nd_new(mut vm,error,[warning])
+        if !ops_truthy(vm,kind) { kind = nd_str(mut vm,"Warning") }
+        nd_set(mut vm,warning,"name",kind)
+        if !val_is_undef(code) { nd_set(mut vm,warning,"code",code) }
+        if val_is_str(detail) { nd_set(mut vm,warning,"detail",detail) }
+    } else if !(ops_instanceof(mut vm,warning,error) ?? false) {
+        return nps_bad_type(mut vm,"warning","of type string or an instance of Error",warning)
+    }
+    let label = nd_get(mut vm,warning,"name")
+    if val_is_str(label) && nd_text(mut vm,label) == "DeprecationWarning" {
+        let quiet = nd_get(mut vm,p,"noDeprecation")
+        if ops_truthy(vm,quiet) { return SLOT_UNDEF }
+        let raise = nd_get(mut vm,p,"throwDeprecation")
+        if ops_truthy(vm,raise) { vm_throw(mut vm,warning); return SLOT_UNDEF }
+    }
+    let emit = nd_closure(mut vm,"emitWarning",3251,1,ctx)
+    let tick = nd_internal(mut vm,"nextTick")
+    let _ = nd_call(mut vm,tick,SLOT_UNDEF,[emit,warning])
+    SLOT_UNDEF
+}

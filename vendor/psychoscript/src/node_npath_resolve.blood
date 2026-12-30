@@ -1,0 +1,130 @@
+namespace ps
+
+priv fn npath_cwd(mut vm: Vm, win: bool) -> str needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    let cwd = nd_internal(mut vm,"cwd")
+    let value = nd_call(mut vm,cwd,SLOT_UNDEF,[])
+    let text = nd_text(mut vm,value)
+    if win { return text }
+    let start = if npath_drive(text) { 2u64 } else { 0u64 }
+    std.text.replace(text[start..text.len()].clone(),"\\","/")
+}
+
+priv fn npath_resolve(cwd: str, args: Vec<str>, win: bool) -> str {
+    let current = cwd.clone()
+    let sep = npath_sep(win)
+    for arg in args {
+        if arg == "" { continue }
+        let text = npath_slash(arg,win)
+        if npath_abs(text,win) {
+            if win && text.starts_with("\\") && !text.starts_with("\\\\") {
+                let size = npath_root(current,true)
+                let prefix = if size == 0 { "" } else { current[0u64..(size-1u64)].clone() }
+                current = "$prefix$text"
+            } else { current = text.clone() }
+        } else if win && npath_drive(text) {
+            let drive = text[0u64..2u64].clone()
+            if current.len() < 2 || std_ascii_lower(current[0u64..2u64]) != std_ascii_lower(drive) {
+                current = drive.clone()
+            }
+            let rest = text[2u64..text.len()].clone()
+            current = "$current$sep$rest"
+        } else { current = "$current$sep$text" }
+    }
+    let out = npath_normalize(current,win)
+    if out.ends_with(sep) && out.len() > npath_root(out,win) { return out[0u64..(out.len()-1u64)].clone() }
+    out
+}
+
+priv fn npath_equal(mut vm: Vm, a: str, b: str, win: bool) -> bool needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    if a == b { return true }
+    if !win { return false }
+    let left = nd_str(mut vm,a)
+    let right = nd_str(mut vm,b)
+    let lower = nd_invoke(mut vm,left,"toLowerCase",[])
+    let other = nd_invoke(mut vm,right,"toLowerCase",[])
+    ops_strict_eq(vm,lower,other)
+}
+
+priv fn npath_relative(mut vm: Vm, from_path: str, to_path: str, win: bool) -> str needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    let cwd = npath_cwd(mut vm,win)
+    let a = npath_resolve(cwd,[from_path.clone()],win)
+    let b = npath_resolve(cwd,[to_path.clone()],win)
+    let first = npath_root(a,win)
+    let second = npath_root(b,win)
+    if !npath_equal(mut vm,a[0u64..first].clone(),b[0u64..second].clone(),win) { return b }
+    let sep = npath_sep(win)
+    let left: Vec<str> = []
+    let right: Vec<str> = []
+    for part in a[first..a.len()].clone().split(sep) { if part != "" { left.push(part.clone()) } }
+    for part in b[second..b.len()].clone().split(sep) { if part != "" { right.push(part.clone()) } }
+    let i = 0u64
+    while i < left.len() && i < right.len() && npath_equal(mut vm,left[i],right[i],win) { i += 1u64 }
+    let parts: Vec<str> = []
+    for _j in i..left.len() { parts.push("..") }
+    for j in i..right.len() { parts.push(right[j].clone()) }
+    npath_join(parts,sep)
+}
+
+priv fn npath_call(mut vm: Vm, op: u64, _receiver: Slot, args: Vec<Slot>, _ctor: bool) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    let win = op < 7010
+    let mode = op % 10u64
+    let arg = bi_core_arg(args,0u64)
+    let other = bi_core_arg(args,1u64)
+    if op == 7024 { return val_bool(nfdir_match(mut vm,arg,false)) }
+    if op == 7021 || (op == 7020 && !val_is_str(arg)) { return arg }
+    if op == 7020 {
+        let s = npath_check(mut vm,arg)
+        if s == "" || s.starts_with("\\\\?\\") || s.starts_with("\\\\.\\") { return arg }
+        let cwd = npath_cwd(mut vm,true)
+        let full = npath_resolve(cwd,[s],true)
+        if full.starts_with("\\\\") {
+            let tail = full[2u64..full.len()].clone()
+            return nd_str(mut vm,"\\\\?\\UNC\\$tail")
+        }
+        if npath_drive(full) { return nd_str(mut vm,"\\\\?\\$full") }
+        return arg
+    }
+    if op == 7022 || op == 7023 {
+        let _ = npath_check(mut vm,arg)
+        if vm.has_exception { return SLOT_UNDEF }
+        if !val_is_str(other) {
+            let need = nd_internal(mut vm,"need")
+            let label = nd_str(mut vm,"pattern")
+            return nd_invoke(mut vm,need,"string",[other,label])
+        }
+        let f = nfdir_matcher_for(mut vm,other,op == 7022)
+        return nd_call(mut vm,f,SLOT_UNDEF,[arg])
+    }
+    if mode == 9 { return npath_format(mut vm,arg,win) }
+    if mode == 2 || mode == 5 {
+        let parts: Vec<str> = []
+        for value in args {
+            let part = npath_check(mut vm,value)
+            if vm.has_exception { return SLOT_UNDEF }
+            if part != "" { parts.push(part) }
+        }
+        if mode == 5 { return nd_str(mut vm,npath_normalize(npath_join(parts,npath_sep(win)),win)) }
+        let cwd = npath_cwd(mut vm,win)
+        return nd_str(mut vm,npath_resolve(cwd,parts,win))
+    }
+    let path = npath_check(mut vm,arg)
+    if vm.has_exception { return SLOT_UNDEF }
+    if mode == 0 { return nd_str(mut vm,npath_normalize(path,win)) }
+    if mode == 1 { return val_bool(npath_abs(npath_slash(path,win),win)) }
+    if mode == 3 {
+        let target = npath_check(mut vm,other)
+        if vm.has_exception { return SLOT_UNDEF }
+        let result = npath_relative(mut vm,path,target,win)
+        return nd_str(mut vm,result)
+    }
+    npath_parse(mut vm,path,win,mode,other)
+}
+
+priv fn npath_join(parts: Vec<str>, sep: str) -> str {
+    let result = ""
+    for part in parts {
+        if result != "" { result.push(sep) }
+        result.push(part)
+    }
+    result
+}

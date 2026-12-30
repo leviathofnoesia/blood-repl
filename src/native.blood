@@ -1,0 +1,119 @@
+namespace blood_repl
+
+// Windows x64 leaf functions take the accumulator, index, invariant and
+// iteration count in XMM0..2 and R9D. No guest code or data becomes an address.
+priv extern service Native {
+    fn alloc(address: u64, bytes: u64, flags: u32, protection: u32) -> u64 = "VirtualAlloc"
+    fn protect(address: u64, bytes: u64, protection: u32, mut old: u32) -> i32 = "VirtualProtect"
+    fn free(address: u64, bytes: u64, flags: u32) -> i32 = "VirtualFree"
+    fn flush(process: u64, address: u64, bytes: u64) -> i32 = "FlushInstructionCache"
+    fn process() -> u64 = "GetCurrentProcess"
+    fn copy(address: u64, code: [u8]) -> u64 = "memcpy"
+    @indirect fn invoke(fp: u64, acc: f64, index: f64, scalar: f64, count: u32) -> f64
+}
+
+priv fn scalar_op(mut code: Vec<u8>, opcode: u8, dst: u8, src: u8) {
+    // Full-width register copies avoid carrying a dependency on stale upper lanes.
+    code.push(if opcode == 0x10u8 { 0x66u8 } else { 0xf2u8 })
+    code.push(0x0fu8)
+    code.push(if opcode == 0x10u8 { 0x28u8 } else { opcode })
+    code.push(0xc0u8 | (dst << 3u8) | src)
+}
+
+priv fn arithmetic_opcode(kind: u8) -> u8 {
+    if kind == 0u8 { 0x58u8 } else if kind == 1u8 { 0x5cu8 } else if kind == 2u8 { 0x59u8 } else { 0x5eu8 }
+}
+
+// Decode at most eight register-only arithmetic operations. Register 3 in
+// the plan is the previous result. XMM3 holds 1.0 and XMM4..5 are scratch.
+priv fn assemble(plan: u64) -> Vec<u8> {
+    let code: Vec<u8> = [0xb8, 1, 0, 0, 0, 0xf2, 0x0f, 0x2a, 0xd8]
+    let start = code.len()
+    let bits = plan
+    while bits != 0u64 {
+        let op = (bits & 255u64).to_u8()
+        if op == 0x80u8 {
+            scalar_op(mut code, 0x51, 4, 1)
+            bits = bits >> 8u64
+            continue
+        }
+        if (op & 0xc0u8) != 0x40u8 { return [] }
+        let left = (op >> 2u8) & 3u8
+        let right = op & 3u8
+        if code.len() == start && (left == 3u8 || right == 3u8) { return [] }
+        // Keep a loop-carried accumulator in XMM0. The body can calculate the
+        // next independent product without waiting for the preceding addition.
+        if left == 0u8 && bits < 256u64 {
+            let kind = (op >> 4u8) & 3u8
+            scalar_op(mut code, arithmetic_opcode(kind), 0, if right == 3u8 { 4u8 } else { right })
+            break
+        }
+        if left != 3u8 {
+            if right == 3u8 { scalar_op(mut code, 0x10, 5, 4) }
+            scalar_op(mut code, 0x10, 4, left)
+        }
+        let rhs = if right != 3u8 { right } else if left == 3u8 { 4u8 } else { 5u8 }
+        let kind = (op >> 4u8) & 3u8
+        scalar_op(mut code, arithmetic_opcode(kind), 4, rhs)
+        bits = bits >> 8u64
+    }
+    if bits == 0u64 { scalar_op(mut code, 0x10, 0, 4) }
+    scalar_op(mut code, 0x58, 1, 3)
+    // dec r9d, jne start, ret. Only a positive, bounded trip count is accepted.
+    code.push(0x41); code.push(0xff); code.push(0xc9); code.push(0x75)
+    code.push((255u64 - (code.len() - start)).to_u8())
+    code.push(0xc3)
+    code
+}
+
+priv fn publish(plan: u64) -> u64 needs { Native } {
+    let code = assemble(plan)
+    if code.len() == 0 || code.len() > 120 { return 0 }
+    let page = Native.alloc(0, code.len(), 0x3000, 4)
+    if page == 0 { return 0 }
+    let old: u32 = 0
+    if Native.copy(page, code) != page || Native.protect(page, code.len(), 0x20, mut old) == 0 ||
+        Native.flush(Native.process(), page, code.len()) == 0 {
+        let _ = Native.free(page, 0, 0x8000)
+        return 0
+    }
+    page
+}
+
+priv struct Cache { pages: Map<u64, u64> }
+
+priv fn release(cache: std.sync.Shared<std.sync.Mutex<Cache>>) needs { Native } {
+    let pages = std.sync.Shared.with_mutex<Cache, Vec<u64>>(cache, |mut c: Cache| -> Vec<u64> {
+        let out: Vec<u64> = []
+        for page in c.pages.values() { out.push(page) }
+        out
+    })
+    for page in pages { if page != 0 { let _ = Native.free(page, 0, 0x8000) } }
+}
+
+priv layer HotCode(): ps.CodeStore needs { Native } {
+    let cache: std.sync.Shared<std.sync.Mutex<Cache>> = std.sync.Shared.new_mutex<Cache>(Cache { pages: Map.new<u64, u64>() })
+    defer release(cache)
+    fn get(_is_module: bool, _labels: bool, _name: str, _code: str) -> Option<ps.Compiled> { .None }
+    fn put(_compiled: ps.Compiled) { () }
+    fn numeric(plan: u64, acc: f64, index: f64, scalar: f64, count: u32) -> Option<f64> {
+        if plan == 0 || count == 0 || count > 65536 { return .None }
+        let entry = std.sync.Shared.with_mutex<Cache, Option<u64>>(cache, |mut c: Cache| -> Option<u64> {
+            if c.pages.lookup(plan) is .Some(p) { return .Some(p) }
+            if c.pages.len() >= 128 { return .Some(0) }
+            .None
+        })
+        let fp = if entry is .Some(addr) { addr } else {
+            let compiled = publish(plan)
+            let kept = std.sync.Shared.with_mutex<Cache, bool>(cache, |mut c: Cache| -> bool {
+                if c.pages.lookup(plan) is .Some(_) || c.pages.len() >= 128 { return false }
+                c.pages.insert(plan, compiled)
+                true
+            })
+            if !kept && compiled != 0 { let _ = Native.free(compiled, 0, 0x8000); return .None }
+            compiled
+        }
+        if fp == 0 { return .None }
+        .Some(Native.invoke(fp, acc, index, scalar, count))
+    }
+}

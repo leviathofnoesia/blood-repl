@@ -1,0 +1,119 @@
+namespace ps
+
+// Evaluate short numeric callbacks without pushing an interpreter frame.
+// Captured cells are read on each call. A non-number takes the normal path.
+priv fn numeric_callback(vm: Vm, cb: VmFastCb, a: Slot, b: Slot) -> Option<Slot> {
+    let n = vm.program.protos[cb.proto_id].code.len()
+    if n < 2 || n > 5 || cb.nparams == 0 { return .None }
+    let off = vm.proto_code_off[cb.proto_id]
+    if vm.code_flat[off+n-1u64].op != OP_RETURN { return .None }
+    let first = vm.code_flat[off]
+    if n == 2 && first.a == 0 && val_is_num(a) {
+        let k = first.b.to_i32().to_f64()
+        if first.op == OP_LOCAL_MUL_I { return .Some(val_num(val_as_num(a)*k)) }
+        if first.op == OP_LOCAL_SUB_I { return .Some(val_num(val_as_num(a)-k)) }
+    }
+    let start = SLOT_UNDEF
+    if first.op == OP_GET_LOCAL && first.a < 2 && first.a < cb.nparams {
+        start = if first.a == 0 { a } else { b }
+    } else if first.op == OP_GET_UPVAL || first.op == OP_GET_UPVAL_CHK {
+        if first.a.to_u64() >= vm.heap.closures[cb.closure_idx].upvals.len() { return .None }
+        let cell = vm.heap.closures[cb.closure_idx].upvals[first.a]
+        if cell.to_u64() < vm.cells.len() { start = vm.cells[cell] }
+    } else if first.op == OP_INT { start = val_num(first.a.to_i32().to_f64()) }
+    if !val_is_num(start) { return .None }
+    let x = val_as_num(start)
+    let pc = off+1u64
+    while pc < off+n-1u64 {
+        let ins = vm.code_flat[pc]
+        let k = ins.a.to_i32().to_f64()
+        if ins.op == OP_ADD_I { x += k }
+        else if ins.op == OP_SUB_I { x -= k }
+        else if ins.op == OP_MUL_I { x *= k }
+        else if ins.op == OP_MOD_I && k != 0.0f64 { x = vm_mod_f64(x,k) }
+        else if ins.op == OP_INT && pc+3u64 == off+n {
+            let cmp = vm.code_flat[pc+1u64].op
+            if cmp == OP_STRICT_EQ { return .Some(val_bool(x == k)) }
+            if cmp == OP_STRICT_NE { return .Some(val_bool(x != k)) }
+            return .None
+        } else if ins.op == OP_ARITH_LOCAL_R || ins.op == OP_ARITH_LOCAL_L {
+            if ins.b >= 2 || ins.b >= cb.nparams { return .None }
+            let local = if ins.b == 0 { a } else { b }
+            if !val_is_num(local) { return .None }
+            let y = val_as_num(local)
+            let left = if ins.op == OP_ARITH_LOCAL_R { x } else { y }
+            let right = if ins.op == OP_ARITH_LOCAL_R { y } else { x }
+            if ins.a == BC_ARITH_ADD { x = left+right }
+            else if ins.a == BC_ARITH_SUB { x = left-right }
+            else if ins.a == BC_ARITH_MUL { x = left*right }
+            else { return .None }
+        } else { return .None }
+        pc += 1u64
+    }
+    .Some(val_num(x))
+}
+
+@derive(Copy)
+priv struct RowField {
+    key: u32
+    value: Slot
+    index: bool
+}
+
+// Array.from on a plain length-only input can build records from literals,
+// the index, and literal prefixes. Decode the complete mapper before use.
+priv fn row_fields(vm: Vm, cb: VmFastCb) -> Vec<RowField> {
+    if cb.nparams < 2 || vm.frames.len() >= VM_MAX_CALL_DEPTH { return [] }
+    let n = vm.program.protos[cb.proto_id].code.len()
+    if n < 4 || n > 48 { return [] }
+    let off = vm.proto_code_off[cb.proto_id]
+    if vm.code_flat[off].op != OP_NEW_OBJECT || vm.code_flat[off+n-1u64].op != OP_RETURN { return [] }
+    let fields: Vec<RowField> = []
+    let pc = off+1u64
+    while pc < off+n-1u64 {
+        let ins = vm.code_flat[pc]
+        let value = SLOT_UNDEF
+        let index = false
+        pc += 1u64
+        if ins.op == OP_STR {
+            value = val_str(vm.program.const_strs[ins.a])
+            let add = vm.code_flat[pc]
+            if add.op == OP_ARITH_LOCAL_R && add.a == BC_ARITH_ADD && add.b == 1 {
+                pc += 1u64
+                index = true
+            }
+        } else if ins.op == OP_GET_LOCAL && ins.a == 1 { index = true }
+        else if ins.op == OP_INT { value = val_num(ins.a.to_i32().to_f64()) }
+        else { return [] }
+        if pc >= off+n-1u64 || vm.code_flat[pc].op != OP_DEFINE_FIELD { return [] }
+        let key = vm.code_flat[pc].a
+        if !str_is_plain_non_index_ascii(vm.strs, key) { return [] }
+        fields.push(RowField { key: key, value: value, index: index })
+        pc += 1u64
+    }
+    fields
+}
+
+priv fn make_rows(mut vm: Vm, output: u64, n: u64, fields: Vec<RowField>) -> bool
+    needs { std.sys.Clock } {
+    let proto = vm.protos.object_proto.to_i32()
+    for i in 0..n {
+        if (i & 63u64) == 0 && !vm_check_limits(mut vm, 512u64) { return false }
+        if vm.limits.has_max_objects && vm_live_objs(vm) >= vm.limits.max_objects && !vm_check_obj_limit(mut vm) { return false }
+        let row = heap_alloc_obj(mut vm.heap, KIND_ORDINARY, proto, 0u32)
+        vm.heap.arrays[output][i] = val_obj(row)
+        vm.heap.objs[row].props.reserve(fields.len())
+        for field in fields {
+            let v = field.value
+            if field.index {
+                v = val_u32(i.to_u32())
+                if val_is_str(field.value) {
+                    if !vm_check_str_limit(mut vm) { return false }
+                    v = val_str(str_concat_str_i64(mut vm.strs,val_as_id(field.value),i.to_i64()))
+                }
+            }
+            obj_define_prop(mut vm.heap, row, field.key, false, v, PROP_DEFAULT)
+        }
+    }
+    true
+}

@@ -1,0 +1,447 @@
+namespace ps
+
+// The v8 module uses the same small, little-endian wire format as V8's
+// ValueSerializer for the values supported here.  The stateful classes below
+// deliberately keep their wire data in a Buffer so user code can hand it to a
+// native Node serializer without a conversion step.
+
+priv struct NvWireWriter {
+    bytes: Vec<u8>
+    refs: Map<u32,u32>
+}
+
+priv struct NvWireReader {
+    bytes: Vec<u8>
+    at: u64
+    failed: bool
+}
+
+priv fn nv_wire_var(mut out: Vec<u8>, input: u64) {
+    let value = input
+    while value >= 128u64 {
+        out.push(((value & 127u64) | 128u64).to_u8())
+        value = value >> 7u64
+    }
+    out.push(value.to_u8())
+}
+
+priv fn nv_wire_u64(mut out: Vec<u8>, value: u64) {
+    for i in 0u64..8u64 { out.push((value >> (i * 8u64)).to_u8()) }
+}
+
+priv fn nv_wire_take(mut reader: NvWireReader) -> Option<u8> {
+    if reader.at >= reader.bytes.len() {
+        reader.failed = true
+        return .None
+    }
+    let value = reader.bytes[reader.at]
+    reader.at += 1u64
+    .Some(value)
+}
+
+priv fn nv_wire_read_var(mut reader: NvWireReader) -> Option<u64> {
+    let value = 0u64
+    let shift = 0u64
+    while shift < 64u64 {
+        let .Some(byte) = nv_wire_take(mut reader) else { return .None }
+        value = value | ((byte & 127u8).to_u64()) << shift
+        if (byte & 128u8) == 0u8 { return .Some(value) }
+        shift += 7u64
+    }
+    reader.failed = true
+    .None
+}
+
+priv fn nv_wire_read_u64(mut reader: NvWireReader) -> Option<u64> {
+    let value = 0u64
+    for i in 0u64..8u64 {
+        let .Some(byte) = nv_wire_take(mut reader) else { return .None }
+        value = value | byte.to_u64() << (i * 8u64)
+    }
+    .Some(value)
+}
+
+priv fn nv_wire_keys(mut vm: Vm, value: Slot) -> Vec<PropKey> {
+    let out: Vec<PropKey> = []
+    if !val_is_obj(value) { return out }
+    let id = val_as_id(value)
+    for key in obj_own_keys(vm.heap,id,false,false) {
+        if key.is_sym { continue }
+        if obj_get_own(vm.heap,id,key.key,false) is .Some(prop) {
+            if (prop.flags & PROP_ENUM) != 0u8 && (prop.flags & PROP_ACCESSOR) == 0u8 { out.push(key) }
+        }
+    }
+    out
+}
+
+priv fn nv_wire_buffer(mut vm: Vm, value: Slot) -> Option<Vec<u8>> {
+    if bi_typed_is_buffer(vm,value) { return bi_typed_input_bytes(vm,value) }
+    .None
+}
+
+priv fn nv_wire_string(mut vm: Vm, mut writer: NvWireWriter, value: Slot) -> bool
+    needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    let units = str_to_utf16(vm.strs,val_as_id(value))
+    let one = true
+    for i in 0u64..units.len() { if units[i] > 255u16 { one = false; break } }
+    if !one {
+        let len = units.len()*2u64
+        let prefix = if len < 128 { 2u64 } else if len < 16384 { 3u64 } else if len < 2097152 { 4u64 } else { 5u64 }
+        if (writer.bytes.len()+prefix)%2 != 0 { writer.bytes.push(0u8) }
+    }
+    writer.bytes.push(if one { 34u8 } else { 99u8 })
+    nv_wire_var(mut writer.bytes,if one { units.len() } else { units.len()*2u64 })
+    if one {
+        for i in 0u64..units.len() { writer.bytes.push(units[i].to_u8()) }
+    } else {
+        for i in 0u64..units.len() { let unit = units[i]; writer.bytes.push((unit & 255u16).to_u8()); writer.bytes.push((unit >> 8u16).to_u8()) }
+    }
+    true
+}
+
+priv fn nv_wire_write(mut vm: Vm, mut writer: NvWireWriter, value: Slot, depth: u64) -> bool
+    needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    if depth > 128 { vm_throw_range(mut vm,"Serialization depth exceeded"); return false }
+    if val_is_undef(value) { writer.bytes.push(95u8); return true }
+    if val_is_null(value) { writer.bytes.push(48u8); return true }
+    if value.raw == SLOT_TRUE.raw { writer.bytes.push(84u8); return true }
+    if value.raw == SLOT_FALSE.raw { writer.bytes.push(70u8); return true }
+    if val_is_str(value) { return nv_wire_string(mut vm,mut writer,value) }
+    if val_is_num(value) {
+        let number = val_as_num(value)
+        let integral = !std.f64.is_nan(number) && std.f64.is_finite(number) && number.floor() == number
+        if integral && number >= -2147483648.0 && number <= 2147483647.0 && number.to_bits() != 0x8000_0000_0000_0000u64 {
+            let signed = number.to_i64()
+            let zigzag = if signed < 0 { ((-signed).to_u64() * 2u64) - 1u64 } else { signed.to_u64() * 2u64 }
+            writer.bytes.push(73u8)
+            nv_wire_var(mut writer.bytes,zigzag)
+        } else {
+            writer.bytes.push(78u8)
+            nv_wire_u64(mut writer.bytes,number.to_bits())
+        }
+        return true
+    }
+    if val_is_big(value) {
+        vm_throw_type(mut vm,"BigInt serialization is not supported by this v8 wire subset")
+        return false
+    }
+    if !val_is_obj(value) || ops_is_callable(vm,value) {
+        vm_throw_type(mut vm,"The value cannot be serialized")
+        return false
+    }
+    let oid = val_as_id(value)
+    if writer.refs.lookup(oid) is .Some(reference) {
+        writer.bytes.push(94u8)
+        nv_wire_var(mut writer.bytes,reference.to_u64())
+        return true
+    }
+    writer.refs.insert(oid,writer.refs.len().to_u32())
+    if nv_wire_buffer(mut vm,value) is .Some(bytes) {
+        writer.bytes.push(92u8)
+        writer.bytes.push(10u8)
+        nv_wire_var(mut writer.bytes,bytes.len())
+        for byte in bytes { writer.bytes.push(byte) }
+        return true
+    }
+    if bi_arr_is_array(vm,value) {
+        let length = bi_arr_len(mut vm,value)
+        writer.bytes.push(65u8)
+        nv_wire_var(mut writer.bytes,length)
+        for i in 0u64..length {
+            let item = bi_arr_get(mut vm,value,i)
+            if !nv_wire_write(mut vm,mut writer,if item.raw == SLOT_UNINIT.raw { SLOT_UNDEF } else { item },depth+1) { return false }
+        }
+        let keys = nv_wire_keys(mut vm,value)
+        let extras: Vec<PropKey> = []
+        for key in keys {
+            if str_parse_array_index(vm.strs,key.key) is .Some(index) && index.to_u64() < length { continue }
+            extras.push(key)
+        }
+        for key in extras {
+            if !nv_wire_string(mut vm,mut writer,val_str(key.key)) { return false }
+            let item = ops_get_prop(mut vm,value,key.key,false) ?? SLOT_UNDEF
+            if !nv_wire_write(mut vm,mut writer,item,depth+1) { return false }
+        }
+        writer.bytes.push(36u8)
+        nv_wire_var(mut writer.bytes,extras.len())
+        nv_wire_var(mut writer.bytes,length)
+        return true
+    }
+    writer.bytes.push(111u8)
+    let keys = nv_wire_keys(mut vm,value)
+    for key in keys {
+        if !nv_wire_string(mut vm,mut writer,val_str(key.key)) { return false }
+        let item = ops_get_prop(mut vm,value,key.key,false) ?? SLOT_UNDEF
+        if !nv_wire_write(mut vm,mut writer,item,depth+1) { return false }
+    }
+    writer.bytes.push(123u8)
+    nv_wire_var(mut writer.bytes,keys.len())
+    true
+}
+
+priv fn nv_wire_read_string(mut vm: Vm, mut reader: NvWireReader, tag: u8) -> Slot
+    needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    let .Some(length) = nv_wire_read_var(mut reader) else { return SLOT_UNDEF }
+    if length > vm.limits.max_array_length { vm_throw_range(mut vm,"Serialized string is too large"); return SLOT_UNDEF }
+    let units: Vec<u16> = []
+    if tag == 34u8 {
+        for _ in 0u64..length {
+            let .Some(byte) = nv_wire_take(mut reader) else { return SLOT_UNDEF }
+            units.push(byte.to_u16())
+        }
+    } else {
+        if length % 2 != 0 { reader.failed = true; return SLOT_UNDEF }
+        for _ in 0u64..(length/2u64) {
+            let .Some(lo) = nv_wire_take(mut reader) else { return SLOT_UNDEF }
+            let .Some(hi) = nv_wire_take(mut reader) else { return SLOT_UNDEF }
+            units.push(lo.to_u16() | (hi.to_u16() << 8u16))
+        }
+    }
+    nd_root(mut vm,val_str(str_alloc_utf16(mut vm.strs,move units)))
+}
+
+priv fn nv_wire_read_value(mut vm: Vm, mut reader: NvWireReader, mut refs: Vec<Slot>, depth: u64) -> Slot
+    needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    if depth > 128 { reader.failed = true; return SLOT_UNDEF }
+    let .Some(tag) = nv_wire_take(mut reader) else { return SLOT_UNDEF }
+    while tag == 0 { let .Some(next) = nv_wire_take(mut reader) else { return SLOT_UNDEF }; tag = next }
+    if tag == 95u8 { return SLOT_UNDEF }
+    if tag == 48u8 { return SLOT_NULL }
+    if tag == 84u8 { return SLOT_TRUE }
+    if tag == 70u8 { return SLOT_FALSE }
+    if tag == 34u8 || tag == 99u8 { return nv_wire_read_string(mut vm,mut reader,tag) }
+    if tag == 73u8 {
+        let .Some(encoded) = nv_wire_read_var(mut reader) else { return SLOT_UNDEF }
+        let half = encoded >> 1u64
+        let value = if (encoded & 1u64) != 0u64 { -half.to_i64() - 1i64 } else { half.to_i64() }
+        return val_num(value.to_f64())
+    }
+    if tag == 78u8 {
+        let .Some(bits) = nv_wire_read_u64(mut reader) else { return SLOT_UNDEF }
+        return val_num(std.f64.from_bits(bits))
+    }
+    if tag == 94u8 {
+        let .Some(index) = nv_wire_read_var(mut reader) else { return SLOT_UNDEF }
+        if index >= refs.len() { vm_throw_type(mut vm,"Invalid serialized object reference"); return SLOT_UNDEF }
+        return refs[index]
+    }
+    if tag == 92u8 {
+        let .Some(kind) = nv_wire_take(mut reader) else { return SLOT_UNDEF }
+        if kind != 10 { reader.failed = true; return SLOT_UNDEF }
+        let .Some(length) = nv_wire_read_var(mut reader) else { return SLOT_UNDEF }
+        if length > vm.limits.max_array_length { vm_throw_range(mut vm,"Serialized buffer is too large"); return SLOT_UNDEF }
+        let bytes: Vec<u8> = []
+        for _ in 0u64..length {
+            let .Some(byte) = nv_wire_take(mut reader) else { return SLOT_UNDEF }
+            bytes.push(byte)
+        }
+        let .Some(id) = bi_typed_new_buf(mut vm,move bytes) else { return SLOT_UNDEF }
+        let out = val_obj(id)
+        refs.push(out)
+        return nd_root(mut vm,out)
+    }
+    if tag == 111u8 {
+        let out = nd_obj(mut vm)
+        refs.push(out)
+        loop {
+            let .Some(next) = nv_wire_take(mut reader) else { return SLOT_UNDEF }
+            if next == 0 { continue }
+            if next == 123u8 { break }
+            if next != 34u8 && next != 99u8 { vm_throw_type(mut vm,"Invalid serialized object key"); return SLOT_UNDEF }
+            let key = nv_wire_read_string(mut vm,mut reader,next)
+            let value = nv_wire_read_value(mut vm,mut reader,mut refs,depth+1)
+            if val_is_str(key) { nd_set(mut vm,out,str_get_utf8(vm.strs,val_as_id(key)),value) }
+        }
+        let .Some(_count) = nv_wire_read_var(mut reader) else { return SLOT_UNDEF }
+        return out
+    }
+    if tag == 65u8 {
+        let .Some(length) = nv_wire_read_var(mut reader) else { return SLOT_UNDEF }
+        if length > vm.limits.max_array_length { vm_throw_range(mut vm,"Serialized array is too large"); return SLOT_UNDEF }
+        if length > reader.bytes.len() - reader.at { reader.failed = true; return SLOT_UNDEF }
+        let out = nd_root(mut vm,bi_arr_construct(mut vm,[val_num(length.to_f64())]))
+        refs.push(out)
+        for i in 0u64..length {
+            let value = nv_wire_read_value(mut vm,mut reader,mut refs,depth+1)
+            let _ = bi_arr_put(mut vm,out,i,value)
+        }
+        loop {
+            let .Some(next) = nv_wire_take(mut reader) else { return SLOT_UNDEF }
+            if next == 0 { continue }
+            if next == 36 { break }
+            if next != 34 && next != 99 { reader.failed = true; return SLOT_UNDEF }
+            let key = nv_wire_read_string(mut vm,mut reader,next)
+            let item = nv_wire_read_value(mut vm,mut reader,mut refs,depth+1)
+            if val_is_str(key) { nd_set(mut vm,out,nd_text(mut vm,key),item) }
+        }
+        let .Some(_count) = nv_wire_read_var(mut reader) else { return SLOT_UNDEF }
+        let .Some(repeated) = nv_wire_read_var(mut reader) else { return SLOT_UNDEF }
+        if repeated != length { reader.failed = true }
+        return out
+    }
+    vm_throw_type(mut vm,"Unsupported v8 serialized value")
+    SLOT_UNDEF
+}
+
+priv fn nv_wire_serialize(mut vm: Vm, value: Slot) -> Slot
+    needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    let writer = NvWireWriter { bytes: [255u8,15u8], refs: Map.new<u32,u32>() }
+    if !nv_wire_write(mut vm,mut writer,value,0) { return SLOT_UNDEF }
+    let .Some(id) = bi_typed_new_buf(mut vm,move writer.bytes) else { return SLOT_UNDEF }
+    val_obj(id)
+}
+
+priv fn nv_wire_deserialize(mut vm: Vm, input: Slot) -> Slot
+    needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    let .Some(bytes) = bi_typed_input_bytes(vm,input) else { vm_throw_type(mut vm,"The argument must be a Buffer or Uint8Array"); return SLOT_UNDEF }
+    let reader = NvWireReader { bytes: move bytes, at: 0u64, failed: false }
+    let .Some(header) = nv_wire_take(mut reader) else { vm_throw_type(mut vm,"Invalid v8 serialization header"); return SLOT_UNDEF }
+    if header != 255u8 { vm_throw_type(mut vm,"Invalid v8 serialization header"); return SLOT_UNDEF }
+    let .Some(version) = nv_wire_read_var(mut reader) else { vm_throw_type(mut vm,"Invalid v8 serialization header"); return SLOT_UNDEF }
+    if version == 0u64 || version > 15u64 { vm_throw_type(mut vm,"Unsupported v8 serialization version"); return SLOT_UNDEF }
+    let refs: Vec<Slot> = []
+    let result = nv_wire_read_value(mut vm,mut reader,mut refs,0)
+    if reader.failed { vm_throw_type(mut vm,"Unable to deserialize v8 value"); return SLOT_UNDEF }
+    result
+}
+
+priv fn nv_wire_append(mut vm: Vm, state: Slot, move bytes: Vec<u8>)
+    needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    let .Some(id) = bi_typed_new_buf(mut vm,move bytes) else { return }
+    let old = nd_get(mut vm,state,"_wire")
+    let list = bi_arr_static_of(mut vm,[old,val_obj(id)])
+    let joined = bi_typed_buf_concat(mut vm,[list])
+    nd_hide(mut vm,state,"_wire",joined)
+}
+
+priv fn nv_wire_state(mut vm: Vm, receiver: Slot, input: Slot, deserializer: bool) -> Slot
+    needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    let state = if val_is_obj(receiver) { receiver } else { nd_obj(mut vm) }
+    if deserializer {
+        if !val_is_undef(input) {
+            let .Some(bytes) = bi_typed_input_bytes(vm,input) else { vm_throw_type(mut vm,"The argument must be a Buffer or Uint8Array"); return SLOT_UNDEF }
+            let .Some(id) = bi_typed_new_buf(mut vm,move bytes) else { return SLOT_UNDEF }
+            nd_hide(mut vm,state,"_wire",val_obj(id))
+        } else {
+            let .Some(empty_id) = bi_typed_new_buf(mut vm,[]) else { return SLOT_UNDEF }
+            nd_hide(mut vm,state,"_wire",val_obj(empty_id))
+        }
+        nd_hide(mut vm,state,"_pos",val_num(0.0))
+        nd_hide(mut vm,state,"_version",val_num(0.0))
+    } else {
+        let .Some(empty_id) = bi_typed_new_buf(mut vm,[]) else { return SLOT_UNDEF }
+        nd_hide(mut vm,state,"_wire",val_obj(empty_id))
+    }
+    state
+}
+
+priv fn nv_wire_class(mut vm: Vm, api: Slot, name: str, op: u64, length: u8, base: Slot) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    let ctor = nd_ctor(mut vm,name,op,length)
+    let proto = nd_obj(mut vm)
+    if val_is_obj(base) {
+        let parent = nd_get(mut vm,base,"prototype")
+        if val_is_obj(parent) {
+            vm.heap.objs[val_as_id(proto).to_u64()].proto = val_as_id(parent).to_i32()
+            vm.heap.objs[val_as_id(ctor).to_u64()].proto = val_as_id(base).to_i32()
+        }
+    }
+    nd_hide(mut vm,ctor,"prototype",proto)
+    nd_hide(mut vm,proto,"constructor",ctor)
+    nd_set(mut vm,api,name,ctor)
+    proto
+}
+
+priv fn nvwire_install(mut vm: Vm, api: Slot) needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    nd_method(mut vm,api,"serialize",9700u64,1u8)
+    nd_method(mut vm,api,"deserialize",9701u64,1u8)
+    let serializer = nv_wire_class(mut vm,api,"Serializer",9702u64,0u8,SLOT_UNDEF)
+    for item in [("writeHeader",9710u64,0u8),("writeValue",9711u64,1u8),("releaseBuffer",9712u64,0u8),("transferArrayBuffer",9713u64,2u8),("writeUint32",9714u64,1u8),("writeUint64",9715u64,1u8),("writeDouble",9716u64,1u8),("writeRawBytes",9717u64,1u8)] { nd_hide(mut vm,serializer,item.0,nd_func(mut vm,item.0,item.1,item.2)) }
+    let deserializer = nv_wire_class(mut vm,api,"Deserializer",9703u64,1u8,SLOT_UNDEF)
+    for item in [("readHeader",9720u64,0u8),("readValue",9721u64,0u8),("transferArrayBuffer",9722u64,2u8),("getWireFormatVersion",9723u64,0u8),("readUint32",9724u64,0u8),("readUint64",9725u64,0u8),("readDouble",9726u64,0u8)] { nd_hide(mut vm,deserializer,item.0,nd_func(mut vm,item.0,item.1,item.2)) }
+    let _ = nv_wire_class(mut vm,api,"DefaultSerializer",9704u64,0u8,nd_get(mut vm,api,"Serializer"))
+    let _ = nv_wire_class(mut vm,api,"DefaultDeserializer",9705u64,1u8,nd_get(mut vm,api,"Deserializer"))
+}
+
+priv fn nvwire_call(mut vm: Vm, op: u64, receiver: Slot, args: Vec<Slot>, ctor: bool) -> Slot
+    needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    let a = bi_core_arg(args,0u64)
+    if op == 9700u64 { return nv_wire_serialize(mut vm,a) }
+    if op == 9701u64 { return nv_wire_deserialize(mut vm,a) }
+    if op >= 9702 && op <= 9705 {
+        if !ctor { vm_throw_type(mut vm,"Expected new"); return SLOT_UNDEF }
+        let names = ["Serializer","Deserializer","DefaultSerializer","DefaultDeserializer"]
+        let cls = nd_get(mut vm,nd_load(mut vm,"v8"),names[op-9702u64])
+        let state = nd_root(mut vm,vm_new_instance(mut vm,cls))
+        return nv_wire_state(mut vm,state,a,op == 9703 || op == 9705)
+    }
+    if op == 9710u64 {
+        let .Some(header_id) = bi_typed_new_buf(mut vm,[255u8,15u8]) else { return SLOT_UNDEF }
+        nd_hide(mut vm,receiver,"_wire",val_obj(header_id))
+        return SLOT_UNDEF
+    }
+    if op == 9711u64 {
+        let .Some(existing) = bi_typed_input_bytes(vm,nd_get(mut vm,receiver,"_wire")) else { return SLOT_UNDEF }
+        let old_length = existing.len()
+        let writer = NvWireWriter { bytes: move existing, refs: Map.new<u32,u32>() }
+        if nv_wire_write(mut vm,mut writer,a,0) {
+            let tail: Vec<u8> = []
+            for i in old_length..writer.bytes.len() { tail.push(writer.bytes[i]) }
+            nv_wire_append(mut vm,receiver,move tail)
+            return SLOT_TRUE
+        }
+        return SLOT_UNDEF
+    }
+    if op == 9712u64 { let out = nd_get(mut vm,receiver,"_wire"); nd_hide(mut vm,receiver,"_wire",ncrypto_buffer(mut vm,[])); return out }
+    if op == 9714 || op == 9715 {
+        let bytes: Vec<u8> = []
+        let hi = (ops_to_number(mut vm,a) ?? 0.0).to_u64() & 0xffffffffu64
+        let number = if op == 9714 { hi } else {
+            let lo = (ops_to_number(mut vm,bi_core_arg(args,1)) ?? 0.0).to_u64() & 0xffffffffu64
+            (hi << 32u64) | lo
+        }
+        nv_wire_var(mut bytes,number)
+        nv_wire_append(mut vm,receiver,move bytes)
+        return SLOT_UNDEF
+    }
+    if op == 9716u64 { let bytes: Vec<u8> = []; nv_wire_u64(mut bytes,(ops_to_number(mut vm,a) ?? 0.0).to_bits()); nv_wire_append(mut vm,receiver,move bytes); return SLOT_UNDEF }
+    if op == 9717u64 { if bi_typed_input_bytes(vm,a) is .Some(bytes) { nv_wire_append(mut vm,receiver,move bytes) }; return SLOT_UNDEF }
+    if op == 9720u64 {
+        let .Some(bytes) = bi_typed_input_bytes(vm,nd_get(mut vm,receiver,"_wire")) else { vm_throw_type(mut vm,"Invalid v8 serialization header"); return SLOT_UNDEF }
+        let reader = NvWireReader { bytes: move bytes, at: 0u64, failed: false }
+        let .Some(header) = nv_wire_take(mut reader) else { vm_throw_type(mut vm,"Invalid v8 serialization header"); return SLOT_UNDEF }
+        let .Some(version) = nv_wire_read_var(mut reader) else { vm_throw_type(mut vm,"Invalid v8 serialization header"); return SLOT_UNDEF }
+        if header != 255u8 { vm_throw_type(mut vm,"Invalid v8 serialization header"); return SLOT_UNDEF }
+        nd_hide(mut vm,receiver,"_pos",val_num(reader.at.to_f64())); nd_hide(mut vm,receiver,"_version",val_num(version.to_f64())); return SLOT_TRUE
+    }
+    if op == 9721u64 {
+        let .Some(bytes) = bi_typed_input_bytes(vm,nd_get(mut vm,receiver,"_wire")) else { return SLOT_UNDEF }
+        let pos = nd_get(mut vm,receiver,"_pos")
+        let reader = NvWireReader { bytes: move bytes, at: if val_is_num(pos) { val_as_num(pos).to_u64() } else { 0u64 }, failed: false }
+        let refs: Vec<Slot> = []
+        let out = nv_wire_read_value(mut vm,mut reader,mut refs,0)
+        if reader.failed { vm_throw_type(mut vm,"Unable to deserialize v8 value"); return SLOT_UNDEF }
+        nd_hide(mut vm,receiver,"_pos",val_num(reader.at.to_f64()))
+        return out
+    }
+    if op == 9713 || op == 9722 { return nl_error(mut vm,"ERR_NOT_SUPPORTED","Transferred buffers are unsupported") }
+    if op == 9723u64 { return nd_get(mut vm,receiver,"_version") }
+    if op == 9724u64 || op == 9725u64 || op == 9726u64 {
+        let .Some(bytes) = bi_typed_input_bytes(vm,nd_get(mut vm,receiver,"_wire")) else { return SLOT_UNDEF }
+        let pos = nd_get(mut vm,receiver,"_pos")
+        let reader = NvWireReader { bytes: move bytes, at: if val_is_num(pos) { val_as_num(pos).to_u64() } else { 0u64 }, failed: false }
+        if op == 9724u64 {
+            let .Some(value) = nv_wire_read_var(mut reader) else { return SLOT_UNDEF }
+            nd_hide(mut vm,receiver,"_pos",val_num(reader.at.to_f64()))
+            return val_num(value.to_f64())
+        }
+        if op == 9725u64 {
+            let .Some(value) = nv_wire_read_var(mut reader) else { return SLOT_UNDEF }
+            nd_hide(mut vm,receiver,"_pos",val_num(reader.at.to_f64()))
+            return nl_list(mut vm,[val_num((value >> 32u64).to_f64()),val_num((value & 0xffffffffu64).to_f64())])
+        }
+        let .Some(value) = nv_wire_read_u64(mut reader) else { return SLOT_UNDEF }
+        nd_hide(mut vm,receiver,"_pos",val_num(reader.at.to_f64()))
+        return val_num(std.f64.from_bits(value))
+    }
+    SLOT_UNDEF
+}

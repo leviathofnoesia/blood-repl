@@ -1,0 +1,81 @@
+namespace ps
+
+// A numeric own data property cannot change during a straight-line loop
+// whose only writes are the numeric accumulator and the induction variable.
+priv fn field_number(vm: Vm, base: u64, ins: Inst) -> Option<f64> {
+    if ins.op != OP_GET_PROP_LOCAL { return .None }
+    let slot = base + (ins.b & 65535u32).to_u64()
+    if slot >= vm.stack.len() || !val_is_obj(vm.stack[slot]) { return .None }
+    let id = val_as_id(vm.stack[slot])
+    if !ops_obj_live(vm, id) || vm.heap.objs[id].kind != KIND_ORDINARY { return .None }
+    let at = obj_find_prop(vm.heap, id, ins.a, false)
+    if at < 0 { return .None }
+    let p = vm.heap.objs[id].props[at.to_u64()]
+    if (p.flags & PROP_ACCESSOR) != 0 || !val_is_num(p.val) { return .None }
+    .Some(val_as_num(p.val))
+}
+
+priv fn field_trace(mut t: Trace, vm: Vm, base: u64, start: u64, end: u64) -> bool {
+    let store = vm.code_flat[end-1u64].op
+    if store != OP_STR_APPEND_LOCAL && store != OP_ADD_LOCAL { return false }
+    if end-start != 2 && end-start != 4 { return false }
+    let .Some(value) = field_number(vm, base, vm.code_flat[start]) else { return false }
+    let term = value
+    if end-start == 4 {
+        let .Some(rhs) = field_number(vm, base, vm.code_flat[start+1u64]) else { return false }
+        let op = vm.code_flat[start+2u64].op
+        if op == OP_ADD { term += rhs }
+        else if op == OP_SUB { term -= rhs }
+        else if op == OP_MUL { term *= rhs }
+        else if op == OP_DIV { term /= rhs }
+        else { return false }
+    }
+    let k = invariant(mut t, term)
+    let _ = operation(mut t, BC_ARITH_ADD, 0u32, k)
+    true
+}
+
+// Only inline a discarded zero-argument call whose complete body updates
+// one captured number. Resolve the cell anew for each loop invocation.
+priv fn counter_loop(mut vm: Vm, base: u64, start: u64, end: u64, index: u32, first: f64, total: u64) -> bool
+    needs { ps.CodeStore, std.sys.Clock } {
+    if end-start != 5 || vm.frames.len() >= VM_MAX_CALL_DEPTH { return false }
+    let load = vm.code_flat[start]
+    let call = vm.code_flat[start+3u64]
+    if load.op != OP_GET_LOCAL || vm.code_flat[start+1u64].op != OP_UNDEF ||
+        vm.code_flat[start+2u64].op != OP_SWAP || call.op != OP_CALL || call.a != 0 ||
+        vm.code_flat[start+4u64].op != OP_POP { return false }
+    let slot = base + load.a.to_u64()
+    if slot >= vm.stack.len() { return false }
+    let cb = vm_prepare_fast_cb(vm, vm.stack[slot], SLOT_UNDEF)
+    if !cb.valid || cb.nparams != 0 || vm.program.protos[cb.proto_id].code.len() != 5 { return false }
+    let off = vm.proto_code_off[cb.proto_id]
+    let read = vm.code_flat[off]
+    let step = vm.code_flat[off+1u64].op
+    let store = vm.code_flat[off+3u64]
+    if (read.op != OP_GET_UPVAL_CHK && read.op != OP_GET_UPVAL) ||
+        (step != OP_INC && step != OP_DEC) || vm.code_flat[off+2u64].op != OP_DUP ||
+        store.op != OP_SET_UPVAL || store.a != read.a || vm.code_flat[off+4u64].op != OP_RETURN { return false }
+    if read.a.to_u64() >= vm.heap.closures[cb.closure_idx].upvals.len() { return false }
+    let cell = vm.heap.closures[cb.closure_idx].upvals[read.a]
+    if cell.to_u64() >= vm.cells.len() || !val_is_num(vm.cells[cell]) { return false }
+    let value = val_as_num(vm.cells[cell])
+    let delta = if step == OP_INC { 1.0f64 } else { -1.0f64 }
+    let done: u64 = 0
+    while done < total {
+        let left = total - done
+        let count = if left > 32768u64 { 32768u32 } else { left.to_u32() }
+        let native = ps.CodeStore.numeric(0x42u64, value, 0.0f64, delta, count)
+        if native is .Some(n) { value = n; vm.jit_iters += count.to_u64() }
+        else {
+            for _ in 0u32..count { value += delta }
+            vm.fused_iters += count.to_u64()
+        }
+        done += count.to_u64()
+        if !vm_check_limits(mut vm, count.to_u64() * 11u64) { return true }
+    }
+    vm.cells[cell] = val_num(value)
+    vm.stack[base + index.to_u64()] = val_num(first + done.to_f64())
+    vm.strs.sole_grow_id = STR_NO_GROW
+    true
+}

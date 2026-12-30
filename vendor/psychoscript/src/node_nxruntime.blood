@@ -1,0 +1,157 @@
+namespace ps
+
+priv fn nx_module(mut vm: Vm, name: str) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    let api = nd_obj(mut vm)
+    if name == "sea" {
+        nd_method(mut vm,api,"isSea",9520,0)
+        for key in ["getAsset","getAssetKeys","getRawAsset","getAssetAsBlob"] { nd_method(mut vm,api,key,9521,1) }
+        return api
+    }
+    if name == "cluster" {
+        let primary = nd_new(mut vm,nd_load(mut vm,"events"),[])
+        nd_set(mut vm,primary,"isPrimary",SLOT_TRUE)
+        nd_set(mut vm,primary,"isMaster",SLOT_TRUE)
+        nd_set(mut vm,primary,"isWorker",SLOT_FALSE)
+        nd_set(mut vm,primary,"SCHED_NONE",val_u32(1))
+        nd_set(mut vm,primary,"SCHED_RR",val_u32(2))
+        nd_set(mut vm,primary,"schedulingPolicy",val_u32(1))
+        nd_set(mut vm,primary,"workers",nd_obj(mut vm))
+        nd_set(mut vm,primary,"settings",nd_obj(mut vm))
+        let setup = nd_closure(mut vm,"setupPrimary",9522,1,primary)
+        nd_set(mut vm,primary,"setupPrimary",setup)
+        nd_set(mut vm,primary,"setupMaster",setup)
+        nd_method(mut vm,primary,"disconnect",9523,1)
+        return primary
+    }
+    if name == "v8" {
+        nvstats_install(mut vm,api)
+        nvwire_install(mut vm,api)
+        nd_method(mut vm,api,"getHeapStatistics",9524,0)
+        nd_method(mut vm,api,"getHeapSpaceStatistics",9525,0)
+        nd_method(mut vm,api,"isStringOneByteRepresentation",9526,1)
+        return api
+    }
+    nd_set(mut vm,api,"console",nd_global(mut vm,"console"))
+    nd_set(mut vm,api,"Session",nd_ctor(mut vm,"Session",if name == "inspector" { 9530u64 } else { 9531u64 },0))
+    if name == "inspector" || name == "inspector/promises" { nip_install(mut vm,api) }
+    nd_method(mut vm,api,"url",9532,0)
+    api
+}
+
+priv fn nx_heap(mut vm: Vm, op: u64) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    let heap = nd_call(mut vm,nd_internal(mut vm,"weak"),SLOT_UNDEF,[val_u32(13)])
+    if vm.has_exception || vm.has_fatal { return SLOT_UNDEF }
+    let info = nd_obj(mut vm)
+    if op == 9517 {
+        let total = nd_obj(mut vm)
+        nd_set(mut vm,total,"jsMemoryEstimate",heap)
+        nd_set(mut vm,total,"jsMemoryRange",nl_list(mut vm,[heap,heap]))
+        nd_set(mut vm,info,"total",total)
+        let pid = prom_new(mut vm)
+        prom_fulfill(mut vm,pid,info)
+        return val_obj(pid)
+    }
+    if op == 9525 {
+        nd_set(mut vm,info,"space_name",nd_str(mut vm,"psychoscript"))
+        nd_set(mut vm,info,"space_used_size",heap)
+        return nl_list(mut vm,[info])
+    }
+    nd_set(mut vm,info,"used_heap_size",heap)
+    if vm.limits.has_max_heap_bytes { nd_set(mut vm,info,"heap_size_limit",val_num(vm.limits.max_heap_bytes.to_f64())) }
+    let external = 0u64
+    for storage in vm.heap.storages { external += storage.data.len() }
+    nd_set(mut vm,info,"external_memory",val_num(external.to_f64()))
+    info
+}
+
+priv fn nx_inspect(mut vm: Vm, session: Slot, method: Slot, params: Slot) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    let name = nd_text(mut vm,method)
+    let response = nd_obj(mut vm)
+    if name == "Runtime.getHeapUsage" {
+        let info = nx_heap(mut vm,9524)
+        nd_set(mut vm,response,"usedSize",nd_get(mut vm,info,"used_heap_size"))
+        nd_set(mut vm,response,"backingStorageSize",nd_get(mut vm,info,"external_memory"))
+        return response
+    }
+    if name != "Runtime.evaluate" {
+        return nip_command(mut vm,session,name,params)
+    }
+    let expression = nd_get(mut vm,params,"expression")
+    let value = nvm_call(mut vm,9008,SLOT_UNDEF,[expression],false)
+    if vm.has_fatal { return SLOT_UNDEF }
+    let remote = nd_obj(mut vm)
+    if vm.has_exception {
+        let err = vm.exception
+        vm.has_exception = false
+        let details = nd_obj(mut vm)
+        nd_set(mut vm,details,"text",nd_str(mut vm,"Uncaught"))
+        nd_set(mut vm,details,"exception",err)
+        nd_set(mut vm,response,"exceptionDetails",details)
+        nd_set(mut vm,remote,"type",nd_str(mut vm,"object"))
+        nd_set(mut vm,remote,"subtype",nd_str(mut vm,"error"))
+        nd_set(mut vm,remote,"description",nd_str(mut vm,nd_text(mut vm,err)))
+    } else {
+        let typ = if val_is_num(value) { "number" } else if val_is_str(value) { "string" } else if val_is_undef(value) { "undefined" } else if value.raw == SLOT_TRUE.raw || value.raw == SLOT_FALSE.raw { "boolean" } else if ops_is_callable(vm,value) { "function" } else { "object" }
+        nd_set(mut vm,remote,"type",nd_str(mut vm,typ))
+        if !val_is_undef(value) { nd_set(mut vm,remote,"value",value) }
+        if val_is_num(value) { nd_set(mut vm,remote,"description",nd_str(mut vm,nd_text(mut vm,value))) }
+    }
+    nd_set(mut vm,response,"result",remote)
+    response
+}
+
+priv fn nx_runtime_call(mut vm: Vm, op: u64, receiver: Slot, args: Vec<Slot>) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    let a = bi_core_arg(args,0)
+    let b = bi_core_arg(args,1)
+    let c = bi_core_arg(args,2)
+    if op == 9517 || op == 9524 || op == 9525 { return nx_heap(mut vm,op) }
+    if op == 9520 { return SLOT_FALSE }
+    if op == 9521 { return nl_error(mut vm,"ERR_NOT_IN_SINGLE_EXECUTABLE_APPLICATION","Operation cannot be invoked when not in a single-executable application") }
+    if op == 9522 {
+        let primary = nd_env(vm)
+        let obj = nd_global(mut vm,"Object")
+        let settings = nd_invoke(mut vm,obj,"assign",[nd_obj(mut vm),nd_get(mut vm,primary,"settings"),a])
+        nd_set(mut vm,primary,"settings",settings)
+        let emit = nd_invoke(mut vm,nd_get(mut vm,primary,"emit"),"bind",[primary,nd_str(mut vm,"setup"),settings])
+        ns_tick(mut vm,emit,[])
+        return SLOT_UNDEF
+    }
+    if op == 9523 {
+        if ops_is_callable(vm,a) { ns_tick(mut vm,a,[]) }
+        return SLOT_UNDEF
+    }
+    if op == 9526 {
+        if !val_is_str(a) { vm_throw_type(mut vm,"Expected a string"); return SLOT_UNDEF }
+        for unit in str_utf8_to_utf16(nd_text(mut vm,a)) { if unit > 255 { return SLOT_FALSE } }
+        return SLOT_TRUE
+    }
+    if op == 9530 || op == 9531 {
+        let session = nd_new(mut vm,nd_load(mut vm,"events"),[])
+        nd_hide(mut vm,session,"_connected",SLOT_FALSE)
+        nip_session_init(mut vm,session)
+        nd_hide(mut vm,session,"connect",nd_func(mut vm,"connect",9533,0))
+        nd_hide(mut vm,session,"disconnect",nd_func(mut vm,"disconnect",9534,0))
+        nd_hide(mut vm,session,"post",nd_func(mut vm,"post",if op == 9530 { 9535u64 } else { 9536u64 },3))
+        return session
+    }
+    if op == 9532 { return SLOT_UNDEF }
+    let connected = nd_get(mut vm,receiver,"_connected").raw == SLOT_TRUE.raw
+    if op == 9533 || op == 9534 {
+        if op == 9533 && connected { return nl_error(mut vm,"ERR_INSPECTOR_ALREADY_CONNECTED","The inspector session is already connected") }
+        nd_hide(mut vm,receiver,"_connected",val_bool(op == 9533))
+        return SLOT_UNDEF
+    }
+    if !connected { return nl_error(mut vm,"ERR_INSPECTOR_NOT_CONNECTED","Session is not connected") }
+    let result = nx_inspect(mut vm,receiver,a,b)
+    if vm.has_fatal { return SLOT_UNDEF }
+    let error = if vm.has_exception { vm.exception } else { SLOT_NULL }
+    vm.has_exception = false
+    if op == 9536 {
+        let pid = prom_new(mut vm)
+        if error.raw == SLOT_NULL.raw { prom_fulfill(mut vm,pid,result) } else { prom_reject(mut vm,pid,error) }
+        return val_obj(pid)
+    }
+    let callback = if ops_is_callable(vm,b) { b } else { c }
+    if ops_is_callable(vm,callback) { let _ = nd_call(mut vm,callback,SLOT_UNDEF,[error,result]) }
+    SLOT_UNDEF
+}

@@ -1,0 +1,197 @@
+namespace ps
+
+// Preserve the public function-or-array shape of _events. Dispatch snapshots
+// all callbacks before the first one can add, remove or replace a listener.
+priv fn nevt_reset(mut vm: Vm, t: Slot) -> Slot {
+    let empty = val_obj(bi_core_new_object(mut vm,-1i32))
+    vm.stack.push(empty)
+    nd_set(mut vm,t,"_events",empty)
+    nd_set(mut vm,t,"_eventsCount",val_num(0.0))
+    empty
+}
+
+priv fn nevt_raw(mut vm: Vm, list: Slot) -> Vec<Slot> {
+    if val_is_undef(list) { return [] }
+    if ops_is_callable(vm,list) { return [list] }
+    let values = nevt_items(vm,list)
+    for v in values { vm.stack.push(v) }
+    values
+}
+
+priv fn nevt_orig(mut vm: Vm, f: Slot) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    let orig = nevt_option(mut vm,f,"listener")
+    if val_is_nullish(orig) { f } else { orig }
+}
+
+priv fn nevt_keys(mut vm: Vm, events: Slot) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    if val_is_nullish(events) { return nevt_array(mut vm,[]) }
+    let reflect = nd_global(mut vm,"Reflect")
+    nd_invoke(mut vm,reflect,"ownKeys",[events])
+}
+
+priv fn nevt_count(mut vm: Vm, t: Slot, change: f64) -> f64 needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    let n = nd_get(mut vm,t,"_eventsCount")
+    let result = (if val_is_num(n) { val_as_num(n) } else { 0.0 }) + change
+    nd_set(mut vm,t,"_eventsCount",val_num(result))
+    result
+}
+
+priv fn nevt_add(mut vm: Vm, t: Slot, name: Slot, f: Slot, front: bool) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    let events = nd_get(mut vm,t,"_events")
+    if val_is_undef(events) {
+        events = nevt_reset(mut vm,t)
+    } else if !val_is_undef(nd_get(mut vm,events,"newListener")) {
+        let key = nd_str(mut vm,"newListener")
+        let orig = nevt_orig(mut vm,f)
+        let _ = nd_invoke(mut vm,t,"emit",[key,name,orig])
+        if vm.has_exception { return SLOT_UNDEF }
+        events = nd_get(mut vm,t,"_events")
+    }
+    let old = nevt_get(mut vm,events,name)
+    if val_is_undef(old) {
+        nevt_set(mut vm,events,name,f)
+        let _ = nevt_count(mut vm,t,1.0)
+        return t
+    }
+    let list = old
+    if ops_is_callable(vm,old) {
+        list = if front { nevt_array(mut vm,[f,old]) } else { nevt_array(mut vm,[old,f]) }
+        nevt_set(mut vm,events,name,list)
+    } else {
+        let _ = nd_invoke(mut vm,list,if front { "unshift" } else { "push" },[f])
+    }
+    let limit = nd_invoke(mut vm,t,"getMaxListeners",[])
+    let size = nd_get(mut vm,list,"length")
+    if val_is_num(limit) && val_as_num(limit) > 0.0 && val_is_num(size) && val_as_num(size) > val_as_num(limit) {
+        let warned = nd_get(mut vm,list,"warned")
+        if !ops_truthy(vm,warned) {
+            nd_set(mut vm,list,"warned",SLOT_TRUE)
+            nevt_warn(mut vm,t,name,size,limit)
+        }
+    }
+    t
+}
+
+priv fn nevt_delete(mut vm: Vm, t: Slot, events: Slot, name: Slot) needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    if nevt_count(mut vm,t,-1.0) == 0.0 {
+        let _ = nevt_reset(mut vm,t)
+    } else if ops_to_prop_key(mut vm,name) is .Some(key) {
+        let _ = ops_del_prop(mut vm,events,key.key,key.is_sym)
+    }
+}
+
+priv fn nevt_remove(mut vm: Vm, t: Slot, events: Slot, name: Slot, f: Slot) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    let list = nevt_get(mut vm,events,name)
+    let raw = nevt_raw(mut vm,list)
+    let i = raw.len()
+    while i > 0 {
+        i -= 1u64
+        let handler = raw[i]
+        let orig = nevt_orig(mut vm,handler)
+        if handler.raw != f.raw && orig.raw != f.raw { continue }
+        if raw.len() == 1 { nevt_delete(mut vm,t,events,name) }
+        else if raw.len() == 2 { nevt_set(mut vm,events,name,raw[1u64-i]) }
+        else { let _ = nd_invoke(mut vm,list,"splice",[val_num(i.to_f64()),val_num(1.0)]) }
+        if !val_is_undef(nd_get(mut vm,events,"removeListener")) {
+            let key = nd_str(mut vm,"removeListener")
+            let _ = nd_invoke(mut vm,t,"emit",[key,name,orig])
+        }
+        break
+    }
+    t
+}
+
+priv fn nevt_remove_all(mut vm: Vm, t: Slot, events: Slot, name: Slot, all: bool) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    if val_is_undef(events) { return t }
+    let notify = !val_is_undef(nd_get(mut vm,events,"removeListener"))
+    if all {
+        if notify {
+            let keys = nevt_keys(mut vm,events)
+            let last = nd_str(mut vm,"removeListener")
+            for key in nevt_items(vm,keys) {
+                if ops_strict_eq(vm,key,last) { continue }
+                let _ = nd_invoke(mut vm,t,"removeAllListeners",[key])
+                if vm.has_exception { return SLOT_UNDEF }
+            }
+            let _ = nd_invoke(mut vm,t,"removeAllListeners",[last])
+        }
+        let _ = nevt_reset(mut vm,t)
+        return t
+    }
+    let list = nevt_get(mut vm,events,name)
+    if val_is_undef(list) { return t }
+    if !notify {
+        nevt_delete(mut vm,t,events,name)
+        return t
+    }
+    let raw = nevt_raw(mut vm,list)
+    let i = raw.len()
+    while i > 0 {
+        i -= 1u64
+        let _ = nd_invoke(mut vm,t,"removeListener",[name,raw[i]])
+        if vm.has_exception { return SLOT_UNDEF }
+    }
+    t
+}
+
+priv fn nevt_listeners(mut vm: Vm, op: u64, t: Slot, args: Vec<Slot>) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    let name = bi_core_arg(args,0u64)
+    let f = bi_core_arg(args,1u64)
+    if op == 1616 {
+        if nd_get(mut vm,t,"fired").raw == SLOT_TRUE.raw { return SLOT_UNDEF }
+        nd_set(mut vm,t,"fired",SLOT_TRUE)
+        let target = nd_get(mut vm,t,"target")
+        let key = nd_get(mut vm,t,"name")
+        let wrapper = nd_get(mut vm,t,"wrapper")
+        let original = nd_get(mut vm,t,"original")
+        let _ = nd_invoke(mut vm,target,"removeListener",[key,wrapper])
+        return nd_call(mut vm,original,target,args)
+    }
+    if op <= 1610 && !ops_is_callable(vm,f) { return nevt_bad(mut vm,"badType","listener","of type function",f) }
+    if op <= 1607 { return nevt_add(mut vm,t,name,f,op == 1607) }
+    if op <= 1609 {
+        let state = nd_obj(mut vm)
+        let wrapper = nevt_bound(mut vm,state,1616u64)
+        nd_set(mut vm,state,"target",t)
+        nd_set(mut vm,state,"name",name)
+        nd_set(mut vm,state,"original",f)
+        nd_set(mut vm,state,"wrapper",wrapper)
+        nd_set(mut vm,wrapper,"listener",f)
+        return nd_invoke(mut vm,t,if op == 1608 { "on" } else { "prependListener" },[name,wrapper])
+    }
+    let events = nd_get(mut vm,t,"_events")
+    if op == 1610 { return nevt_remove(mut vm,t,events,name,f) }
+    if op == 1611 { return nevt_remove_all(mut vm,t,events,name,args.len() == 0) }
+    if op == 1615 {
+        let n = nd_get(mut vm,t,"_eventsCount")
+        if val_is_num(n) && val_as_num(n) > 0.0 { return nevt_keys(mut vm,events) }
+        return nevt_array(mut vm,[])
+    }
+    let list = nevt_get(mut vm,events,name)
+    let listeners = nevt_raw(mut vm,list)
+    if op == 1613 { return nevt_array(mut vm,listeners) }
+    if op == 1614 && val_is_nullish(f) { return val_num(listeners.len().to_f64()) }
+    let out: Vec<Slot> = []
+    for handler in listeners {
+        let orig = nevt_orig(mut vm,handler)
+        if op == 1612 || orig.raw == f.raw || handler.raw == f.raw { out.push(orig) }
+    }
+    if op == 1614 { val_num(out.len().to_f64()) } else { nevt_array(mut vm,out) }
+}
+
+priv fn nevt_get_listeners(mut vm: Vm, t: Slot, key: Slot, count: bool) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    if count && nevt_has(mut vm,t,"listenerCount") { return nd_invoke(mut vm,t,"listenerCount",[key]) }
+    if nevt_has(mut vm,t,"listeners") {
+        let list = nd_invoke(mut vm,t,"listeners",[key])
+        return if count { nd_get(mut vm,list,"length") } else { list }
+    }
+    if !nevt_has(mut vm,t,"addEventListener") { return nevt_bad(mut vm,"badType","emitter","an instance of EventEmitter or EventTarget",t) }
+    let module = nd_load(mut vm,"internal/events")
+    let map = nd_invoke(mut vm,module,"listeners",[t])
+    let list = nd_invoke(mut vm,map,"get",[key])
+    let raw = nevt_items(vm,list)
+    if count { return val_num(raw.len().to_f64()) }
+    let out: Vec<Slot> = []
+    for item in raw { out.push(nd_get(mut vm,item,"fn")) }
+    nevt_array(mut vm,out)
+}

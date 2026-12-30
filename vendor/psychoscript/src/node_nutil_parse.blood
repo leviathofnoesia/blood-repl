@@ -1,0 +1,224 @@
+namespace ps
+
+priv struct NutilOption {
+    name: str
+    short: str
+    string: bool
+    multiple: bool
+    fallback: Slot
+}
+
+priv fn nutil_usage(mut vm: Vm, code: str, message: str) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    let coded = nd_internal(mut vm,"coded")
+    let kind = nd_global(mut vm,"TypeError")
+    let tag = nd_str(mut vm,code)
+    let why = nd_str(mut vm,message)
+    let error = nd_call(mut vm,coded,SLOT_UNDEF,[kind,tag,why])
+    vm_throw(mut vm,error)
+    SLOT_UNDEF
+}
+
+priv fn nutil_opts(mut vm: Vm, options: Slot) -> Vec<NutilOption> needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    let defs: Vec<NutilOption> = []
+    if val_is_nullish(options) { return defs }
+    let object = nd_global(mut vm,"Object")
+    let names = nd_invoke(mut vm,object,"keys",[options])
+    for i in 0u64..nutil_len(vm,names) {
+        let key = nutil_item(vm,names,i)
+        let name = nd_text(mut vm,key)
+        let def = nd_get(mut vm,options,name)
+        let t = nd_get(mut vm,def,"type")
+        let kind = if val_is_str(t) { nd_text(mut vm,t) } else { "" }
+        if kind != "string" && kind != "boolean" {
+            let _ = nutil_bad(mut vm,"badValue","options.${name}.type",t,"must be one of: 'string', 'boolean'")
+            return defs
+        }
+        let flag = nd_get(mut vm,def,"short")
+        if !val_is_undef(flag) && (!val_is_str(flag) || str_len_utf16(vm.strs,val_as_id(flag)) != 1) {
+            let _ = nutil_bad(mut vm,"badValue","options.${name}.short",flag,"must be a single character")
+            return defs
+        }
+        let short = if val_is_undef(flag) { "" } else { nd_text(mut vm,flag) }
+        let many = nd_get(mut vm,def,"multiple")
+        let multiple = ops_truthy(vm,many)
+        let fallback = nd_get(mut vm,def,"default")
+        if !val_is_undef(fallback) {
+            let label = "options.${name}.default\" property"
+            if multiple && !bi_arr_is_array(vm,fallback) {
+                let _ = nutil_bad(mut vm,"badType",label,fallback,"an instance of Array")
+                return defs
+            }
+            let n = if multiple { nutil_len(vm,fallback) } else { 1u64 }
+            for j in 0u64..n {
+                let v = if multiple { nutil_item(vm,fallback,j) } else { fallback }
+                if (kind == "string" && !val_is_str(v)) || (kind == "boolean" && !val_is_bool(v)) {
+                    let _ = nutil_bad(mut vm,"badType",label,v,"of type $kind")
+                    return defs
+                }
+            }
+        }
+        defs.push(NutilOption {name: name.clone(), short: short.clone(), string: kind == "string", multiple: multiple, fallback: fallback})
+    }
+    defs
+}
+
+priv fn nutil_flag(mut vm: Vm, config: Slot, key: str, fallback: bool) -> bool needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    let v = nd_get(mut vm,config,key)
+    if val_is_nullish(v) { fallback } else { ops_truthy(vm,v) }
+}
+
+priv fn nutil_token(mut vm: Vm, tokens: Slot, kind: str, index: u64) -> Slot {
+    let token = nd_obj(mut vm)
+    nutil_put(mut vm,token,"kind",kind)
+    if kind != "option" { nd_set(mut vm,token,"index",val_num(index.to_f64())) }
+    bi_core_array_push(mut vm,val_as_id(tokens),token)
+    token
+}
+
+priv fn nutil_find(defs: Vec<NutilOption>, name: str) -> u64 {
+    for i in 0u64..defs.len() { if defs[i].name == name { return i } }
+    defs.len()
+}
+
+// Each short group consumes one original argv index. A string option takes
+// the rest of its group, or consumes one more argv entry when at the end.
+priv fn nutil_parse_args(mut vm: Vm, config: Slot) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    let cfg = if val_is_undef(config) { nd_obj(mut vm) } else { config }
+    if !nutil_need(mut vm,"object",cfg,"config") { return SLOT_UNDEF }
+    let args = nd_get(mut vm,cfg,"args")
+    if val_is_nullish(args) {
+        let process = nd_load(mut vm,"process")
+        let argv = nd_get(mut vm,process,"argv")
+        args = nd_invoke(mut vm,argv,"slice",[val_num(2.0)])
+    }
+    if !bi_arr_is_array(vm,args) { return nutil_bad(mut vm,"badType","args",args,"an instance of Array") }
+    let options = nd_get(mut vm,cfg,"options")
+    let strict = nutil_flag(mut vm,cfg,"strict",true)
+    let allow = nutil_flag(mut vm,cfg,"allowPositionals",!strict)
+    let negative = nutil_flag(mut vm,cfg,"allowNegative",false)
+    let defs = nutil_opts(mut vm,options)
+    if vm.has_exception || vm.has_fatal { return SLOT_UNDEF }
+    let argv: Vec<str> = []
+    for j in 0u64..nutil_len(vm,args) {
+        let value = nutil_item(vm,args,j)
+        argv.push(nd_text(mut vm,value))
+    }
+    let tokens = nutil_list(mut vm,[])
+    let positional = nutil_list(mut vm,[])
+    let oid = bi_core_new_object(mut vm,-1i32)
+    let values = nd_root(mut vm,val_obj(oid))
+    let done = false
+    let at = 0u64
+    let mark = vm.stack.len()
+    while at < argv.len() {
+        vm.stack.truncate(mark)
+        if !vm_budget_point(mut vm,at) { return SLOT_UNDEF }
+        let index = at
+        let arg = argv[at].clone()
+        at += 1u64
+        if !done && arg == "--" {
+            done = true
+            let _ = nutil_token(mut vm,tokens,"option-terminator",index)
+            continue
+        }
+        if done || !arg.starts_with("-") || arg == "-" {
+            if !allow { return nutil_usage(mut vm,"ERR_PARSE_ARGS_UNEXPECTED_POSITIONAL","Unexpected argument '$arg'. This command does not take positional arguments") }
+            let token = nutil_token(mut vm,tokens,"positional",index)
+            let v = nd_str(mut vm,arg)
+            nd_set(mut vm,token,"value",v)
+            bi_core_array_push(mut vm,val_as_id(positional),v)
+            continue
+        }
+        let long = arg.starts_with("--")
+        let parts = str_utf8_to_utf16(arg)
+        let j = 1u64
+        while j < parts.len() {
+            if !vm_budget_point(mut vm,j) { return SLOT_UNDEF }
+            let raw = ""
+            let name = ""
+            let value = SLOT_UNDEF
+            let inline_val = SLOT_UNDEF
+            if long {
+                let end = std.bytes.find(arg,2u64,arg.len(),"=")
+                if end == 2 { end = arg.len() }
+                raw = arg[0u64..end].clone()
+                name = arg[2u64..end].clone()
+                if end < arg.len() {
+                    value = nd_str(mut vm,arg[end+1u64..].clone())
+                    inline_val = SLOT_TRUE
+                }
+                j = parts.len()
+            } else {
+                let flag = str_utf16_to_utf8_lossy([parts[j]])
+                j += 1u64
+                raw = "-$flag"
+                name = flag.clone()
+                for def in defs { if def.short == flag { name = def.name.clone(); break } }
+            }
+            let idx = nutil_find(defs,name)
+            let negated = false
+            if idx == defs.len() && negative && name.starts_with("no-") {
+                let base = nutil_find(defs,name[3u64..])
+                if base < defs.len() && !defs[base].string {
+                    idx = base
+                    name = defs[base].name.clone()
+                    negated = true
+                }
+            }
+            if idx < defs.len() && defs[idx].string && val_is_undef(value) {
+                if j < parts.len() {
+                    let units: Vec<u16> = []
+                    for k in j..parts.len() { units.push(parts[k]) }
+                    let rest = str_utf16_to_utf8_lossy(units)
+                    value = nd_str(mut vm,rest)
+                    inline_val = SLOT_TRUE
+                    j = parts.len()
+                } else if at < argv.len() && argv[at] != "--" {
+                    value = nd_str(mut vm,argv[at])
+                    inline_val = SLOT_FALSE
+                    at += 1u64
+                }
+            }
+            if strict {
+                if idx == defs.len() {
+                    let hint = if allow { ". To specify a positional argument starting with a '-', place it at the end of the command after '--', as in '-- \"$raw\"'" } else { "" }
+                    return nutil_usage(mut vm,"ERR_PARSE_ARGS_UNKNOWN_OPTION","Unknown option '$raw'$hint")
+                }
+                let short = defs[idx].short.clone()
+                let prefix = if short == "" { "" } else { "-$short, " }
+                let code = "ERR_PARSE_ARGS_INVALID_OPTION_VALUE"
+                if defs[idx].string && !val_is_str(value) { return nutil_usage(mut vm,code,"Option '$prefix--$name <value>' argument missing") }
+                if !defs[idx].string && !val_is_undef(value) { return nutil_usage(mut vm,code,"Option '$prefix--$name' does not take an argument") }
+                if val_is_bool(inline_val) && !val_as_bool(inline_val) && argv[at-1u64].starts_with("-") && argv[at-1u64].len() > 1 {
+                    return nutil_usage(mut vm,code,"Option '$raw' argument is ambiguous.\nDid you forget to specify the option argument for '$raw'?\nTo specify an option argument starting with a dash use '--$name=-XYZ'.")
+                }
+            }
+            let token = nutil_token(mut vm,tokens,"option",index)
+            nutil_put(mut vm,token,"name",name)
+            nutil_put(mut vm,token,"rawName",raw)
+            nd_set(mut vm,token,"index",val_num(index.to_f64()))
+            nd_set(mut vm,token,"value",value)
+            nd_set(mut vm,token,"inlineValue",inline_val)
+            if name == "__proto__" { continue }
+            let v = if val_is_undef(value) { val_bool(!negated) } else { value }
+            if idx < defs.len() && defs[idx].multiple {
+                let list = nd_get(mut vm,values,name)
+                if val_is_undef(list) {
+                    list = nutil_list(mut vm,[])
+                    nd_set(mut vm,values,name,list)
+                }
+                bi_core_array_push(mut vm,val_as_id(list),v)
+            } else { nd_set(mut vm,values,name,v) }
+        }
+    }
+    for def in defs {
+        if !val_is_undef(def.fallback) && val_is_undef(nd_get(mut vm,values,def.name)) {
+            nd_set(mut vm,values,def.name,def.fallback)
+        }
+    }
+    let result = nd_obj(mut vm)
+    nd_set(mut vm,result,"values",values)
+    nd_set(mut vm,result,"positionals",positional)
+    if nutil_flag(mut vm,cfg,"tokens",false) { nd_set(mut vm,result,"tokens",tokens) }
+    result
+}

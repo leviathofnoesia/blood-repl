@@ -1,0 +1,171 @@
+namespace ps
+
+priv fn nblob_storage(mut vm: Vm, proto: Slot, stores: Slot) -> Slot
+    needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    let id = bi_core_new_object(mut vm,val_as_id(proto).to_i32())
+    let target = nd_root(mut vm,val_obj(id))
+    let map_ctor = nd_global(mut vm,"Map")
+    let map = nd_new(mut vm,map_ctor,[])
+    let _ = nd_invoke(mut vm,stores,"set",[target,map])
+    let handler = nd_obj(mut vm)
+    let op = 3770u64
+    for name in ["get","set","has","deleteProperty","ownKeys","getOwnPropertyDescriptor"] {
+        let length = if op == 3771 { 3u8 } else if op == 3774 { 0u8 } else { 2u8 }
+        let method = nd_closure(mut vm,name,op,length,map)
+        nd_set(mut vm,handler,name,method)
+        op += 1u64
+    }
+    let proxy_ctor = nd_global(mut vm,"Proxy")
+    let proxy = nd_new(mut vm,proxy_ctor,[target,handler])
+    let _ = nd_invoke(mut vm,stores,"set",[proxy,map])
+    proxy
+}
+
+priv fn nblob_navigator(mut vm: Vm) -> Slot
+    needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    let exports = nd_obj(mut vm)
+    let navigator = nblob_class(mut vm,exports,"Navigator",3750u64,0u8)
+    let op = 3751u64
+    for field in ["hardwareConcurrency","language","languages","platform","userAgent","locks"] {
+        nblob_getter(mut vm,navigator,field,op)
+        op += 1u64
+    }
+    let id = bi_core_new_object(mut vm,val_as_id(navigator).to_i32())
+    nd_set(mut vm,exports,"navigator",val_obj(id))
+    let storage = nblob_class(mut vm,exports,"Storage",3757u64,0u8)
+    let weak = nd_global(mut vm,"WeakMap")
+    let stores = nd_new(mut vm,weak,[])
+    let getter = nd_closure(mut vm,"get length",3760u64,0u8,stores)
+    let key = str_intern(mut vm.strs,"length")
+    vm_define_accessor(mut vm,storage,key,false,getter,false)
+    op = 3761u64
+    for field in ["key","getItem","setItem","removeItem","clear"] {
+        let length = if op == 3763 { 2u8 } else if op == 3765 { 0u8 } else { 1u8 }
+        let method = nd_closure(mut vm,field,op,length,stores)
+        nd_hide(mut vm,storage,field,method)
+        op += 1u64
+    }
+    for field in ["localStorage","sessionStorage"] {
+        let store = nblob_storage(mut vm,storage,stores)
+        nd_set(mut vm,exports,field,store)
+    }
+    exports
+}
+
+priv fn nblob_storage_keys(mut vm: Vm, map: Slot) -> Slot
+    needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    let keys = nd_invoke(mut vm,map,"keys",[])
+    let array = nd_global(mut vm,"Array")
+    nd_invoke(mut vm,array,"from",[keys])
+}
+
+priv fn nblob_storage_write(mut vm: Vm, map: Slot, key: Slot, value: Slot) -> Slot
+    needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    let k = nd_text(mut vm,key)
+    let v = nd_text(mut vm,value)
+    let ks = val_str(str_alloc(mut vm.strs,k))
+    let vs = val_str(str_alloc(mut vm.strs,v))
+    let _ = nd_invoke(mut vm,map,"set",[ks,vs])
+    SLOT_UNDEF
+}
+
+priv fn nblob_storage_trap(mut vm: Vm, op: u64, args: Vec<Slot>) -> Slot
+    needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    let map = nd_env(vm)
+    let target = bi_core_arg(args,0u64)
+    let key = bi_core_arg(args,1u64)
+    if op == 3770 {
+        let reflect = nd_global(mut vm,"Reflect")
+        let value = nd_invoke(mut vm,reflect,"get",[target,key])
+        if ops_is_callable(vm,value) { return nd_invoke(mut vm,value,"bind",[target]) }
+        if !val_is_undef(value) || !val_is_str(key) { return value }
+        return nd_invoke(mut vm,map,"get",[key])
+    }
+    if op == 3771 {
+        let _ = nblob_storage_write(mut vm,map,key,bi_core_arg(args,2u64))
+        return SLOT_TRUE
+    }
+    if op == 3772 {
+        let reflect = nd_global(mut vm,"Reflect")
+        let exists = nd_invoke(mut vm,reflect,"has",[target,key])
+        if ops_truthy(vm,exists) { return SLOT_TRUE }
+        return nd_invoke(mut vm,map,"has",[key])
+    }
+    if op == 3773 {
+        let _ = nd_invoke(mut vm,map,"delete",[key])
+        return SLOT_TRUE
+    }
+    if op == 3774 { return nblob_storage_keys(mut vm,map) }
+    let value = nd_invoke(mut vm,map,"get",[key])
+    if val_is_undef(value) { return SLOT_UNDEF }
+    let desc = nd_obj(mut vm)
+    nd_set(mut vm,desc,"value",value)
+    nd_set(mut vm,desc,"enumerable",SLOT_TRUE)
+    nd_set(mut vm,desc,"configurable",SLOT_TRUE)
+    nd_set(mut vm,desc,"writable",SLOT_TRUE)
+    desc
+}
+
+priv fn nblob_storage_call(mut vm: Vm, op: u64, receiver: Slot, args: Vec<Slot>) -> Slot
+    needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    let stores = nd_env(vm)
+    let map = nd_invoke(mut vm,stores,"get",[receiver])
+    if !val_is_obj(map) {
+        if !vm.has_exception { vm_throw_type(mut vm,"Illegal invocation") }
+        return SLOT_UNDEF
+    }
+    let first = bi_core_arg(args,0u64)
+    if op == 3760 { return nd_get(mut vm,map,"size") }
+    if op == 3761 {
+        let keys = nblob_storage_keys(mut vm,map)
+        let reflect = nd_global(mut vm,"Reflect")
+        let item = nd_invoke(mut vm,reflect,"get",[keys,first])
+        return if val_is_nullish(item) { SLOT_NULL } else { item }
+    }
+    if op == 3763 { return nblob_storage_write(mut vm,map,first,bi_core_arg(args,1u64)) }
+    if op == 3765 { return nd_invoke(mut vm,map,"clear",[]) }
+    let text = nd_text(mut vm,first)
+    let key = val_str(str_alloc(mut vm.strs,text))
+    if op == 3764 {
+        let _ = nd_invoke(mut vm,map,"delete",[key])
+        return SLOT_UNDEF
+    }
+    let value = nd_invoke(mut vm,map,"get",[key])
+    if val_is_nullish(value) { SLOT_NULL } else { value }
+}
+
+priv fn nblob_nav_call(mut vm: Vm, op: u64, receiver: Slot, args: Vec<Slot>, ctor: bool) -> Slot
+    needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    if op >= 3770 { return nblob_storage_trap(mut vm,op,args) }
+    if op >= 3760 { return nblob_storage_call(mut vm,op,receiver,args) }
+    if op == 3750 || op == 3757 {
+        if !ctor { vm_throw_type(mut vm,"Class constructor requires 'new'"); return SLOT_UNDEF }
+        let exports = nd_load(mut vm,"internal/navigator")
+        let class_name = if op == 3750 { "Navigator" } else { "Storage" }
+        let class_fn = nd_get(mut vm,exports,class_name)
+        return vm_new_instance(mut vm,class_fn)
+    }
+    if op == 3751 {
+        let os = nd_load(mut vm,"os")
+        return nd_invoke(mut vm,os,"availableParallelism",[])
+    }
+    if op == 3752 {
+        let intl = nd_global(mut vm,"Intl")
+        let date_time = nd_get(mut vm,intl,"DateTimeFormat")
+        let fmt = nd_new(mut vm,date_time,[])
+        let options = nd_invoke(mut vm,fmt,"resolvedOptions",[])
+        return nd_get(mut vm,options,"locale")
+    }
+    if op == 3753 {
+        let lang = nd_get(mut vm,receiver,"language")
+        let arr = bi_core_new_array(mut vm)
+        bi_core_array_push(mut vm,arr,lang)
+        vm.stack.push(val_obj(arr))
+        let object = nd_global(mut vm,"Object")
+        return nd_invoke(mut vm,object,"freeze",[val_obj(arr)])
+    }
+    if op == 3754 { return nd_str(mut vm,"win32") }
+    if op == 3755 { return nd_str(mut vm,"Node.js/26") }
+    let workers = nd_load(mut vm,"worker_threads")
+    nd_get(mut vm,workers,"locks")
+}

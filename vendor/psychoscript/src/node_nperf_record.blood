@@ -1,0 +1,159 @@
+namespace ps
+
+priv fn nperf_integer(mut vm: Vm, v: Slot, name: str, low: f64, high: f64, big: bool) -> f64 needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    if big && val_is_big(v) { return big_to_f64(vm.heap.bigints[val_as_id(v).to_u64()]) }
+    let need = nd_internal(mut vm,"need")
+    let key = nd_str(mut vm,name)
+    let _ = nd_invoke(mut vm,need,"int",[v,key,val_num(low),val_num(high)])
+    if val_is_num(v) { val_as_num(v) } else { 0.0 }
+}
+
+priv fn nperf_option(mut vm: Vm, o: Slot, key: str, fallback: f64) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    let value = nd_get(mut vm,o,key)
+    if val_is_undef(value) { val_num(fallback) } else { value }
+}
+
+priv fn nperf_create(mut vm: Vm, op: u64, arg: Slot) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    let options = if val_is_undef(arg) || op == 4653 { nd_obj(mut vm) } else { arg }
+    let kind = if op == 4651 { "IntervalHistogram" } else { "RecordableHistogram" }
+    let hist = nh_instance(mut vm,kind)
+    let h = nd_obj(mut vm)
+    nd_hide(mut vm,hist,"_h",h)
+    nperf_reset(mut vm,h)
+    let max = 9007199254740991.0
+    let low = 1.0
+    let high = max
+    let precision = 3.0
+    if op == 4651 {
+        let need = nd_internal(mut vm,"need")
+        let key = nd_str(mut vm,"options")
+        let _ = nd_invoke(mut vm,need,"object",[options,key])
+        let step = nperf_option(mut vm,options,"resolution",10.0)
+        let _ = nperf_integer(mut vm,step,"options.resolution",1.0,max,false)
+        nd_set(mut vm,h,"step",step)
+    } else {
+        let min_arg = nperf_option(mut vm,options,"lowest",1.0)
+        let max_arg = nperf_option(mut vm,options,"highest",max)
+        let figures = nperf_option(mut vm,options,"figures",3.0)
+        low = nperf_integer(mut vm,min_arg,"options.lowest",1.0,max,true)
+        high = nperf_integer(mut vm,max_arg,"options.highest",2.0*low,max,true)
+        precision = nperf_integer(mut vm,figures,"options.figures",1.0,5.0,false)
+    }
+    if vm.has_exception { return SLOT_UNDEF }
+    nd_set(mut vm,h,"low",val_num(low))
+    nd_set(mut vm,h,"high",val_num(high))
+    nd_set(mut vm,h,"figures",val_num(precision))
+    if op == 4652 {
+        let window = nperf_option(mut vm,options,"windowMs",60000.0)
+        nd_set(mut vm,h,"window",window)
+        let items = nperf_array(mut vm)
+        nd_set(mut vm,h,"items",items)
+    }
+    if op == 4653 {
+        let buckets = nd_get(mut vm,arg,"buckets")
+        if !val_is_nullish(buckets) {
+            let object = nd_global(mut vm,"Object")
+            let keys = nd_invoke(mut vm,object,"keys",[buckets])
+            let list = bi_core_array_like(mut vm,keys) ?? []
+            for key in list {
+                let text = nd_text(mut vm,key)
+                let n = nperf_num(mut vm,buckets,text)
+                nperf_put(mut vm,h,val_str_to_f64(text),n)
+            }
+        }
+    }
+    hist
+}
+
+priv fn nperf_slide(mut vm: Vm, h: Slot, items: Slot, value: f64) needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    let stamp = nperf_clock(mut vm)
+    let cutoff = stamp-nperf_num(mut vm,h,"window")
+    let id = val_as_id(items)
+    let n = bi_core_array_len(vm,id)
+    let skip = 0u64
+    while skip+1u64 < n && val_as_num(bi_core_array_get(vm,id,skip)) < cutoff { skip += 2u64 }
+    if skip > 0 {
+        let fresh = nperf_array(mut vm)
+        nperf_reset(mut vm,h)
+        while skip+1u64 < n {
+            let time = bi_core_array_get(vm,id,skip)
+            let v = bi_core_array_get(vm,id,skip+1u64)
+            bi_core_array_push(mut vm,val_as_id(fresh),time)
+            bi_core_array_push(mut vm,val_as_id(fresh),v)
+            nperf_put(mut vm,h,val_as_num(v),1.0)
+            skip += 2u64
+        }
+        nd_set(mut vm,h,"items",fresh)
+        id = val_as_id(fresh)
+    }
+    bi_core_array_push(mut vm,id,val_num(stamp))
+    bi_core_array_push(mut vm,id,val_num(value))
+    nperf_put(mut vm,h,value,1.0)
+}
+
+priv fn nperf_is_recordable(mut vm: Vm, hist: Slot) -> bool needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    if !val_is_obj(hist) { return false }
+    let proto = nh_lookup(mut vm,"RecordableHistogram")
+    vm.heap.objs[val_as_id(hist).to_u64()].proto == val_as_id(proto).to_i32()
+}
+
+priv fn nperf_change(mut vm: Vm, op: u64, hist: Slot, h: Slot, a: Slot) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    if op == 4630 {
+        let v = nperf_integer(mut vm,a,"val",1.0,9007199254740991.0,true)
+        if vm.has_exception { return SLOT_UNDEF }
+        let items = nd_get(mut vm,h,"items")
+        if bi_arr_is_array(vm,items) { nperf_slide(mut vm,h,items,v) }
+        else { nperf_put(mut vm,h,v,1.0) }
+        return SLOT_UNDEF
+    }
+    if op == 4632 {
+        if !nperf_is_recordable(mut vm,a) {
+            return nh_error(mut vm,"TypeError","ERR_INVALID_ARG_TYPE","other must be an instance of RecordableHistogram")
+        }
+        let other = nd_get(mut vm,a,"_h")
+        let entries = nperf_values(mut vm,other)
+        let map = nd_get(mut vm,h,"map")
+        for pair in entries {
+            let old = nh_find(mut vm,map,val_num(pair.0),BI_MP_GET)
+            let n = if val_is_num(old) { val_as_num(old) } else { 0.0 }
+            nh_put(mut vm,map,val_num(pair.0),val_num(n+pair.1))
+        }
+        for key in ["count","exceeds"] {
+            let total = nperf_num(mut vm,h,key)+nperf_num(mut vm,other,key)
+            nd_set(mut vm,h,key,val_num(total))
+        }
+        let prior = nd_get(mut vm,h,"smallest")
+        let low = nd_get(mut vm,other,"smallest")
+        if val_is_num(low) && (!val_is_num(prior) || val_as_num(prior) > val_as_num(low)) { nd_set(mut vm,h,"smallest",low) }
+        return SLOT_UNDEF
+    }
+    let timer = nd_get(mut vm,h,"timer")
+    if op == 4640 {
+        if ops_truthy(vm,timer) { return SLOT_FALSE }
+        let step = nd_get(mut vm,h,"step")
+        let start = nperf_clock(mut vm)
+        nd_set(mut vm,h,"last",val_num(start))
+        let schedule = nd_global(mut vm,"setInterval")
+        let tick = nd_closure(mut vm,"",4643,0,hist)
+        let task = nd_call(mut vm,schedule,SLOT_UNDEF,[tick,step])
+        let _ = nd_invoke(mut vm,task,"unref",[])
+        nd_set(mut vm,h,"timer",task)
+        return SLOT_TRUE
+    }
+    if op == 4641 || op == 4642 {
+        if ops_truthy(vm,timer) {
+            let clear = nd_global(mut vm,"clearInterval")
+            let _ = nd_call(mut vm,clear,SLOT_UNDEF,[timer])
+            nd_set(mut vm,h,"timer",SLOT_UNDEF)
+        }
+        return if op == 4642 { SLOT_UNDEF } else { val_bool(ops_truthy(vm,timer)) }
+    }
+    let now = nperf_clock(mut vm)
+    let prior = nd_get(mut vm,h,"last")
+    nd_set(mut vm,h,"last",val_num(now))
+    if val_is_num(prior) {
+        let delta = ((now-val_as_num(prior))*1000000.0+0.5).floor()
+        if delta > 0.0 || op == 4643 { nperf_put(mut vm,h,if delta < 1.0 { 1.0 } else { delta },1.0) }
+    }
+    SLOT_UNDEF
+}

@@ -1,0 +1,234 @@
+namespace ps
+
+priv fn nh_async_module(mut vm: Vm) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    let out = nd_obj(mut vm)
+    let storage = nh_class(mut vm,out,"AsyncLocalStorage",1900,[
+        ("enterWith",1901,1),("run",1902,2),("exit",1903,1),("disable",1904,0),
+        ("getStore",1905,0),("withScope",1906,1)
+    ])
+    nd_method(mut vm,storage,"bind",1907,1)
+    nd_method(mut vm,storage,"snapshot",1908,0)
+    let hooks = nh_map(mut vm)
+    nh_reg(mut vm,"hooks",hooks)
+    let _ = nh_class(mut vm,SLOT_UNDEF,"AsyncHook",1912,[("enable",1913,0),("disable",1914,0)])
+    let resource = nh_class(mut vm,out,"AsyncResource",1920,[
+        ("runInAsyncScope",1921,2),("emitDestroy",1922,0),("asyncId",1923,0),
+        ("triggerAsyncId",1924,0),("bind",1925,2)
+    ])
+    nd_method(mut vm,resource,"bind",1926,3)
+    nd_method(mut vm,out,"createHook",1912,1)
+    nd_method(mut vm,out,"executionAsyncId",1930,0)
+    nd_method(mut vm,out,"triggerAsyncId",1931,0)
+    nd_method(mut vm,out,"executionAsyncResource",1932,0)
+    let executing = nd_obj(mut vm)
+    nh_reg(mut vm,"executing",executing)
+    nh_reg(mut vm,"serial",val_num(1.0))
+    nh_reg(mut vm,"current",val_num(1.0))
+    nh_reg(mut vm,"trigger",val_num(0.0))
+    let providers = nd_obj(mut vm)
+    let i = 0u64
+    for key in ["NONE","DIRHANDLE","DNSCHANNEL","FILEHANDLE","FSEVENTWRAP","FSREQCALLBACK","GETADDRINFOREQWRAP",
+        "HTTPINCOMINGMESSAGE","HTTPCLIENTREQUEST","PIPEWRAP","PROCESSWRAP","PROMISE","SHUTDOWNWRAP","TCPWRAP",
+        "TCPCONNECTWRAP","TTYWRAP","UDPWRAP","WORKER","WRITEWRAP","ZLIB","Timeout","Immediate","TickObject"] {
+        nd_set(mut vm,providers,key,val_num(i.to_f64()))
+        i += 1u64
+    }
+    let object = nd_global(mut vm,"Object")
+    let _ = nd_invoke(mut vm,object,"freeze",[providers])
+    nd_set(mut vm,out,"asyncWrapProviders",providers)
+    out
+}
+
+// Frames are persistent maps. Scheduled work retains its own frame even if
+// the caller replaces or disables a store before that work runs.
+priv fn nh_enter(mut vm: Vm, store: Slot, value: Slot, remove: bool) {
+    let old = vm.async_ctx
+    let fresh = nh_map(mut vm)
+    for pair in nh_pairs(mut vm,old) {
+        if pair.0.raw != store.raw { nh_put(mut vm,fresh,pair.0,pair.1) }
+    }
+    if !remove {
+        nd_hide(mut vm,store,"_on",SLOT_TRUE)
+        nh_put(mut vm,fresh,store,value)
+    }
+    vm.async_ctx = fresh
+}
+
+priv fn nh_storage(mut vm: Vm, op: u64, owner: Slot, args: Vec<Slot>, ctor: bool) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    let a = bi_core_arg(args,0)
+    let b = bi_core_arg(args,1)
+    let old = vm.async_ctx
+    vm.stack.push(old)
+    if op == 1900 {
+        if !ctor { vm_throw_type(mut vm,"AsyncLocalStorage requires new"); return SLOT_UNDEF }
+        let obj = nh_instance(mut vm,"AsyncLocalStorage")
+        let def = if val_is_undef(a) { SLOT_UNDEF } else { nd_get(mut vm,a,"defaultValue") }
+        let label = if val_is_undef(a) { SLOT_UNDEF } else { nd_get(mut vm,a,"name") }
+        let text = if val_is_undef(label) { "" } else { nd_text(mut vm,label) }
+        let name = nd_str(mut vm,text)
+        nd_hide(mut vm,obj,"_default",def)
+        nd_hide(mut vm,obj,"_on",SLOT_TRUE)
+        bi_core_def(mut vm,val_as_id(obj),"name",name,0u8)
+        return obj
+    }
+    if op >= 1907 && op <= 1908 {
+        if op == 1907 && !nh_check(mut vm,a,"fn") { return SLOT_UNDEF }
+        let env = nd_obj(mut vm)
+        nd_set(mut vm,env,"frame",old)
+        nd_set(mut vm,env,"fn",a)
+        return nd_closure(mut vm,"",op+2u64,if op == 1907 { 0u8 } else { 1u8 },env)
+    }
+    if op >= 1909 {
+        let env = nd_env(vm)
+        vm.async_ctx = nd_get(mut vm,env,"frame")
+        if op == 1911 { return SLOT_UNDEF }
+        let f = if op == 1909 { nd_get(mut vm,env,"fn") } else { a }
+        let tail = if op == 1909 { args.clone() } else { nh_tail(args,1) }
+        let result = nd_call(mut vm,f,if op == 1909 { owner } else { SLOT_UNDEF },tail)
+        vm.async_ctx = old
+        return result
+    }
+    if !val_is_obj(owner) { vm_throw_type(mut vm,"Invalid AsyncLocalStorage receiver"); return SLOT_UNDEF }
+    if op == 1905 {
+        let on = nd_get(mut vm,owner,"_on")
+        let has = nh_find(mut vm,old,owner,BI_MP_HAS)
+        if ops_truthy(vm,on) && ops_truthy(vm,has) { return nh_find(mut vm,old,owner,BI_MP_GET) }
+        return nd_get(mut vm,owner,"_default")
+    }
+    if op == 1904 { nd_hide(mut vm,owner,"_on",SLOT_FALSE) }
+    nh_enter(mut vm,owner,a,op == 1903 || op == 1904)
+    if op == 1906 {
+        let env = nd_obj(mut vm)
+        nd_set(mut vm,env,"frame",old)
+        return nh_scope(mut vm,1911,env)
+    }
+    if op == 1902 || op == 1903 {
+        let fn_arg = if op == 1902 { b } else { a }
+        let result = nd_call(mut vm,fn_arg,SLOT_UNDEF,nh_tail(args,if op == 1902 { 2u64 } else { 1u64 }))
+        vm.async_ctx = old
+        return result
+    }
+    SLOT_UNDEF
+}
+
+priv fn nh_emit(mut vm: Vm, event: str, args: Vec<Slot>) needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    let hooks = nh_lookup(mut vm,"hooks")
+    for pair in nh_pairs(mut vm,hooks) {
+        let f = nd_get(mut vm,pair.0,event)
+        if !val_is_nullish(f) { let _ = nd_call(mut vm,f,pair.0,args) }
+        if vm.has_exception || vm.has_fatal { break }
+    }
+}
+
+priv fn nh_resource(mut vm: Vm, label: Slot, opts: Slot) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    if !val_is_str(label) {
+        let need = nd_internal(mut vm,"need")
+        let key = nd_str(mut vm,"type")
+        return nd_invoke(mut vm,need,"string",[label,key])
+    }
+    let trigger = if val_is_num(opts) { opts } else if val_is_nullish(opts) { SLOT_UNDEF } else { nd_get(mut vm,opts,"triggerAsyncId") }
+    if val_is_nullish(trigger) { trigger = nh_lookup(mut vm,"current") }
+    let n = if val_is_num(trigger) { val_as_num(trigger) } else { -2.0 }
+    if !(n >= -1.0 && n <= 9007199254740991.0 && n.trunc() == n) {
+        let shown = nd_text(mut vm,trigger)
+        return nh_error(mut vm,"RangeError","ERR_INVALID_ASYNC_ID","Invalid triggerAsyncId value: ${shown}")
+    }
+    let obj = nh_instance(mut vm,"AsyncResource")
+    let serial = nh_lookup(mut vm,"serial")
+    let id = val_num(val_as_num(serial)+1.0)
+    nh_reg(mut vm,"serial",id)
+    let frame = vm.async_ctx
+    nd_hide(mut vm,obj,"_id",id)
+    nd_hide(mut vm,obj,"_trigger",trigger)
+    nd_hide(mut vm,obj,"_frame",frame)
+    nd_hide(mut vm,obj,"_gone",SLOT_FALSE)
+    nh_emit(mut vm,"init",[id,label,trigger,obj])
+    obj
+}
+
+priv fn nh_in_scope(mut vm: Vm, obj: Slot, f: Slot, receiver: Slot, args: Vec<Slot>) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    let old = vm.async_ctx
+    vm.stack.push(old)
+    let current = nh_lookup(mut vm,"current")
+    let trigger = nh_lookup(mut vm,"trigger")
+    let id = nd_get(mut vm,obj,"_id")
+    let parent = nd_get(mut vm,obj,"_trigger")
+    vm.async_ctx = nd_get(mut vm,obj,"_frame")
+    nh_reg(mut vm,"current",id)
+    nh_reg(mut vm,"trigger",parent)
+    nh_emit(mut vm,"before",[id])
+    let result = nd_call(mut vm,f,receiver,args)
+    let threw = vm.has_exception
+    let reason = if threw { nh_catch(mut vm) } else { SLOT_UNDEF }
+    nh_emit(mut vm,"after",[id])
+    vm.async_ctx = old
+    nh_reg(mut vm,"current",current)
+    nh_reg(mut vm,"trigger",trigger)
+    if threw { vm_throw(mut vm,reason) }
+    result
+}
+
+priv fn nh_async_call(mut vm: Vm, op: u64, owner: Slot, args: Vec<Slot>, ctor: bool) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    if op <= 1911 { return nh_storage(mut vm,op,owner,args,ctor) }
+    let a = bi_core_arg(args,0)
+    let b = bi_core_arg(args,1)
+    if op == 1912 {
+        for key in ["init","before","after","destroy","promiseResolve"] {
+            let f = nd_get(mut vm,a,key)
+            if !val_is_undef(f) && !ops_is_callable(vm,f) {
+                return nh_error(mut vm,"TypeError","ERR_ASYNC_CALLBACK","hook.${key} must be a function")
+            }
+        }
+        let hook = nh_instance(mut vm,"AsyncHook")
+        nd_hide(mut vm,hook,"_hooks",a)
+        return hook
+    }
+    if op == 1913 || op == 1914 {
+        let hooks = nh_lookup(mut vm,"hooks")
+        let fns = nd_get(mut vm,owner,"_hooks")
+        if op == 1913 { nh_put(mut vm,hooks,fns,SLOT_TRUE) }
+        else { let _ = nh_find(mut vm,hooks,fns,BI_MP_DELETE) }
+        return owner
+    }
+    if op == 1920 {
+        if !ctor { vm_throw_type(mut vm,"AsyncResource requires new"); return SLOT_UNDEF }
+        return nh_resource(mut vm,a,b)
+    }
+    if op == 1921 { return nh_in_scope(mut vm,owner,a,b,nh_tail(args,2)) }
+    if op == 1922 {
+        let gone = nd_get(mut vm,owner,"_gone")
+        if ops_truthy(vm,gone) { return nh_error(mut vm,"Error","ERR_ASYNC_DESTROYED","emitDestroy was already called") }
+        let id = nd_get(mut vm,owner,"_id")
+        nd_hide(mut vm,owner,"_gone",SLOT_TRUE)
+        nh_emit(mut vm,"destroy",[id])
+        return owner
+    }
+    if op == 1923 { return nd_get(mut vm,owner,"_id") }
+    if op == 1924 { return nd_get(mut vm,owner,"_trigger") }
+    if op == 1925 || op == 1926 {
+        if !nh_check(mut vm,a,"fn") { return SLOT_UNDEF }
+        let env = nd_obj(mut vm)
+        let resource = owner
+        if op == 1926 {
+            let label = b
+            if !ops_truthy(vm,label) { label = nd_get(mut vm,a,"name") }
+            if !ops_truthy(vm,label) { label = nd_str(mut vm,"bound-anonymous-fn") }
+            resource = nh_resource(mut vm,label,SLOT_UNDEF)
+        }
+        nd_set(mut vm,env,"resource",resource)
+        nd_set(mut vm,env,"fn",a)
+        nd_set(mut vm,env,"receiver",if op == 1926 { bi_core_arg(args,2) } else { b })
+        let length = nd_get(mut vm,a,"length")
+        let out = nd_closure(mut vm,"",1927,0,env)
+        bi_core_def(mut vm,val_as_id(out),"length",length,0u8)
+        return out
+    }
+    if op == 1927 {
+        let env = nd_env(vm)
+        let resource = nd_get(mut vm,env,"resource")
+        let f = nd_get(mut vm,env,"fn")
+        let bound = nd_get(mut vm,env,"receiver")
+        return nh_in_scope(mut vm,resource,f,if val_is_undef(bound) { owner } else { bound },args)
+    }
+    nh_lookup(mut vm,if op == 1930 { "current" } else if op == 1931 { "trigger" } else { "executing" })
+}

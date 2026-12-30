@@ -1,0 +1,142 @@
+namespace ps
+
+priv fn npath_module(mut vm: Vm, name: str) -> Slot {
+    let win = name != "path/posix"
+    let api = nd_obj(mut vm)
+    let sep = nd_str(mut vm,npath_sep(win))
+    let delim = nd_str(mut vm,if win { ";" } else { ":" })
+    nd_set(mut vm,api,"sep",sep)
+    nd_set(mut vm,api,"delimiter",delim)
+    let names = ["normalize","isAbsolute","resolve","relative","parse","join","basename","dirname","extname","format"]
+    let lengths = [1u8,1u8,0u8,2u8,1u8,0u8,2u8,1u8,1u8,1u8]
+    let offset = if win { 7000u64 } else { 7010u64 }
+    for i in 0u64..names.len() { nd_method(mut vm,api,names[i],offset+i,lengths[i]) }
+    let long = nd_func(mut vm,"toNamespacedPath",if win { 7020u64 } else { 7021u64 },1u8)
+    nd_set(mut vm,api,"toNamespacedPath",long)
+    nd_set(mut vm,api,"_makeLong",long)
+    nd_method(mut vm,api,"matchesGlob",if win { 7022u64 } else { 7023u64 },2u8)
+    api
+}
+
+priv fn npath_check(mut vm: Vm, value: Slot) -> str needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    if val_is_str(value) { return str_get_utf8(vm.strs,val_as_id(value)) }
+    let need = nd_internal(mut vm,"need")
+    let label = nd_str(mut vm,"path")
+    let _ = nd_invoke(mut vm,need,"string",[value,label])
+    ""
+}
+
+priv fn npath_sep(win: bool) -> str { if win { "\\" } else { "/" } }
+
+priv fn npath_format(mut vm: Vm, input: Slot, win: bool) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    let prefix = nd_get(mut vm,input,"dir")
+    if !ops_truthy(vm,prefix) { prefix = nd_get(mut vm,input,"root") }
+    let extension = nd_get(mut vm,input,"ext")
+    let base = nd_get(mut vm,input,"base")
+    let file = ""
+    if ops_truthy(vm,base) { file = nd_text(mut vm,base) }
+    else {
+        let name = nd_get(mut vm,input,"name")
+        if ops_truthy(vm,name) { file = nd_text(mut vm,name) }
+        if ops_truthy(vm,extension) {
+            let ext = nd_text(mut vm,extension)
+            if !ext.starts_with(".") { file = "$file." }
+            file = "$file$ext"
+        }
+    }
+    if !ops_truthy(vm,prefix) { return nd_str(mut vm,file) }
+    let root = nd_get(mut vm,input,"root")
+    let dir = nd_text(mut vm,prefix)
+    let sep = if ops_strict_eq(vm,prefix,root) { "" } else { npath_sep(win) }
+    nd_str(mut vm,"$dir$sep$file")
+}
+
+priv fn npath_slash(path: str, win: bool) -> str {
+    if win { std.text.replace(path,"/","\\") } else { path.clone() }
+}
+
+priv fn npath_drive(path: str) -> bool {
+    if path.len() < 2 || path.byte(1u64) != 58 { return false }
+    let c = path.byte(0u64)
+    (c >= 65 && c <= 90) || (c >= 97 && c <= 122)
+}
+
+// Work in byte offsets. Substituting '/' with '\\' keeps the original
+// offsets valid, so parse can retain the caller's spelling of each piece.
+priv fn npath_root(path: str, win: bool) -> u64 {
+    if !win { return if path.starts_with("/") { 1u64 } else { 0u64 } }
+    if path.starts_with("\\\\") {
+        let split = std.bytes.find(path,2u64,path.len(),"\\")
+        if split > 2 && split < path.len() && split+1u64 < path.len() && path.byte(split+1u64) != 92 {
+            let stop = std.bytes.find(path,split+1u64,path.len(),"\\")
+            return if stop >= path.len() { path.len() } else { stop+1u64 }
+        }
+    }
+    if npath_drive(path) { return if path.len() > 2 && path.byte(2u64) == 92 { 3u64 } else { 2u64 } }
+    if path.starts_with("\\") { 1u64 } else { 0u64 }
+}
+
+priv fn npath_abs(path: str, win: bool) -> bool {
+    let size = npath_root(path,win)
+    size != 0 && (!win || size != 2)
+}
+
+priv fn npath_normalize(path: str, win: bool) -> str {
+    let sep = npath_sep(win)
+    let text = npath_slash(path,win)
+    let start = npath_root(text,win)
+    let absolute = npath_abs(text,win)
+    let parts: Vec<str> = []
+    for part in text[start..text.len()].clone().split(sep) {
+        if part == "" || part == "." { continue }
+        if part == ".." {
+            if parts.len() > 0 && parts[parts.len()-1u64] != ".." {
+                let _ = parts.pop() ?? ""
+                continue
+            }
+            if absolute { continue }
+        }
+        parts.push(part.clone())
+    }
+    let root = text[0u64..start].clone()
+    let rest = npath_join(parts,sep)
+    if rest == "" && !absolute { rest = "." }
+    if rest != "" && text.ends_with(sep) { return "$root$rest$sep" }
+    "$root$rest"
+}
+
+priv fn npath_parse(mut vm: Vm, path: str, win: bool, mode: u64, suffix: Slot) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    let text = npath_slash(path,win)
+    let sep = if win { 92u8 } else { 47u8 }
+    let root = npath_root(text,win)
+    let stop = text.len()
+    while stop > root && text.byte(stop-1u64) == sep { stop -= 1u64 }
+    let start = stop
+    while start > root && text.byte(start-1u64) != sep { start -= 1u64 }
+    let dir = if start > root { start-1u64 } else { root }
+    let base = path[start..stop].clone()
+    if mode == 6 {
+        if !val_is_undef(suffix) {
+            let tail = npath_check(mut vm,suffix)
+            if tail.len() > 0 && base.ends_with(tail) { return nd_str(mut vm,base[0u64..(base.len()-tail.len())].clone()) }
+        }
+        return nd_str(mut vm,base)
+    }
+    if mode == 7 { return nd_str(mut vm,if dir == 0 { "." } else { path[0u64..dir].clone() }) }
+    let dot = base.len()
+    while dot > 0 && base.byte(dot-1u64) != 46 { dot -= 1u64 }
+    if dot <= 1 || base == ".." { dot = base.len() } else { dot -= 1u64 }
+    let ext = nd_str(mut vm,base[dot..base.len()].clone())
+    if mode == 8 { return ext }
+    let obj = nd_obj(mut vm)
+    let r = nd_str(mut vm,path[0u64..root].clone())
+    let d = nd_str(mut vm,path[0u64..dir].clone())
+    let b = nd_str(mut vm,base)
+    let name = nd_str(mut vm,base[0u64..dot].clone())
+    nd_set(mut vm,obj,"root",r)
+    nd_set(mut vm,obj,"dir",d)
+    nd_set(mut vm,obj,"base",b)
+    nd_set(mut vm,obj,"ext",ext)
+    nd_set(mut vm,obj,"name",name)
+    obj
+}

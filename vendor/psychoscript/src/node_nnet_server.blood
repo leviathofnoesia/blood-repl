@@ -1,0 +1,215 @@
+namespace ps
+
+priv fn nn_options(mut vm: Vm, args: Vec<Slot>) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    let out = nd_obj(mut vm)
+    let n = args.len()
+    if n > 0 && ops_is_callable(vm,args[n-1u64]) { n -= 1u64 }
+    let first = if n > 0 { args[0u64] } else { SLOT_UNDEF }
+    if val_is_obj(first) {
+        let _ = bi_core_object_assign(mut vm,[out,first])
+    } else {
+        let path = false
+        if val_is_str(first) {
+            let text = nd_text(mut vm,first)
+            path = text.len() == 0
+            for byte in std.bytes.of_str(text) {
+                if byte < 48 || byte > 57 { path = true; break }
+            }
+        }
+        nd_set(mut vm,out,if path { "path" } else { "port" },first)
+    }
+    if n > 1 && val_is_str(args[1u64]) { nd_set(mut vm,out,"host",args[1u64]) }
+    if n > 1 && val_is_num(args[1u64]) { nd_set(mut vm,out,"backlog",args[1u64]) }
+    if n > 2 && val_is_num(args[2u64]) { nd_set(mut vm,out,"backlog",args[2u64]) }
+    let path = nd_get(mut vm,out,"path")
+    if val_is_nullish(path) {
+        let p = nd_get(mut vm,out,"port")
+        let port = nn_socket(mut vm,"port",[if val_is_nullish(p) { val_num(0.0) } else { p }])
+        nd_set(mut vm,out,"port",port)
+    }
+    nd_set(mut vm,out,"cb",bi_core_arg(args,n))
+    out
+}
+
+priv fn nn_resolve(mut vm: Vm, opts: Slot, server: bool, done: Slot) needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    let path = nd_get(mut vm,opts,"path")
+    let family = nd_get(mut vm,opts,"family")
+    let host = if !val_is_nullish(path) { path } else { nd_get(mut vm,opts,"host") }
+    if val_is_nullish(host) {
+        let v4 = val_is_num(family) && val_as_num(family) == 4.0
+        host = nd_str(mut vm,if !server { "localhost" } else if v4 { "0.0.0.0" } else { "::" })
+    }
+    let literal = nn_socket(mut vm,"isIP",[host])
+    if !val_is_nullish(path) || ops_truthy(vm,literal) {
+        let hosts = nn_list(mut vm,[host])
+        nn_tick(mut vm,[done,SLOT_NULL,hosts])
+        return
+    }
+    let lookup = nd_get(mut vm,opts,"lookup")
+    if !ops_truthy(vm,lookup) {
+        let dns = nd_load(mut vm,"dns")
+        lookup = nd_get(mut vm,dns,"lookup")
+    }
+    let hints = nd_get(mut vm,opts,"hints")
+    let settings = nd_obj(mut vm)
+    let fam = nn_or(vm,family,val_num(0.0))
+    let flags = nn_or(vm,hints,val_num(0.0))
+    nd_set(mut vm,settings,"all",SLOT_TRUE)
+    nd_set(mut vm,settings,"family",fam)
+    nd_set(mut vm,settings,"hints",flags)
+    let cb = nn_bind(mut vm,done,3040u64,[])
+    let _ = nd_call(mut vm,lookup,SLOT_UNDEF,[host,settings,cb])
+}
+
+priv fn nn_resolved(mut vm: Vm, done: Slot, err: Slot, items: Slot) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    let hosts: Vec<Slot> = []
+    if !ops_truthy(vm,err) {
+        if val_is_str(items) { hosts.push(items) }
+        else {
+            let values = bi_core_array_like(mut vm,items) ?? []
+            for v in values { hosts.push(nd_get(mut vm,v,"address")) }
+        }
+    }
+    let list = nn_list(mut vm,move hosts)
+    nd_call(mut vm,done,SLOT_UNDEF,[err,list])
+}
+
+priv fn nn_listen(mut vm: Vm, s: Slot, args: Vec<Slot>) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    if nn_truth(mut vm,s,"_id") { return nn_throw(mut vm,"ERR_SERVER_ALREADY_LISTEN","Already listening") }
+    let opts = nn_options(mut vm,args)
+    if vm.has_exception { return SLOT_UNDEF }
+    let cb = nd_get(mut vm,opts,"cb")
+    if ops_truthy(vm,cb) { nn_event(mut vm,s,"once","listening",[cb]) }
+    let pipe = !val_is_nullish(nd_get(mut vm,opts,"path"))
+    let kind = if pipe { 2.0f64 } else { 1.0f64 }
+    let context = nd_obj(mut vm)
+    let on_event = nn_bind(mut vm,s,3060u64,[context,val_bool(pipe)])
+    let r = nn_loop(mut vm,"open",[val_num(kind),val_num(0.0),on_event])
+    let id = nn_checked(mut vm,r,"socket")
+    if vm.has_exception { return SLOT_UNDEF }
+    nd_set(mut vm,context,"id",id)
+    nd_set(mut vm,s,"_id",id)
+    nd_set(mut vm,s,"_closed",SLOT_FALSE)
+    nd_set(mut vm,s,"_closing",SLOT_FALSE)
+    let on_resolve = nn_bind(mut vm,s,3061u64,[id,opts])
+    nn_resolve(mut vm,opts,true,on_resolve)
+    nn_signal(mut vm,s,opts)
+    s
+}
+
+priv fn nn_accept(mut vm: Vm, s: Slot, ctx: Slot, pipe: Slot, kind: Slot, status: Slot) needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    let id = nd_get(mut vm,ctx,"id")
+    if !val_is_num(kind) { return }
+    if val_as_num(kind) == 6.0 {
+        let active = nd_get(mut vm,s,"_id")
+        if ops_truthy(vm,active) && id.raw != active.raw { return }
+        nd_set(mut vm,s,"_closed",SLOT_TRUE)
+        let _ = nd_invoke(mut vm,s,"_finish",[])
+        return
+    }
+    if val_as_num(kind) != 3.0 || !nn_truth(mut vm,s,"listening") { return }
+    if id.raw != nd_get(mut vm,s,"_id").raw { return }
+    if val_is_num(status) && val_as_num(status) < 0.0 {
+        let err = nn_error(mut vm,status,"accept")
+        nn_event(mut vm,s,"emit","error",[err])
+        return
+    }
+    let h = nn_op(mut vm,"accept",id,[])
+    let _ = nn_checked(mut vm,h,"accept")
+    if vm.has_exception {
+        let err = nn_exception(mut vm)
+        nn_event(mut vm,s,"emit","error",[err])
+        return
+    }
+    let cap = nd_get(mut vm,s,"maxConnections")
+    if !val_is_nullish(cap) && nn_num(mut vm,s,"_count") >= nn_num(mut vm,s,"maxConnections") {
+        let _ = nn_loop(mut vm,"close",[h])
+        nn_event(mut vm,s,"emit","drop",[])
+        return
+    }
+    let opts = nd_get(mut vm,s,"_opts")
+    let c = nn_new(mut vm,"net","Socket",[opts])
+    nd_set(mut vm,c,"server",s)
+    nn_add(mut vm,s,"_count",1.0)
+    let cb = nn_bind(mut vm,s,3062u64,[])
+    nn_event(mut vm,c,"once","close",[cb])
+    let _ = nd_invoke(mut vm,c,"_attach",[h,pipe])
+    if nn_truth(mut vm,opts,"pauseOnConnect") { let _ = nd_invoke(mut vm,c,"pause",[]) }
+    nn_event(mut vm,s,"emit","connection",[c])
+}
+
+priv fn nn_bound(mut vm: Vm, s: Slot, id: Slot, opts: Slot, err: Slot, list: Slot) needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    if id.raw != nd_get(mut vm,s,"_id").raw { return }
+    let failure = err
+    if !ops_truthy(vm,failure) {
+        let address = nd_get(mut vm,list,"0")
+        let port = nd_get(mut vm,opts,"port")
+        let number = nn_or(vm,port,val_num(0.0))
+        let flags = if nn_truth(mut vm,opts,"ipv6Only") { 1.0f64 } else { 0.0f64 }
+        let bind = nn_op(mut vm,"bind",id,[address,number,val_num(flags)])
+        let _ = nn_checked(mut vm,bind,"bind")
+        if !vm.has_exception {
+            let backlog = nd_get(mut vm,opts,"backlog")
+            let count = nn_or(vm,backlog,val_num(511.0))
+            let listen = nn_op(mut vm,"listen",id,[count])
+            let _ = nn_checked(mut vm,listen,"listen")
+        }
+        if vm.has_exception { failure = nn_exception(mut vm) }
+    }
+    if ops_truthy(vm,failure) {
+        let _ = nn_loop(mut vm,"close",[id])
+        nd_set(mut vm,s,"_id",val_num(0.0))
+        nn_event(mut vm,s,"emit","error",[failure])
+        return
+    }
+    nd_set(mut vm,s,"listening",SLOT_TRUE)
+    nn_event(mut vm,s,"emit","listening",[])
+}
+
+priv fn nn_server(mut vm: Vm, op: u64, s: Slot, args: Vec<Slot>) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    let a = bi_core_arg(args,0u64)
+    let b = bi_core_arg(args,1u64)
+    if op == 3040 { return nn_resolved(mut vm,s,a,b) }
+    if op == 3050 { return nn_listen(mut vm,s,args) }
+    if op == 3051 {
+        if !nn_truth(mut vm,s,"listening") { return SLOT_NULL }
+        let id = nd_get(mut vm,s,"_id")
+        let text = nn_op(mut vm,"name",id,[val_num(0.0)])
+        if val_is_str(text) {
+            let t = nd_text(mut vm,text)
+            if t.starts_with("4 ") || t.starts_with("6 ") { return nn_socket(mut vm,"address",[text]) }
+        }
+        return text
+    }
+    if op == 3052 {
+        let count = nd_get(mut vm,s,"_count")
+        nn_tick(mut vm,[a,SLOT_NULL,count])
+    } else if op == 3053 {
+        let id = nd_get(mut vm,s,"_id")
+        if !ops_truthy(vm,id) {
+            if ops_truthy(vm,a) {
+                let err = nn_coded(mut vm,"ERR_SERVER_NOT_RUNNING","Server is not running.")
+                nn_tick(mut vm,[a,err])
+            }
+            return s
+        }
+        if ops_truthy(vm,a) { nn_event(mut vm,s,"once","close",[a]) }
+        nd_set(mut vm,s,"listening",SLOT_FALSE)
+        nd_set(mut vm,s,"_closing",SLOT_TRUE)
+        let _ = nn_loop(mut vm,"close",[id])
+        nd_set(mut vm,s,"_id",val_num(0.0))
+        return s
+    } else if op == 3054 {
+        if nn_truth(mut vm,s,"_closing") && nn_truth(mut vm,s,"_closed") && !nn_truth(mut vm,s,"_count") {
+            nd_set(mut vm,s,"_closing",SLOT_FALSE)
+            nn_event(mut vm,s,"emit","close",[])
+        }
+    } else if op == 3055 { return nn_dispose(mut vm,s,false) }
+    else if op == 3060 { nn_accept(mut vm,s,a,b,bi_core_arg(args,2u64),bi_core_arg(args,3u64)) }
+    else if op == 3061 { nn_bound(mut vm,s,a,b,bi_core_arg(args,2u64),bi_core_arg(args,3u64)) }
+    else if op == 3062 {
+        nn_add(mut vm,s,"_count",-1.0)
+        let _ = nd_invoke(mut vm,s,"_finish",[])
+    }
+    SLOT_UNDEF
+}

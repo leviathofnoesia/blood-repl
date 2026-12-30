@@ -1,0 +1,110 @@
+namespace ps
+
+priv fn ntls_options(mut vm: Vm, options: Slot, server: bool) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    let opts = nd_obj(mut vm)
+    if !val_is_nullish(options) { let _ = ops_object_spread(mut vm,opts,options) }
+    nd_set(mut vm,opts,"isServer",val_bool(server))
+    opts
+}
+
+// Accept connect(options[, cb]) and connect(port[, host][, options][, cb]).
+priv fn ntls_connect(mut vm: Vm, args: Vec<Slot>) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    let count = args.len()
+    let callback = SLOT_UNDEF
+    if count > 0 && ops_is_callable(vm,args[count - 1u64]) {
+        count -= 1u64
+        callback = args[count]
+    }
+    let first = if count > 0 { args[0u64] } else { SLOT_UNDEF }
+    let opts = first
+    if !val_is_obj(first) {
+        opts = nd_obj(mut vm)
+        nd_set(mut vm,opts,"port",first)
+        let host = count > 1 && val_is_str(args[1u64])
+        if host { nd_set(mut vm,opts,"host",args[1u64]) }
+        let index = if host { 2u64 } else { 1u64 }
+        if count > index && !val_is_nullish(args[index]) {
+            let _ = ops_object_spread(mut vm,opts,args[index])
+        }
+    }
+    let socket = nd_get(mut vm,opts,"socket")
+    if !ops_truthy(vm,socket) && !vm.has_exception {
+        let state = ntls_state(vm)
+        let net = nd_get(mut vm,state,"net")
+        let config = nd_obj(mut vm)
+        let _ = ops_object_spread(mut vm,config,opts)
+        nd_set(mut vm,config,"allowHalfOpen",SLOT_TRUE)
+        socket = nd_invoke(mut vm,net,"connect",[config])
+    }
+    if vm.has_exception || vm.has_fatal { return SLOT_UNDEF }
+    let config = ntls_options(mut vm,opts,false)
+    let stream = ntls_socket(mut vm,socket,config)
+    if !val_is_undef(callback) { ntls_listen(mut vm,stream,"once","secureConnect",callback) }
+    if vm.has_exception && !vm.has_fatal {
+        let error = ntls_catch(mut vm)
+        let _ = nd_invoke(mut vm,socket,"destroy",[])
+        vm_throw(mut vm,error)
+        return SLOT_UNDEF
+    }
+    stream
+}
+
+priv fn ntls_server(mut vm: Vm, opts: Slot, listener: Slot) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    if val_is_nullish(opts) || !ntls_flag(mut vm,opts,"cert") || ntls_flag(mut vm,opts,"key") || ntls_flag(mut vm,opts,"pfx") {
+        vm_throw_err(mut vm,"Error","Provide cert and configure BLOOD_REPL_TLS_KEY with its Windows key name")
+        return SLOT_UNDEF
+    }
+    let config = nd_obj(mut vm)
+    nd_set(mut vm,config,"allowHalfOpen",SLOT_TRUE)
+    let state = ntls_state(vm)
+    let server = ntls_base(mut vm,state,"netServer","Server",[config])
+    if ops_truthy(vm,listener) { ntls_listen(mut vm,server,"on","secureConnection",listener) }
+    let env = nd_obj(mut vm)
+    nd_set(mut vm,env,"server",server)
+    nd_set(mut vm,env,"options",opts)
+    let accept = nd_closure(mut vm,"",2630u64,1u8,env)
+    ntls_listen(mut vm,server,"on","connection",accept)
+    server
+}
+
+priv fn ntls_client_error(mut vm: Vm, server: Slot, error: Slot, stream: Slot) needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    let name = nd_str(mut vm,"tlsClientError")
+    let _ = nd_invoke(mut vm,server,"emit",[name,error,stream])
+}
+
+// Forward handshake errors only until the first secure event. Once the
+// listener has the stream, later errors belong to that stream.
+priv fn ntls_server_event(mut vm: Vm, op: u64, value: Slot) needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    let env = nd_env(vm)
+    let server = nd_get(mut vm,env,"server")
+    if op == 2630 {
+        let options = nd_get(mut vm,env,"options")
+        let config = ntls_options(mut vm,options,true)
+        let stream = ntls_socket(mut vm,value,config)
+        if vm.has_fatal { return }
+        if vm.has_exception {
+            let error = ntls_catch(mut vm)
+            let _ = nd_invoke(mut vm,value,"destroy",[])
+            ntls_client_error(mut vm,server,error,value)
+            return
+        }
+        let owner = nd_obj(mut vm)
+        nd_set(mut vm,owner,"server",server)
+        nd_set(mut vm,owner,"stream",stream)
+        let error = nd_closure(mut vm,"",2631u64,1u8,owner)
+        let secure = nd_closure(mut vm,"",2632u64,0u8,owner)
+        nd_set(mut vm,owner,"error",error)
+        ntls_listen(mut vm,stream,"once","error",error)
+        ntls_listen(mut vm,stream,"once","secure",secure)
+        return
+    }
+    let stream = nd_get(mut vm,env,"stream")
+    if op == 2631 {
+        ntls_client_error(mut vm,server,value,stream)
+    } else if op == 2632 {
+        let error = nd_get(mut vm,env,"error")
+        ntls_listen(mut vm,stream,"off","error",error)
+        let name = nd_str(mut vm,"secureConnection")
+        let _ = nd_invoke(mut vm,server,"emit",[name,stream])
+    }
+}

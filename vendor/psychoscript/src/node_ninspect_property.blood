@@ -1,0 +1,138 @@
+namespace ps
+
+priv fn ni_catch(mut vm: Vm) -> Slot {
+    if !vm.has_exception || vm.has_fatal { return SLOT_UNDEF }
+    let err = vm.exception
+    vm.has_exception = false
+    vm.exception = SLOT_UNDEF
+    nd_root(mut vm,err)
+}
+
+priv fn ni_getter(mut vm: Vm, mut ctx: NiContext, obj: Slot, level: u64, get: Slot, set: Slot) -> str needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    let setter = !val_is_undef(set)
+    if val_is_undef(get) {
+        if setter { return ni_style(mut vm,ctx,"[Setter]","special") }
+        return ni_style(mut vm,ctx,"undefined","undefined")
+    }
+    let name = if setter { "Getter/Setter" } else { "Getter" }
+    let mode = if val_is_str(ctx.getters) { str_get_utf8(vm.strs,val_as_id(ctx.getters)) } else { "" }
+    if ctx.getters.raw != SLOT_TRUE.raw && !((mode == "get" && !setter) || (mode == "set" && setter)) {
+        return ni_style(mut vm,ctx,"[$name]","special")
+    }
+    let got = nd_call(mut vm,get,obj,[])
+    let text = ""
+    if !vm.has_exception && !vm.has_fatal {
+        ctx.indent += 2u64
+        if val_is_obj(got) && !ops_is_callable(vm,got) {
+            text = ni_style(mut vm,ctx,"[$name]","special")
+            text.push(" ")
+            text.push(ni_value(mut vm,mut ctx,got,level,false))
+        } else {
+            text = ni_style(mut vm,ctx,"[$name:","special")
+            text.push(" ")
+            text.push(ni_primitive(mut vm,ctx,got,false))
+            text.push(ni_style(mut vm,ctx,"]","special"))
+        }
+        ctx.indent -= 2u64
+    }
+    if vm.has_exception && !vm.has_fatal {
+        let err = ni_catch(mut vm)
+        let msg = nd_get(mut vm,err,"message")
+        let reason = nd_text(mut vm,msg)
+        return ni_style(mut vm,ctx,"[$name: <Inspection threw ($reason)>]","special")
+    }
+    text
+}
+
+priv fn ni_label(mut vm: Vm, ctx: NiContext, k: PropKey) -> str needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    if k.is_sym {
+        let text = ops_sym_display(vm,k.key)
+        text = std.text.replace(text,"\x08","\\b")
+        text = std.text.replace(text,"\t","\\t")
+        text = std.text.replace(text,"\n","\\n")
+        text = std.text.replace(text,"\x0c","\\f")
+        text = std.text.replace(text,"\r","\\r")
+        return ni_style(mut vm,ctx,text,"symbol")
+    }
+    let key = str_get_utf8(vm.strs,k.key)
+    if key == "__proto__" { return "['__proto__']" }
+    if identifier_key(key) && !key.contains("\x24") { return ni_style(mut vm,ctx,key,"name") }
+    ni_style(mut vm,ctx,ni_quote(str_to_utf16(vm.strs,k.key)),"string")
+}
+
+priv fn ni_property(mut vm: Vm, mut ctx: NiContext, obj: Slot, level: u64, k: PropKey, kind: u8) -> str needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    let mark = vm.stack.len()
+    let desc = bi_core_own_desc(mut vm,obj,k.key,k.is_sym) ?? SLOT_UNDEF
+    let _root = nd_root(mut vm,desc)
+    let enumerable = true
+    let text = ""
+    let gap = " "
+    let getter = false
+    let value = SLOT_UNDEF
+    if val_is_obj(desc) {
+        enumerable = ni_flag(mut vm,desc,"enumerable")
+        let get_key = str_intern(mut vm.strs,"get")
+        getter = bi_core_has_own(vm,desc,get_key,false)
+        if getter {
+            let get = nd_get(mut vm,desc,"get")
+            let set = nd_get(mut vm,desc,"set")
+            text = ni_getter(mut vm,mut ctx,obj,level,get,set)
+        } else { value = nd_get(mut vm,desc,"value") }
+    } else {
+        let read = ops_get_prop(mut vm,obj,k.key,k.is_sym) ?? SLOT_UNDEF
+        value = nd_root(mut vm,read)
+    }
+    if !getter {
+        let more = if ctx.compact.raw == SLOT_TRUE.raw && kind == 0 { 3u64 } else { 2u64 }
+        ctx.indent += more
+        text = ni_value(mut vm,mut ctx,value,level,false)
+        if more == 3 && ctx.width < ni_width(text,false) { gap = "\n${ni_spaces(ctx.indent)}" }
+        ctx.indent -= more
+    }
+    if kind != 1 {
+        let label = ni_label(mut vm,ctx,k)
+        if !enumerable { label = "[$label]" }
+        text = "$label:$gap$text"
+    }
+    vm.stack.truncate(mark)
+    text
+}
+
+priv fn ni_extra_keys(mut vm: Vm, v: Slot, hidden: bool, skip_indices: bool, skip_length: bool) -> Vec<PropKey> {
+    let id = val_as_id(v)
+    let keys = if skip_indices { ops_own_keys_canonical(vm,id,hidden,true) }
+        else { ops_own_keys_full(mut vm,id,hidden,true) }
+    let out: Vec<PropKey> = []
+    for k in keys {
+        if k.is_sym { continue }
+        if skip_length && k.key == ATOM_LENGTH { continue }
+        if str_parse_array_index(vm.strs,k.key) is .Some(_index) {
+            if skip_indices || (!hidden && !bi_core_is_enumerable(vm,v,k.key,false)) { continue }
+        }
+        out.push(k)
+    }
+    for k in keys {
+        if k.is_sym && (hidden || bi_core_is_enumerable(vm,v,k.key,true)) { out.push(k) }
+    }
+    out
+}
+
+priv fn ni_without(vm: Vm, keys: Vec<PropKey>, names: Vec<str>) -> Vec<PropKey> {
+    let out: Vec<PropKey> = []
+    for k in keys {
+        let skip = false
+        if !k.is_sym {
+            let key = str_get_utf8(vm.strs,k.key)
+            for name in names { if name == key { skip = true; break } }
+        }
+        if !skip { out.push(k) }
+    }
+    out
+}
+
+priv fn ni_prepend(mut vm: Vm, keys: Vec<PropKey>, names: Vec<str>) -> Vec<PropKey> {
+    let out: Vec<PropKey> = []
+    for name in names { out.push(PropKey { key: str_intern(mut vm.strs,name), is_sym: false }) }
+    for k in keys { out.push(k) }
+    out
+}

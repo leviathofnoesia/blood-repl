@@ -1,0 +1,141 @@
+namespace ps
+
+priv fn nvstats_install(mut vm: Vm, api: Slot) {
+    nd_method(mut vm,api,"getHeapCodeStatistics",9860,0)
+    nd_method(mut vm,api,"queryObjects",9861,1)
+    nd_method(mut vm,api,"getHeapSnapshot",9862,0)
+    nd_method(mut vm,api,"writeHeapSnapshot",9863,1)
+    let profiler = ncrypto_class(mut vm,api,"GCProfiler",9866,0)
+    nd_method(mut vm,profiler,"start",9867,0)
+    nd_method(mut vm,profiler,"stop",9868,0)
+    let startup = nd_obj(mut vm)
+    nd_method(mut vm,startup,"isBuildingSnapshot",9864,0)
+    for key in ["addSerializeCallback","addDeserializeCallback","setDeserializeMainFunction"] { nd_method(mut vm,startup,key,9865,1) }
+    nd_set(mut vm,api,"startupSnapshot",startup)
+}
+
+priv fn nvstats_query(mut vm: Vm, cls: Slot, opts: Slot) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    if !ops_is_callable(vm,cls) { vm_throw_type(mut vm,"Expected a constructor"); return SLOT_UNDEF }
+    let proto = nd_get(mut vm,cls,"prototype")
+    if !val_is_obj(proto) { vm_throw_type(mut vm,"Expected a prototype"); return SLOT_UNDEF }
+    let format = if val_is_obj(opts) { nd_get(mut vm,opts,"format") } else { SLOT_UNDEF }
+    let summary = val_is_str(format) && nd_text(mut vm,format) == "summary"
+    if !summary && !val_is_undef(format) && nd_text(mut vm,format) != "count" { vm_throw_type(mut vm,"Unknown object query format"); return SLOT_UNDEF }
+    vm_gc_force(mut vm)
+    let found: Vec<Slot> = []
+    for i in 0u64..vm.heap.objs.len() {
+        if !vm.heap.objs[i].alive { continue }
+        let p = vm.heap.objs[i].proto
+        let depth = 0u64
+        while p >= 0 && p.to_u64() < vm.heap.objs.len() && depth < 1024 {
+            if p.to_u32() == val_as_id(proto) { found.push(val_obj(i.to_u32())); break }
+            p = vm.heap.objs[p.to_u64()].proto
+            depth += 1
+        }
+    }
+    if !summary { return val_num(found.len().to_f64()) }
+    for value in found { vm.stack.push(value) }
+    let util = nd_load(mut vm,"util")
+    let options = nd_obj(mut vm)
+    nd_set(mut vm,options,"depth",val_u32(0))
+    nd_set(mut vm,options,"customInspect",SLOT_FALSE)
+    let items: Vec<Slot> = []
+    for value in found { items.push(nd_invoke(mut vm,util,"inspect",[value,options])) }
+    nl_list(mut vm,move items)
+}
+
+// Chrome heap snapshot records use node-array offsets for every edge.
+// Only object properties and prototype links are represented.
+priv fn nvstats_snapshot(mut vm: Vm) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    vm_gc_force(mut vm)
+    let indexes = Vec.filled<u64>(vm.heap.objs.len(),0u64)
+    let count = 1u64
+    for i in 0u64..vm.heap.objs.len() {
+        if vm.heap.objs[i].alive { indexes[i] = count * 7u64; count += 1 }
+    }
+    let nodes = "0,0,1,0,1,0,0"
+    let first = indexes[vm.global_obj.to_u64()]
+    let edges = "0,2,$first"
+    let total = 1u64
+    let counted: Vec<u32> = []
+    for i in 0u64..vm.heap.objs.len() {
+        if indexes[i] == 0 { continue }
+        let obj = vm.heap.objs[i]
+        let start = total
+        if obj.proto >= 0 && obj.proto.to_u64() < indexes.len() {
+            let dest = indexes[obj.proto.to_u64()]
+            if dest > 0 { edges.push(",0,3,$dest"); total += 1 }
+        }
+        for prop in obj.props {
+            if (prop.flags & PROP_ACCESSOR) != 0 || !val_is_obj(prop.val) { continue }
+            let index = val_as_id(prop.val).to_u64()
+            if index >= indexes.len() || indexes[index] == 0 { continue }
+            let dest = indexes[index]
+            edges.push(",0,4,$dest")
+            total += 1
+        }
+        let id = 3u64 + i*2u64
+        let size = HEAP_OBJECT_BYTES + obj.props.len()*HEAP_PROPERTY_BYTES + gc_kind_bytes(vm.heap,obj.kind,obj.payload.to_u64(),mut counted)
+        let n = total - start
+        nodes.push(",1,1,$id,$size,$n,0,0")
+        if edges.len()+nodes.len() > 33554432 { vm_throw_range(mut vm,"Heap snapshot exceeds 32 MiB"); return SLOT_UNDEF }
+    }
+    let header = "{\"snapshot\":{\"meta\":{\"node_fields\":[\"type\",\"name\",\"id\",\"self_size\",\"edge_count\",\"trace_node_id\",\"detachedness\"],\"node_types\":[[\"synthetic\",\"object\"],\"string\",\"number\",\"number\",\"number\",\"number\",\"number\"],\"edge_fields\":[\"type\",\"name_or_index\",\"to_node\"],\"edge_types\":[[\"internal\",\"element\"],\"string_or_number\",\"node\"]},\"node_count\":$count,\"edge_count\":$total},\"nodes\":["
+    let end = "],\"strings\":[\"(root)\",\"Object\",\"global\",\"__proto__\",\"property\"]}"
+    nd_str(mut vm,"$header$nodes],\"edges\":[$edges$end")
+}
+
+priv fn nvstats_call(mut vm: Vm, op: u64, receiver: Slot, args: Vec<Slot>) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    let a = bi_core_arg(args,0)
+    if op == 9866 {
+        let cls = nd_get(mut vm,nd_load(mut vm,"v8"),"GCProfiler")
+        return vm_new_instance(mut vm,cls)
+    }
+    if op == 9867 {
+        if vm.gc.profiling { return nl_error(mut vm,"ERR_INVALID_STATE","A heap profiler is already active") }
+        nd_hide(mut vm,receiver,"_started",val_num(vm_now_ms().to_f64()))
+        vm.gc.samples = []
+        vm.gc.profiling = true
+        return SLOT_UNDEF
+    }
+    if op == 9868 {
+        let start = nd_get(mut vm,receiver,"_started")
+        if !val_is_num(start) || !vm.gc.profiling { return SLOT_UNDEF }
+        vm.gc.profiling = false
+        nd_hide(mut vm,receiver,"_started",SLOT_UNDEF)
+        let result = nd_obj(mut vm)
+        nd_set(mut vm,result,"version",val_u32(1))
+        nd_set(mut vm,result,"startTime",start)
+        nd_set(mut vm,result,"endTime",val_num(vm_now_ms().to_f64()))
+        let entries: Vec<Slot> = []
+        let samples = std.mem.take(mut vm.gc.samples)
+        for sample in samples {
+            let item = nd_obj(mut vm)
+            nd_set(mut vm,item,"gcType",nd_str(mut vm,"MarkSweep"))
+            nd_set(mut vm,item,"liveObjects",val_num(sample.0.to_f64()))
+            nd_set(mut vm,item,"freedObjects",val_num(sample.1.to_f64()))
+            entries.push(item)
+        }
+        nd_set(mut vm,result,"statistics",nl_list(mut vm,move entries))
+        return result
+    }
+    if op == 9860 {
+        let info = nd_obj(mut vm)
+        let source = 0u64
+        for text in vm.extra_mod_sources { source += text.len() }
+        let bytes = vm.code_flat.len()*12u64 + vm.proto_code_off.len()*8u64
+        nd_set(mut vm,info,"bytecode_and_metadata_size",val_num(bytes.to_f64()))
+        nd_set(mut vm,info,"external_script_source_size",val_num(source.to_f64()))
+        return info
+    }
+    if op == 9861 { return nvstats_query(mut vm,a,bi_core_arg(args,1)) }
+    if op == 9864 { return val_u32(0) }
+    if op == 9865 { return nl_error(mut vm,"ERR_NOT_BUILDING_SNAPSHOT","Not building a startup snapshot") }
+    let snapshot = nvstats_snapshot(mut vm)
+    if vm.has_exception || vm.has_fatal { return SLOT_UNDEF }
+    if op == 9862 { return nzzip_stream(mut vm,bi_typed_buf_from(mut vm,[snapshot])) }
+    let now = vm_now_ms()
+    let path = if val_is_undef(a) { nd_str(mut vm,"Heap.$now.heapsnapshot") } else { a }
+    let _ = nd_invoke(mut vm,nd_load(mut vm,"fs"),"writeFileSync",[path,snapshot])
+    path
+}

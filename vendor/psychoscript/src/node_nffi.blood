@@ -1,0 +1,140 @@
+namespace ps
+
+// Only addresses returned for a live VM buffer are valid. No untrusted address
+// is dereferenced. The DataView owns the backing store until session reset.
+priv fn nffi_module(mut vm: Vm) -> Slot {
+    let api = nd_obj(mut vm)
+    let proto = ncrypto_class(mut vm,api,"DynamicLibrary",9850,1)
+    nd_method(mut vm,proto,"getSymbol",9851,1)
+    nd_method(mut vm,proto,"close",9852,0)
+    nd_method(mut vm,api,"dlopen",9853,2)
+    nd_method(mut vm,api,"dlclose",9854,1)
+    nd_method(mut vm,api,"dlsym",9855,2)
+    nd_method(mut vm,api,"getCurrentEventLoop",9856,0)
+    let types = nd_obj(mut vm)
+    nd_set(mut vm,types,"VOID",nd_str(mut vm,"void"))
+    nd_set(mut vm,types,"POINTER",nd_str(mut vm,"pointer"))
+    nd_set(mut vm,types,"BUFFER",nd_str(mut vm,"buffer"))
+    nd_set(mut vm,types,"ARRAY_BUFFER",nd_str(mut vm,"arraybuffer"))
+    nd_set(mut vm,types,"FUNCTION",nd_str(mut vm,"function"))
+    nd_set(mut vm,types,"BOOL",nd_str(mut vm,"bool"))
+    nd_set(mut vm,types,"CHAR",nd_str(mut vm,"char"))
+    nd_set(mut vm,types,"STRING",nd_str(mut vm,"string"))
+    nd_set(mut vm,types,"FLOAT",nd_str(mut vm,"float"))
+    nd_set(mut vm,types,"DOUBLE",nd_str(mut vm,"double"))
+    nd_set(mut vm,types,"INT_8",nd_str(mut vm,"int8"))
+    nd_set(mut vm,types,"UINT_8",nd_str(mut vm,"uint8"))
+    nd_set(mut vm,types,"INT_16",nd_str(mut vm,"int16"))
+    nd_set(mut vm,types,"UINT_16",nd_str(mut vm,"uint16"))
+    nd_set(mut vm,types,"INT_32",nd_str(mut vm,"int32"))
+    nd_set(mut vm,types,"UINT_32",nd_str(mut vm,"uint32"))
+    nd_set(mut vm,types,"INT_64",nd_str(mut vm,"int64"))
+    nd_set(mut vm,types,"UINT_64",nd_str(mut vm,"uint64"))
+    nd_set(mut vm,types,"FLOAT_32",nd_str(mut vm,"float32"))
+    nd_set(mut vm,types,"FLOAT_64",nd_str(mut vm,"float64"))
+    nd_set(mut vm,api,"types",types)
+    nd_set(mut vm,api,"suffix",nd_str(mut vm,"dll"))
+    let views = val_obj(bi_core_new_object(mut vm,-1i32))
+    vm.stack.push(views)
+    nd_set(mut vm,api,"getInt8",nd_closure(mut vm,"getInt8",9600,0,views))
+    nd_set(mut vm,api,"getUint8",nd_closure(mut vm,"getUint8",9601,0,views))
+    nd_set(mut vm,api,"getInt16",nd_closure(mut vm,"getInt16",9602,0,views))
+    nd_set(mut vm,api,"getUint16",nd_closure(mut vm,"getUint16",9603,0,views))
+    nd_set(mut vm,api,"getInt32",nd_closure(mut vm,"getInt32",9604,0,views))
+    nd_set(mut vm,api,"getUint32",nd_closure(mut vm,"getUint32",9605,0,views))
+    nd_set(mut vm,api,"getInt64",nd_closure(mut vm,"getInt64",9606,0,views))
+    nd_set(mut vm,api,"getUint64",nd_closure(mut vm,"getUint64",9607,0,views))
+    nd_set(mut vm,api,"getFloat32",nd_closure(mut vm,"getFloat32",9608,0,views))
+    nd_set(mut vm,api,"getFloat64",nd_closure(mut vm,"getFloat64",9609,0,views))
+    nd_set(mut vm,api,"setInt8",nd_closure(mut vm,"setInt8",9610,0,views))
+    nd_set(mut vm,api,"setUint8",nd_closure(mut vm,"setUint8",9611,0,views))
+    nd_set(mut vm,api,"setInt16",nd_closure(mut vm,"setInt16",9612,0,views))
+    nd_set(mut vm,api,"setUint16",nd_closure(mut vm,"setUint16",9613,0,views))
+    nd_set(mut vm,api,"setInt32",nd_closure(mut vm,"setInt32",9614,0,views))
+    nd_set(mut vm,api,"setUint32",nd_closure(mut vm,"setUint32",9615,0,views))
+    nd_set(mut vm,api,"setInt64",nd_closure(mut vm,"setInt64",9616,0,views))
+    nd_set(mut vm,api,"setUint64",nd_closure(mut vm,"setUint64",9617,0,views))
+    nd_set(mut vm,api,"setFloat32",nd_closure(mut vm,"setFloat32",9618,0,views))
+    nd_set(mut vm,api,"setFloat64",nd_closure(mut vm,"setFloat64",9619,0,views))
+    nd_set(mut vm,api,"getRawPointer",nd_closure(mut vm,"getRawPointer",9620,0,views))
+    nd_set(mut vm,api,"toBuffer",nd_closure(mut vm,"toBuffer",9621,0,views))
+    nd_set(mut vm,api,"toArrayBuffer",nd_closure(mut vm,"toArrayBuffer",9622,0,views))
+    nd_set(mut vm,api,"toString",nd_closure(mut vm,"toString",9623,0,views))
+    nd_set(mut vm,api,"exportBuffer",nd_closure(mut vm,"exportBuffer",9624,3,views))
+    nd_set(mut vm,api,"exportArrayBuffer",nd_closure(mut vm,"exportArrayBuffer",9625,3,views))
+    nd_set(mut vm,api,"exportArrayBufferView",nd_closure(mut vm,"exportArrayBufferView",9626,3,views))
+    nd_set(mut vm,api,"exportString",nd_closure(mut vm,"exportString",9627,3,views))
+    api
+}
+
+priv fn nffi_register(mut vm: Vm, views: Slot, target: Slot) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    if !val_is_obj(target) { vm_throw_type(mut vm,"Expected a buffer"); return SLOT_UNDEF }
+    let is_view = bi_typed_view_of(vm,val_as_id(target)) is .Some(_)
+    if !is_view && bi_typed_array_buffer_of(vm,target) is .None { vm_throw_type(mut vm,"Expected a buffer"); return SLOT_UNDEF }
+    let owner = if is_view { nd_get(mut vm,target,"buffer") } else { target }
+    let start = if is_view { nd_get(mut vm,target,"byteOffset") } else { val_u32(0) }
+    let len = nd_get(mut vm,target,"byteLength")
+    let view = nd_new(mut vm,nd_global(mut vm,"DataView"),[owner,start,len])
+    if vm.has_exception || vm.has_fatal { return SLOT_UNDEF }
+    let address = nadd_view_info(mut vm,target,0)
+    let pointer = nd_call(mut vm,nd_global(mut vm,"BigInt"),SLOT_UNDEF,[address])
+    if vm.has_exception || vm.has_fatal { return SLOT_UNDEF }
+    nd_set(mut vm,views,nd_text(mut vm,pointer),view)
+    pointer
+}
+
+priv fn nffi_call(mut vm: Vm, op: u64, a: Slot, b: Slot, c: Slot) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    if nd_internal(mut vm,"canNative").raw != SLOT_TRUE.raw { return nl_error(mut vm,"ERR_ACCESS_DENIED","Native memory requires --allow-addons") }
+    let views = nd_env(vm)
+    if op == 9620 { return nffi_register(mut vm,views,a) }
+    let pointer = if op >= 9624 { b } else { a }
+    if !val_is_big(pointer) { vm_throw_type(mut vm,"Expected a bigint pointer"); return SLOT_UNDEF }
+    let view = nd_get(mut vm,views,nd_text(mut vm,pointer))
+    if !val_is_obj(view) { return nl_error(mut vm,"ERR_INVALID_ARG_VALUE","Expected a registered buffer address") }
+    if op < 9620 {
+        let methods = ["getInt8","getUint8","getInt16","getUint16","getInt32","getUint32","getBigInt64","getBigUint64","getFloat32","getFloat64","setInt8","setUint8","setInt16","setUint16","setInt32","setUint32","setBigInt64","setBigUint64","setFloat32","setFloat64"]
+        let method = methods[op-9600u64]
+        let offset = if val_is_undef(b) { val_u32(0) } else { b }
+        if op < 9610 { return nd_invoke(mut vm,view,method,[offset,SLOT_TRUE]) }
+        if val_is_undef(c) { vm_throw_type(mut vm,"Expected a value argument"); return SLOT_UNDEF }
+        return nd_invoke(mut vm,view,method,[offset,c,SLOT_TRUE])
+    }
+    let .Some(data) = bi_typed_view_of(vm,val_as_id(view)) else { vm_throw_type(mut vm,"Expected a DataView"); return SLOT_UNDEF }
+    if !bi_typed_view_fits(vm,data) { vm_throw_type(mut vm,"Detached view"); return SLOT_UNDEF }
+    let storage = data.store_id.to_u64()
+    let base = data.byte_offset
+    if op == 9623 {
+        let bytes: Vec<u8> = []
+        for i in 0u64..data.byte_len {
+            let byte = vm.heap.storages[storage].data[base+i]
+            if byte == 0 { break }
+            bytes.push(byte)
+        }
+        return nd_str(mut vm,std.text.from_utf8_lossy(bytes))
+    }
+    let size = if op >= 9624 { c } else { b }
+    if !val_is_num(size) || !(val_as_num(size) >= 0.0 && val_as_num(size) <= data.byte_len.to_f64() && val_as_num(size).floor() == val_as_num(size)) {
+        vm_throw_range(mut vm,"Length exceeds registered view")
+        return SLOT_UNDEF
+    }
+    let count = val_as_num(size).to_u64()
+    if op >= 9624 {
+        let raw = if op == 9627 {
+            if !val_is_str(a) { vm_throw_type(mut vm,"Expected a string"); return SLOT_UNDEF }
+            let text = std.bytes.of_str(nd_text(mut vm,a))
+            text.push(0u8)
+            move text
+        } else {
+            let .Some(input) = bi_typed_input_bytes(vm,a) else { vm_throw_type(mut vm,"Expected bytes"); return SLOT_UNDEF }
+            move input
+        }
+        if raw.len() > count { vm_throw_range(mut vm,"Insufficient destination size"); return SLOT_UNDEF }
+        for i in 0u64..raw.len() { vm.heap.storages[storage].data[base+i] = raw[i] }
+        return SLOT_UNDEF
+    }
+    let bytes: Vec<u8> = []
+    for i in 0u64..count { bytes.push(vm.heap.storages[storage].data[base+i]) }
+    let buf = nzzip_buf(mut vm,move bytes)
+    if op == 9622 { return nd_get(mut vm,buf,"buffer") }
+    buf
+}

@@ -1,0 +1,182 @@
+namespace ps
+
+// State symbols are unique to one session. Native constructors and methods
+// retain the same private environment as the lazy global bindings.
+priv fn ndom_private(mut vm: Vm) -> Slot {
+    let obj = nd_obj(mut vm)
+    vm.heap.objs[val_as_id(obj).to_u64()].proto = -1i32
+    obj
+}
+
+priv fn ndom_link(mut vm: Vm, target: Slot, parent: Slot) {
+    if val_is_obj(target) && val_is_obj(parent) {
+        vm.heap.objs[val_as_id(target).to_u64()].proto = val_as_id(parent).to_i32()
+    }
+}
+
+priv fn ndom_prop(mut vm: Vm, owner: Slot, key: str) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    if val_is_nullish(owner) { return SLOT_UNDEF }
+    nd_get(mut vm,owner,key)
+}
+
+priv fn ndom_flag(mut vm: Vm, owner: Slot, key: str) -> bool needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    let v = ndom_prop(mut vm,owner,key)
+    ops_truthy(vm,v)
+}
+
+priv fn ndom_slot(mut vm: Vm, env: Slot, owner: Slot) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    if !val_is_obj(owner) { return SLOT_UNDEF }
+    let sym = nd_get(mut vm,env,"slot")
+    if !val_is_sym(sym) { return SLOT_UNDEF }
+    let v = ops_get_prop(mut vm,owner,val_as_id(sym),true) ?? SLOT_UNDEF
+    nd_root(mut vm,v)
+}
+
+priv fn ndom_store(mut vm: Vm, env: Slot, owner: Slot, value: Slot) needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    let sym = nd_get(mut vm,env,"slot")
+    if val_is_sym(sym) && val_is_obj(owner) {
+        obj_define_prop(mut vm.heap,val_as_id(owner),val_as_id(sym),true,value,PROP_HIDDEN)
+    }
+}
+
+priv fn ndom_error(mut vm: Vm, kind: str, code: str, message: str) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    let maker = nd_internal(mut vm,"coded")
+    let cls = nd_global(mut vm,kind)
+    let c = nd_str(mut vm,code)
+    let text = nd_str(mut vm,message)
+    let err = nd_call(mut vm,maker,SLOT_UNDEF,[cls,c,text])
+    if !vm.has_exception { vm_throw(mut vm,err) }
+    SLOT_UNDEF
+}
+
+priv fn ndom_bad(mut vm: Vm, key: str, expected: str, value: Slot) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    let make = nd_internal(mut vm,"badType")
+    let field = nd_str(mut vm,key)
+    let type_name = nd_str(mut vm,expected)
+    let err = nd_call(mut vm,make,SLOT_UNDEF,[field,type_name,value])
+    if !vm.has_exception { vm_throw(mut vm,err) }
+    SLOT_UNDEF
+}
+
+priv fn ndom_method(mut vm: Vm, env: Slot, owner: Slot, name: str, op: u64, n: u8) {
+    let f = nd_closure(mut vm,name,op,n,env)
+    nd_hide(mut vm,owner,name,f)
+}
+
+priv fn ndom_access(mut vm: Vm, env: Slot, proto: Slot, name: str, op: u64, setter: bool) {
+    let f = nd_closure(mut vm,name,op,if setter { 1u8 } else { 0u8 },env)
+    let key = str_intern(mut vm.strs,name)
+    vm_define_accessor(mut vm,proto,key,false,f,setter)
+}
+
+priv fn ndom_field(mut vm: Vm, env: Slot, proto: Slot, name: str) {
+    let field = ndom_private(mut vm)
+    nd_set(mut vm,field,"env",env)
+    let key = nd_str(mut vm,name)
+    nd_set(mut vm,field,"field",key)
+    ndom_access(mut vm,field,proto,name,3520u64,false)
+}
+
+priv fn ndom_constant(mut vm: Vm, ctor: Slot, proto: Slot, name: str, value: f64) {
+    let key = str_intern(mut vm.strs,name)
+    for obj in [ctor,proto] { obj_define_prop(mut vm.heap,val_as_id(obj),key,false,val_num(value),PROP_ENUM | PROP_FIXED) }
+}
+
+priv const NDOM_CTORS: [str; 10] = ["DOMException","QuotaExceededError","Event","CustomEvent","MessageEvent","CloseEvent","ErrorEvent","EventTarget","AbortSignal","AbortController"]
+
+priv fn ndom_instance(mut vm: Vm, env: Slot, op: u64) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    let c = nd_get(mut vm,env,NDOM_CTORS[op - 3500u64])
+    let v = vm_new_instance(mut vm,c)
+    nd_root(mut vm,v)
+}
+
+priv fn ndom_module(mut vm: Vm, _name: str) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    let m = nd_obj(mut vm)
+    let env = ndom_private(mut vm)
+    let slot = sym_new(mut vm,.Some("event state"))
+    nd_set(mut vm,env,"slot",slot)
+    for i in 0u64..NDOM_CTORS.len() {
+        let name = NDOM_CTORS[i].clone()
+        let op = 3500u64+i
+        let packed = ((val_as_id(env).to_u64()+1u64) << 16u64) | op
+        let c = nd_ctor(mut vm,name,packed,if i >= 2 && i <= 6 { 1u8 } else { 0u8 })
+        let proto = nd_obj(mut vm)
+        nd_set(mut vm,env,name,c)
+        nd_set(mut vm,m,name,c)
+        nd_hide(mut vm,c,"prototype",proto)
+        nd_hide(mut vm,proto,"constructor",c)
+        let base = if i == 0 { nd_global(mut vm,"Error") }
+            else if i == 1 { nd_get(mut vm,env,"DOMException") }
+            else if i > 2 && i < 7 { nd_get(mut vm,env,"Event") }
+            else if i == 8 { nd_get(mut vm,env,"EventTarget") }
+            else { SLOT_UNDEF }
+        if val_is_obj(base) {
+            let base_proto = nd_get(mut vm,base,"prototype")
+            ndom_link(mut vm,c,base)
+            ndom_link(mut vm,proto,base_proto)
+        }
+        let tag = nd_str(mut vm,name)
+        obj_define_prop(mut vm.heap,val_as_id(proto),SYM_TO_STRING_TAG,true,tag,PROP_HIDDEN)
+        if i == 0 { ndom_codes(mut vm,c,proto) }
+        if i == 2 {
+            for field in ["type","target","currentTarget","srcElement","bubbles","cancelable","composed","defaultPrevented","returnValue","cancelBubble","timeStamp","eventPhase","isTrusted"] {
+                ndom_field(mut vm,env,proto,field)
+            }
+            ndom_access(mut vm,env,proto,"cancelBubble",3521u64,true)
+            ndom_method(mut vm,env,proto,"composedPath",3522u64,0u8)
+            ndom_method(mut vm,env,proto,"preventDefault",3523u64,0u8)
+            ndom_method(mut vm,env,proto,"stopPropagation",3524u64,0u8)
+            ndom_method(mut vm,env,proto,"stopImmediatePropagation",3525u64,0u8)
+            ndom_method(mut vm,env,proto,"initEvent",3526u64,1u8)
+            for pair in [("NONE",0.0f64),("CAPTURING_PHASE",1.0f64),("AT_TARGET",2.0f64),("BUBBLING_PHASE",3.0f64)] {
+                ndom_constant(mut vm,c,proto,pair.0,pair.1)
+            }
+        }
+        if i >= 3 && i <= 6 {
+            for field in ndom_fields(op) { ndom_field(mut vm,env,proto,field) }
+        }
+        if i == 7 {
+            ndom_method(mut vm,env,proto,"addEventListener",3512u64,2u8)
+            ndom_method(mut vm,env,proto,"removeEventListener",3513u64,2u8)
+            ndom_method(mut vm,env,proto,"dispatchEvent",3514u64,1u8)
+        }
+        if i == 8 {
+            ndom_field(mut vm,env,proto,"aborted")
+            ndom_field(mut vm,env,proto,"reason")
+            ndom_method(mut vm,env,proto,"throwIfAborted",3530u64,0u8)
+            ndom_method(mut vm,env,c,"abort",3531u64,0u8)
+            ndom_method(mut vm,env,c,"timeout",3532u64,1u8)
+            ndom_method(mut vm,env,c,"any",3533u64,1u8)
+            ndom_handler(mut vm,proto,"abort",SLOT_UNDEF)
+        }
+        if i == 9 {
+            ndom_field(mut vm,env,proto,"signal")
+            ndom_method(mut vm,env,proto,"abort",3534u64,0u8)
+        }
+    }
+    let handler = nd_closure(mut vm,"handler",3510u64,3u8,env)
+    nd_set(mut vm,m,"handler",handler)
+    let listeners = nd_closure(mut vm,"listeners",3511u64,1u8,env)
+    nd_set(mut vm,m,"listeners",listeners)
+    m
+}
+
+priv fn ndom_call(mut vm: Vm, op: u64, receiver: Slot, args: Vec<Slot>, ctor: bool) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    let env = nd_env(vm)
+    if op < 3510 {
+        if !ctor { vm_throw_type(mut vm,"Class constructor requires new"); return SLOT_UNDEF }
+        if op < 3502 { return ndom_exception(mut vm,env,op,args) }
+        if op < 3507 { return ndom_event(mut vm,env,op,args) }
+        if op == 3507 { return ndom_target(mut vm,env,op) }
+        if op == 3508 { return ndom_error(mut vm,"TypeError","ERR_ILLEGAL_CONSTRUCTOR","Illegal constructor") }
+        let controller = ndom_instance(mut vm,env,op)
+        let state = ndom_private(mut vm)
+        let signal = ndom_target(mut vm,env,3508u64)
+        nd_set(mut vm,state,"signal",signal)
+        ndom_store(mut vm,env,controller,state)
+        return controller
+    }
+    if op >= 3530 { return ndom_abort_call(mut vm,env,op,receiver,args) }
+    if op >= 3520 && op <= 3526 { return ndom_event_call(mut vm,env,op,receiver,args) }
+    ndom_listener_call(mut vm,env,op,receiver,args)
+}

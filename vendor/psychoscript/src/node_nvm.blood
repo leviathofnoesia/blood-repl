@@ -1,0 +1,366 @@
+namespace ps
+
+// `vm` keeps context state in the host VM.  A context is still an ordinary JavaScript object;
+// the state below only remembers the REPL cells that make top-level declarations survive a later
+// runInContext call.
+@derive(Copy)
+priv struct NvmGlobal {
+    key: u32
+    value: Slot
+}
+
+priv struct NvmSavedGlobals {
+    global_obj: u32
+    values: Vec<NvmGlobal>
+    cache_idx: u32
+    cache_val: Slot
+}
+
+priv fn nvm_context_key(context: Slot) -> str {
+    "!nvm.context.${val_as_id(context)}"
+}
+
+priv fn nvm_context_state(vm: Vm, context: Slot) -> Slot {
+    if !val_is_obj(context) { return SLOT_UNDEF }
+    vm.modules_loaded.lookup(nvm_context_key(context)) ?? SLOT_UNDEF
+}
+
+priv fn nvm_copy_global_properties(mut vm: Vm, target: Slot, source: Slot) {
+    if !val_is_obj(target) || !val_is_obj(source) { return }
+    let target_id = val_as_id(target)
+    let source_id = val_as_id(source)
+    for key in obj_own_keys(vm.heap,source_id,false,false) {
+        if obj_get_own(vm.heap,target_id,key.key,key.is_sym) is .Some(_) { continue }
+        if obj_get_own(vm.heap,source_id,key.key,key.is_sym) is .Some(prop) {
+            obj_define_prop(mut vm.heap,target_id,key.key,key.is_sym,prop.val,prop.flags)
+        }
+    }
+}
+
+priv fn nvm_context_new(mut vm: Vm, input: Slot) -> Slot {
+    let context = if val_is_undef(input) {
+        nd_obj(mut vm)
+    } else {
+        if !val_is_obj(input) {
+            vm_throw_type(mut vm,"The context must be an object")
+            return SLOT_UNDEF
+        }
+        input
+    }
+    let key = nvm_context_key(context)
+    if vm.modules_loaded.lookup(key) is .Some(_) { return context }
+
+    // Contexts get their own global properties, while retaining the same intrinsic objects and
+    // host registrations as the current VM.  No permission is added here: host calls still pass
+    // through the session's existing permission checks.
+    let state = nd_obj(mut vm)
+    let names = bi_core_new_array(mut vm)
+    nd_hide(mut vm,state,"context",context)
+    nd_hide(mut vm,state,"names",val_obj(names))
+    let main_global = val_obj(vm.global_obj)
+    nvm_copy_global_properties(mut vm,context,main_global)
+    let global = nd_str(mut vm,"globalThis")
+    obj_define_prop(mut vm.heap,val_as_id(context),val_as_id(global),false,context,PROP_HIDDEN)
+    let node_global = nd_str(mut vm,"global")
+    obj_define_prop(mut vm.heap,val_as_id(context),val_as_id(node_global),false,context,PROP_HIDDEN)
+    vm.modules_loaded.insert(key,state)
+    vm.module_roots.push(state)
+    context
+}
+
+priv fn nvm_context_names(mut vm: Vm, state: Slot) -> Vec<ReplName>
+    needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    let names: Vec<ReplName> = []
+    let raw = nd_get(mut vm,state,"names")
+    let entries = bi_core_array_like(mut vm,raw) ?? []
+    for entry in entries {
+        if !val_is_obj(entry) { continue }
+        let name = nd_get(mut vm,entry,"name")
+        let cell = nd_get(mut vm,entry,"cell")
+        if !val_is_str(name) || !val_is_num(cell) { continue }
+        let constant = nd_get(mut vm,entry,"constant")
+        names.push(ReplName {
+            name: val_as_id(name)
+            cell: val_as_num(cell).to_u32()
+            constant: ops_truthy(vm,constant)
+        })
+    }
+    names
+}
+
+priv fn nvm_save_context_names(mut vm: Vm, state: Slot, names: Vec<ReplName>) {
+    let array = bi_core_new_array(mut vm)
+    for name in names {
+        let entry = nd_obj(mut vm)
+        nd_set(mut vm,entry,"name",val_str(name.name))
+        nd_set(mut vm,entry,"cell",val_num(name.cell.to_f64()))
+        nd_set(mut vm,entry,"constant",val_bool(name.constant))
+        bi_core_array_push(mut vm,array,entry)
+    }
+    nd_hide(mut vm,state,"names",val_obj(array))
+}
+
+priv fn nvm_saved_globals(mut vm: Vm) -> Vec<NvmGlobal> {
+    let values: Vec<NvmGlobal> = []
+    for key in vm.globals.keys() {
+        if vm.globals.lookup(key) is .Some(value) {
+            values.push(NvmGlobal { key: key, value: value })
+        }
+    }
+    values
+}
+
+priv fn nvm_enter_context(mut vm: Vm, context: Slot) -> NvmSavedGlobals
+    needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    let saved = NvmSavedGlobals {
+        global_obj: vm.global_obj
+        values: nvm_saved_globals(mut vm)
+        cache_idx: vm.glob_cache_idx
+        cache_val: vm.glob_cache_val
+    }
+    vm.global_obj = val_as_id(context)
+    vm.globals = Map.new<u32, Slot>()
+    let i = 0u64
+    while i < saved.values.len() {
+        let item = saved.values[i]
+        vm.globals.insert(item.key,item.value)
+        i += 1u64
+    }
+    for key in obj_own_keys(vm.heap,vm.global_obj,false,false) {
+        if !key.is_sym {
+            let value = ops_get_prop(mut vm,context,key.key,false) ?? SLOT_UNDEF
+            vm.globals.insert(key.key,value)
+        }
+    }
+    let global_key = str_intern(mut vm.strs,"globalThis")
+    vm.globals.insert(global_key,context)
+    let node_global_key = str_intern(mut vm.strs,"global")
+    vm.globals.insert(node_global_key,context)
+    vm.glob_cache_idx = 0xffff_ffffu32
+    vm.glob_cache_val = SLOT_UNDEF
+    saved
+}
+
+priv fn nvm_leave_context(mut vm: Vm, saved: NvmSavedGlobals) {
+    vm.global_obj = saved.global_obj
+    vm.globals = Map.new<u32, Slot>()
+    for item in saved.values { vm.globals.insert(item.key,item.value) }
+    vm.glob_cache_idx = saved.cache_idx
+    vm.glob_cache_val = saved.cache_val
+}
+
+priv fn nvm_publish_names(mut vm: Vm, context: Slot, names: Vec<ReplName>) {
+    for name in names {
+        if name.cell.to_u64() >= vm.cells.len() { continue }
+        let value = vm.cells[name.cell.to_u64()]
+        obj_define_prop(mut vm.heap,val_as_id(context),name.name,false,value,PROP_DEFAULT)
+    }
+}
+
+// Compile and execute a script directly in the VM.  This follows the REPL compiler path instead
+// of constructing JavaScript source wrappers, so declarations, closures and host permissions keep
+// their normal VM behavior.
+priv fn nvm_execute(mut vm: Vm, source: str, filename: str, context: Slot) -> Slot
+    needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    let state = nvm_context_state(vm,context)
+    if !val_is_obj(state) { vm_throw_type(mut vm,"The object is not a contextified object"); return SLOT_UNDEF }
+    let names = nvm_context_names(mut vm,state)
+    let old_names = names.len()
+    let base = vm.cells.len().to_u32()
+    let parsed = ps_parse_program(source,vm.limits.max_source_bytes)
+    if !parsed.ok {
+        vm_throw_syntax(mut vm,parsed.error.message)
+        return SLOT_UNDEF
+    }
+    let comp = repl_compile_ast(parsed.arena,parsed.body_start,parsed.body_len,source,filename,
+        vm.labels.cfg.enabled,false,[],mut vm.strs,true,mut names,base)
+    if !comp.ok {
+        vm_throw_syntax(mut vm,comp.error.message)
+        return SLOT_UNDEF
+    }
+    for i in old_names..names.len() {
+        vm.cells.push(SLOT_UNINIT)
+        vm.pinned.push(names[i].cell)
+    }
+    let entry = vm_merge_module_program(mut vm,move comp.program,filename,source)
+    let saved = nvm_enter_context(mut vm,context)
+    let value = vm_exec_module_sync(mut vm,entry) ?? SLOT_UNDEF
+    nvm_leave_context(mut vm,saved)
+    if vm.has_exception || vm.has_fatal { return SLOT_UNDEF }
+    nvm_save_context_names(mut vm,state,names)
+    let published = nvm_context_names(mut vm,state)
+    nvm_publish_names(mut vm,context,published)
+    value
+}
+
+priv fn nvm_script_source(mut vm: Vm, script: Slot) -> str
+    needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    nd_text(mut vm,nd_get(mut vm,script,"source"))
+}
+
+priv fn nvm_script_new(mut vm: Vm, args: Vec<Slot>, ctor: bool) -> Slot
+    needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    if !ctor { vm_throw_type(mut vm,"Class constructor Script cannot be invoked without 'new'"); return SLOT_UNDEF }
+    let source = bi_core_arg(args,0u64)
+    if !val_is_str(source) {
+        vm_throw_type(mut vm,"The code argument must be a string")
+        return SLOT_UNDEF
+    }
+    let text = str_get_utf8(vm.strs,val_as_id(source))
+    let parsed = ps_parse_program(text,vm.limits.max_source_bytes)
+    if !parsed.ok { vm_throw_syntax(mut vm,parsed.error.message); return SLOT_UNDEF }
+    let options = bi_core_arg(args,1u64)
+    if !val_is_undef(options) && !val_is_null(options) && !val_is_obj(options) {
+        vm_throw_type(mut vm,"The options argument must be an object")
+        return SLOT_UNDEF
+    }
+    let filename = if val_is_obj(options) {
+        let value = nd_get(mut vm,options,"filename")
+        if val_is_undef(value) { "evalmachine.<anonymous>" } else { nd_text(mut vm,value) }
+    } else { "evalmachine.<anonymous>" }
+    let script = nd_obj(mut vm)
+    let vm_module = nd_load(mut vm,"vm")
+    let constructor = nd_get(mut vm,vm_module,"Script")
+    let prototype = nd_get(mut vm,constructor,"prototype")
+    if val_is_obj(prototype) {
+        vm.heap.objs[val_as_id(script).to_u64()].proto = val_as_id(prototype).to_i32()
+    }
+    let filename_slot = nd_str(mut vm,filename)
+    nd_hide(mut vm,script,"source",source)
+    nd_hide(mut vm,script,"filename",filename_slot)
+    nd_hide(mut vm,script,"isScript",SLOT_TRUE)
+    script
+}
+
+priv fn nvm_script_check(mut vm: Vm, script: Slot) -> bool
+    needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    val_is_obj(script) && ops_truthy(vm,nd_get(mut vm,script,"isScript"))
+}
+
+priv fn nvm_run_script(mut vm: Vm, script: Slot, context: Slot, options: Slot) -> Slot
+    needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    if !nvm_script_check(mut vm,script) {
+        vm_throw_type(mut vm,"Script method called on incompatible receiver")
+        return SLOT_UNDEF
+    }
+    if !val_is_undef(options) && !val_is_null(options) && !val_is_obj(options) {
+        vm_throw_type(mut vm,"The options argument must be an object")
+        return SLOT_UNDEF
+    }
+    let source = nvm_script_source(mut vm,script)
+    let filename = nd_text(mut vm,nd_get(mut vm,script,"filename"))
+    let changed_timeout = false
+    let old_has_timeout = vm.limits.has_timeout_ms
+    let old_timeout = vm.limits.timeout_ms
+    let old_start = vm.start_ns
+    let old_slice = vm.slice_start_ns
+    if val_is_obj(options) {
+        let timeout = nd_get(mut vm,options,"timeout")
+        if val_is_num(timeout) {
+            let ms = val_as_num(timeout)
+            if ms < 1.0 || ms > 4294967295.0 || ms != ms.trunc() {
+                vm_throw_range(mut vm,"timeout must be a positive number")
+                return SLOT_UNDEF
+            }
+            // Nested scripts may shorten the submission deadline, never extend it.
+            let now = vm_mono_ns()
+            let elapsed = if now > old_start { (now-old_start) / 1000000u64 } else { 0u64 }
+            if !old_has_timeout || (elapsed < old_timeout && ms.to_u64() < old_timeout-elapsed) {
+                vm.limits.has_timeout_ms = true
+                vm.limits.timeout_ms = ms.to_u64()
+                vm.start_ns = now
+                vm.slice_start_ns = now
+                changed_timeout = true
+            }
+        }
+    }
+    let result = nvm_execute(mut vm,source,filename,context)
+    if changed_timeout {
+        vm.limits.has_timeout_ms = old_has_timeout
+        vm.limits.timeout_ms = old_timeout
+        vm.start_ns = old_start
+        vm.slice_start_ns = old_slice
+    }
+    result
+}
+
+priv fn nvm_module(mut vm: Vm, _name: str) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    let api = nd_obj(mut vm)
+    let script_ctor = nd_ctor(mut vm,"Script",9000u64,2u8)
+    let constants = nd_obj(mut vm)
+    let symbol = nd_global(mut vm,"Symbol")
+    for item in [("USE_MAIN_CONTEXT_DEFAULT_LOADER","vm_dynamic_import_main_context_default"),("DONT_CONTEXTIFY","vm_context_no_contextify")] {
+        nd_set(mut vm,constants,item.0,nd_call(mut vm,symbol,SLOT_UNDEF,[nd_str(mut vm,item.1)]))
+    }
+    nd_set(mut vm,api,"constants",constants)
+    let script_proto = nd_obj(mut vm)
+    nd_hide(mut vm,script_ctor,"prototype",script_proto)
+    nd_hide(mut vm,script_proto,"constructor",script_ctor)
+    nd_method(mut vm,script_proto,"runInContext",9005u64,2u8)
+    nd_method(mut vm,script_proto,"runInNewContext",9006u64,2u8)
+    nd_method(mut vm,script_proto,"runInThisContext",9007u64,1u8)
+    nd_set(mut vm,api,"Script",script_ctor)
+    nd_method(mut vm,api,"createScript",9009u64,2u8)
+    nd_method(mut vm,api,"compileFunction",9516,2)
+    nd_method(mut vm,api,"measureMemory",9517,0)
+    nd_method(mut vm,api,"createContext",9001u64,1u8)
+    nd_method(mut vm,api,"isContext",9002u64,1u8)
+    nd_method(mut vm,api,"runInContext",9003u64,3u8)
+    nd_method(mut vm,api,"runInNewContext",9004u64,3u8)
+    nd_method(mut vm,api,"runInThisContext",9008u64,2u8)
+    api
+}
+
+priv fn nvm_call(mut vm: Vm, op: u64, receiver: Slot, args: Vec<Slot>, ctor: bool) -> Slot
+    needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    let a = bi_core_arg(args,0u64)
+    let b = bi_core_arg(args,1u64)
+    if op == 9009 { return nvm_script_new(mut vm,args,true) }
+    if op == 9000 { return nvm_script_new(mut vm,args,ctor) }
+    if op == 9001 { return nvm_context_new(mut vm,a) }
+    if op == 9002 { return val_bool(val_is_obj(a) && val_is_obj(nvm_context_state(vm,a))) }
+    if op == 9003 {
+        let script = nvm_script_new(mut vm,[a,bi_core_arg(args,2u64)],true)
+        if vm.has_exception { return SLOT_UNDEF }
+        if !val_is_obj(b) || !val_is_obj(nvm_context_state(vm,b)) {
+            vm_throw_type(mut vm,"The object is not a contextified object")
+            return SLOT_UNDEF
+        }
+        return nvm_run_script(mut vm,script,b,bi_core_arg(args,2u64))
+    }
+    if op == 9004 {
+        let context = nvm_context_new(mut vm,b)
+        if vm.has_exception { return SLOT_UNDEF }
+        let script = nvm_script_new(mut vm,[a,bi_core_arg(args,2u64)],true)
+        if vm.has_exception { return SLOT_UNDEF }
+        return nvm_run_script(mut vm,script,context,bi_core_arg(args,2u64))
+    }
+    if op == 9005 {
+        if !nvm_script_check(mut vm,receiver) { vm_throw_type(mut vm,"Script method called on incompatible receiver"); return SLOT_UNDEF }
+        if !val_is_obj(a) || !val_is_obj(nvm_context_state(vm,a)) { vm_throw_type(mut vm,"The object is not a contextified object"); return SLOT_UNDEF }
+        return nvm_run_script(mut vm,receiver,a,b)
+    }
+    if op == 9006 {
+        if !nvm_script_check(mut vm,receiver) { vm_throw_type(mut vm,"Script method called on incompatible receiver"); return SLOT_UNDEF }
+        let context = nvm_context_new(mut vm,a)
+        if vm.has_exception { return SLOT_UNDEF }
+        return nvm_run_script(mut vm,receiver,context,b)
+    }
+    if op == 9007 {
+        if !nvm_script_check(mut vm,receiver) { vm_throw_type(mut vm,"Script method called on incompatible receiver"); return SLOT_UNDEF }
+        let context = val_obj(vm.global_obj)
+        if !val_is_obj(nvm_context_state(vm,context)) { nvm_context_new(mut vm,context) }
+        return nvm_run_script(mut vm,receiver,context,a)
+    }
+    if op == 9008 {
+        let source = a
+        if !val_is_str(source) { vm_throw_type(mut vm,"The code argument must be a string"); return SLOT_UNDEF }
+        let script = nvm_script_new(mut vm,[source,b],true)
+        if vm.has_exception { return SLOT_UNDEF }
+        let context = val_obj(vm.global_obj)
+        if !val_is_obj(nvm_context_state(vm,context)) { nvm_context_new(mut vm,context) }
+        return nvm_run_script(mut vm,script,context,b)
+    }
+    vm_throw_type(mut vm,"Unknown vm operation")
+    SLOT_UNDEF
+}

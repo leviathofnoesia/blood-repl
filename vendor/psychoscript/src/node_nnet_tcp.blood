@@ -1,0 +1,216 @@
+namespace ps
+
+priv fn nn_tcp_init(mut vm: Vm, s: Slot, opts: Slot) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    let stream = nd_load(mut vm,"stream")
+    let duplex = nd_get(mut vm,stream,"Duplex")
+    let settings = nd_obj(mut vm)
+    if val_is_obj(opts) { let _ = bi_core_object_assign(mut vm,[settings,opts]) }
+    let half = nn_truth(mut vm,settings,"allowHalfOpen")
+    nd_set(mut vm,settings,"allowHalfOpen",val_bool(half))
+    let _ = nd_call(mut vm,duplex,s,[settings])
+    for key in ["_id","bytesRead","bytesWritten","timeout"] { nd_set(mut vm,s,key,val_num(0.0)) }
+    nd_set(mut vm,s,"connecting",SLOT_FALSE)
+    let receive = nn_bind(mut vm,s,3030u64,[])
+    nd_set(mut vm,s,"_receive",receive)
+    s
+}
+
+priv fn nn_attach(mut vm: Vm, s: Slot, id: Slot, pipe: Slot) needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    nd_set(mut vm,s,"_id",id)
+    let receive = nd_get(mut vm,s,"_receive")
+    let _ = nn_loop(mut vm,"adopt",[id,receive])
+    if !ops_truthy(vm,pipe) {
+        let local = nd_invoke(mut vm,s,"address",[])
+        let raw = nn_op(mut vm,"name",id,[val_num(1.0)])
+        let remote = nn_socket(mut vm,"address",[raw])
+        for item in [("local",local),("remote",remote)] {
+            for field in [("Address","address"),("Port","port"),("Family","family")] {
+                let v = if val_is_obj(item.1) { nd_get(mut vm,item.1,field.1) } else { SLOT_UNDEF }
+                let key = "${item.0}${field.0}"
+                nd_set(mut vm,s,key,v)
+            }
+        }
+        let delay = nd_get(mut vm,s,"_delay")
+        if !val_is_nullish(delay) { let _ = nd_invoke(mut vm,s,"setNoDelay",[delay]) }
+        let keep = nd_get(mut vm,s,"_keep")
+        if ops_truthy(vm,keep) {
+            let values = bi_core_array_like(mut vm,keep) ?? []
+            let _ = nd_invoke(mut vm,s,"setKeepAlive",values)
+        }
+    }
+    nd_set(mut vm,s,"connecting",SLOT_FALSE)
+    nn_touch(mut vm,s)
+    let _ = nd_invoke(mut vm,s,"_read",[])
+}
+
+priv fn nn_connect(mut vm: Vm, s: Slot, args: Vec<Slot>) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    let opts = nn_options(mut vm,args)
+    if vm.has_exception { return SLOT_UNDEF }
+    if nn_truth(mut vm,s,"connecting") || nn_truth(mut vm,s,"_id") {
+        return nn_throw(mut vm,"ERR_SOCKET_ALREADY_BOUND","Socket already connected")
+    }
+    let cb = nd_get(mut vm,opts,"cb")
+    if ops_truthy(vm,cb) { nn_event(mut vm,s,"once","connect",[cb]) }
+    nd_set(mut vm,s,"connecting",SLOT_TRUE)
+    let delay = nd_get(mut vm,opts,"noDelay")
+    if !val_is_nullish(delay) { nd_set(mut vm,s,"_delay",delay) }
+    if nn_truth(mut vm,opts,"keepAlive") {
+        let ms = nd_get(mut vm,opts,"keepAliveInitialDelay")
+        let keep = nn_list(mut vm,[SLOT_TRUE,ms])
+        nd_set(mut vm,s,"_keep",keep)
+    }
+    let timeout = nd_get(mut vm,opts,"timeout")
+    if ops_truthy(vm,timeout) { let _ = nd_invoke(mut vm,s,"setTimeout",[timeout]) }
+    let done = nn_bind(mut vm,s,3031u64,[opts])
+    nn_resolve(mut vm,opts,false,done)
+    s
+}
+
+priv fn nn_attempt(mut vm: Vm, s: Slot, opts: Slot, hosts: Slot) needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    if nn_truth(mut vm,s,"destroyed") { return }
+    let host = nd_invoke(mut vm,hosts,"shift",[])
+    let pipe = !val_is_nullish(nd_get(mut vm,opts,"path"))
+    let receiver = nd_get(mut vm,s,"_receive")
+    let kind = if pipe { 2.0f64 } else { 1.0f64 }
+    let raw = nn_loop(mut vm,"open",[val_num(kind),val_num(0.0),receiver])
+    let id = nn_checked(mut vm,raw,"socket")
+    if !vm.has_exception {
+        nd_set(mut vm,s,"_id",id)
+        let local = nd_get(mut vm,opts,"localAddress")
+        let p = nd_get(mut vm,opts,"localPort")
+        if ops_truthy(vm,local) || ops_truthy(vm,p) {
+            let port = nn_or(vm,p,val_num(0.0))
+            if !ops_truthy(vm,local) {
+                let family = nn_socket(mut vm,"isIP",[host])
+                local = nd_str(mut vm,if family.raw == val_num(6.0).raw { "::" } else { "0.0.0.0" })
+            }
+            let bind = nn_op(mut vm,"bind",id,[local,port,val_num(0.0)])
+            let _ = nn_checked(mut vm,bind,"bind")
+        }
+        let done = nn_bind(mut vm,s,3032u64,[opts,hosts,host,id,val_bool(pipe)])
+        let port = nd_get(mut vm,opts,"port")
+        let number = nn_or(vm,port,val_num(0.0))
+        nn_request(mut vm,"connect",id,[host,number],done)
+    }
+    if vm.has_exception {
+        let err = nn_exception(mut vm)
+        let _ = nd_invoke(mut vm,s,"destroy",[err])
+    }
+}
+
+priv fn nn_connected(mut vm: Vm, s: Slot, args: Vec<Slot>) needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    if nn_truth(mut vm,s,"destroyed") { return }
+    let opts = args[0u64]
+    let hosts = args[1u64]
+    let id = args[3u64]
+    let err = bi_core_arg(args,5u64)
+    if ops_truthy(vm,err) {
+        if nn_truth(mut vm,hosts,"length") {
+            let _ = nn_loop(mut vm,"close",[id])
+            nd_set(mut vm,s,"_id",val_num(0.0))
+            nn_attempt(mut vm,s,opts,hosts)
+            return
+        }
+        let port = nd_get(mut vm,opts,"port")
+        nd_set(mut vm,err,"address",args[2u64])
+        nd_set(mut vm,err,"port",port)
+        let _ = nd_invoke(mut vm,s,"destroy",[err])
+        return
+    }
+    let _ = nd_invoke(mut vm,s,"_attach",[id,args[4u64]])
+    nn_event(mut vm,s,"emit","connect",[])
+    nn_event(mut vm,s,"emit","ready",[])
+}
+
+priv fn nn_receive(mut vm: Vm, s: Slot, kind: Slot, status: Slot, data: Slot) needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    if nn_truth(mut vm,s,"destroyed") || kind.raw != val_num(1.0).raw || !val_is_num(status) { return }
+    let n = val_as_num(status)
+    if n == -4095.0 {
+        nd_set(mut vm,s,"_reading",SLOT_FALSE)
+        let _ = nd_invoke(mut vm,s,"push",[SLOT_NULL])
+    } else if n < 0.0 {
+        let err = nn_error(mut vm,status,"read")
+        let _ = nd_invoke(mut vm,s,"destroy",[err])
+    } else {
+        nn_touch(mut vm,s)
+        nn_add(mut vm,s,"bytesRead",n)
+        let b = nd_global(mut vm,"Buffer")
+        let bytes = nd_invoke(mut vm,b,"from",[data])
+        let more = nd_invoke(mut vm,s,"push",[bytes])
+        if !ops_truthy(vm,more) {
+            let id = nd_get(mut vm,s,"_id")
+            let _ = nn_op(mut vm,"read",id,[val_num(0.0)])
+            nd_set(mut vm,s,"_reading",SLOT_FALSE)
+        }
+    }
+}
+
+priv fn nn_read(mut vm: Vm, s: Slot, id: Slot) needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    if !ops_truthy(vm,id) || nn_truth(mut vm,s,"_reading") || nn_truth(mut vm,s,"connecting") || nn_truth(mut vm,s,"destroyed") { return }
+    let r = nn_op(mut vm,"read",id,[val_num(1.0)])
+    let _ = nn_checked(mut vm,r,"read")
+    if vm.has_exception {
+        let err = nn_exception(mut vm)
+        let _ = nd_invoke(mut vm,s,"destroy",[err])
+    } else { nd_set(mut vm,s,"_reading",SLOT_TRUE) }
+}
+
+priv fn nn_write(mut vm: Vm, s: Slot, id: Slot, final_write: bool, args: Vec<Slot>) needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    let cb = bi_core_arg(args,if final_write { 0u64 } else { 2u64 })
+    if nn_truth(mut vm,s,"connecting") {
+        if !final_write { nd_set(mut vm,s,"_pending",cb) }
+        let next = nn_bind(mut vm,s,if final_write { 3034u64 } else { 3033u64 },args.clone())
+        nn_event(mut vm,s,"once","connect",[next])
+        return
+    }
+    if !ops_truthy(vm,id) {
+        if final_write { let _ = nd_call(mut vm,cb,SLOT_UNDEF,[]) }
+        else {
+            let err = nn_coded(mut vm,"ERR_SOCKET_CLOSED","Socket is closed")
+            let _ = nd_call(mut vm,cb,SLOT_UNDEF,[err])
+        }
+        return
+    }
+    let done = nn_bind(mut vm,cb,3035u64,[])
+    if final_write { nn_request(mut vm,"shutdown",id,[],done); return }
+    let b = bi_core_arg(args,0u64)
+    let n = nn_num(mut vm,b,"length")
+    if n == 0.0 { let _ = nd_call(mut vm,cb,SLOT_UNDEF,[]); return }
+    nn_add(mut vm,s,"bytesWritten",n)
+    nn_touch(mut vm,s)
+    nn_request(mut vm,"write",id,[b],done)
+}
+
+priv fn nn_touch(mut vm: Vm, s: Slot) needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    let timeout = nn_num(mut vm,s,"timeout")
+    let handle = nd_get(mut vm,s,"_timer")
+    if !val_is_nullish(handle) {
+        let clear = nd_global(mut vm,"clearTimeout")
+        let _ = nd_call(mut vm,clear,SLOT_UNDEF,[handle])
+        nd_set(mut vm,s,"_timer",SLOT_UNDEF)
+    }
+    if timeout > 0.0 {
+        let setter = nd_global(mut vm,"setTimeout")
+        let cb = nn_bind(mut vm,s,3036u64,[])
+        let timer = nd_call(mut vm,setter,SLOT_UNDEF,[cb,val_num(timeout)])
+        nd_set(mut vm,s,"_timer",timer)
+    }
+}
+
+priv fn nn_destroy(mut vm: Vm, s: Slot, id: Slot, error: Slot, cb: Slot) needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    nd_set(mut vm,s,"connecting",SLOT_FALSE)
+    let handle = nd_get(mut vm,s,"_timer")
+    let clear = nd_global(mut vm,"clearTimeout")
+    let _ = nd_call(mut vm,clear,SLOT_UNDEF,[handle])
+    if ops_truthy(vm,id) {
+        let _ = nn_loop(mut vm,"close",[id])
+        nd_set(mut vm,s,"_id",val_num(0.0))
+    }
+    let pending = nd_get(mut vm,s,"_pending")
+    if ops_truthy(vm,pending) {
+        nd_set(mut vm,s,"_pending",SLOT_NULL)
+        let e = if ops_truthy(vm,error) { error } else { nn_coded(mut vm,"ERR_SOCKET_CLOSED","Socket is closed") }
+        let _ = nd_call(mut vm,pending,SLOT_UNDEF,[e])
+    }
+    let _ = nd_call(mut vm,cb,SLOT_UNDEF,[error])
+}

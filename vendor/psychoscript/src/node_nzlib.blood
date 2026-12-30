@@ -1,0 +1,234 @@
+namespace ps
+
+// Each operation family reserves one slot per codec, keeping the stream and
+// callback variants on the same validation and host paths as the sync API.
+priv const NZ_OPS: [str; 9] = ["gzip","gunzip","deflate","inflate","deflateRaw","inflateRaw","unzip","zstdCompress","zstdDecompress"]
+priv const NZ_NAMES: [str; 9] = ["Gzip","Gunzip","Deflate","Inflate","DeflateRaw","InflateRaw","Unzip","ZstdCompress","ZstdDecompress"]
+priv const NZ_LIMIT: f64 = 67108864.0
+
+priv fn nzlib_module(mut vm: Vm, name: str) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    let api = nd_obj(mut vm)
+    if name == "stream/consumers" {
+        let names = ["arrayBuffer","blob","buffer","bytes","text","json"]
+        for i in 0u64..6u64 { nd_method(mut vm,api,names[i],1870u64+i,1u8) }
+        return api
+    }
+    let stream = nd_load(mut vm,"stream")
+    let transform = nd_get(mut vm,stream,"Transform")
+    let parent = nd_get(mut vm,transform,"prototype")
+    let table = nd_load(mut vm,"internal/constants")
+    let constants = nd_get(mut vm,table,"zlib")
+    if vm.has_exception || !val_is_obj(constants) || !val_is_obj(parent) { return SLOT_UNDEF }
+    let codes = nd_obj(mut vm)
+    nd_set(mut vm,api,"constants",constants)
+    nd_set(mut vm,api,"codes",codes)
+    nd_method(mut vm,api,"crc32",1862u64,1u8)
+    for key in ops_own_keys_canonical(vm,val_as_id(constants),false,false) {
+        if obj_get_own(vm.heap,val_as_id(constants),key.key,false) is .Some(prop) {
+            obj_define_prop(mut vm.heap,val_as_id(api),key.key,false,prop.val,PROP_FIXED)
+        }
+    }
+    for key in ["Z_OK","Z_STREAM_END","Z_NEED_DICT","Z_ERRNO","Z_STREAM_ERROR","Z_DATA_ERROR","Z_MEM_ERROR","Z_BUF_ERROR","Z_VERSION_ERROR"] {
+        let value = nd_get(mut vm,constants,key)
+        let num = nd_text(mut vm,value)
+        let label = nd_str(mut vm,key)
+        nd_set(mut vm,codes,key,value)
+        nd_set(mut vm,codes,num,label)
+    }
+    for i in 0u64..9u64 {
+        let op = NZ_OPS[i]
+        let cls = NZ_NAMES[i]
+        nd_method(mut vm,api,"${op}Sync",1800u64+i,2u8)
+        nd_method(mut vm,api,op,1810u64+i,3u8)
+        let ctor = nd_ctor(mut vm,cls,1830u64+i,0u8)
+        let proto = nd_obj(mut vm)
+        vm.heap.objs[val_as_id(ctor)].proto = val_as_id(transform).to_i32()
+        vm.heap.objs[val_as_id(proto)].proto = val_as_id(parent).to_i32()
+        nd_hide(mut vm,ctor,"prototype",proto)
+        nd_hide(mut vm,proto,"constructor",ctor)
+        bi_core_method(mut vm,val_as_id(proto),"_transform",BI_GLOBAL_FN,1860i64,3u8)
+        bi_core_method(mut vm,val_as_id(proto),"_flush",BI_GLOBAL_FN,1850i64+i.to_i64(),1u8)
+        bi_core_method(mut vm,val_as_id(proto),"close",BI_GLOBAL_FN,1861i64,1u8)
+        nd_set(mut vm,api,cls,ctor)
+        nd_method(mut vm,api,"create${cls}",1840u64+i,1u8)
+    }
+    nzzip_module(mut vm,api)
+    api
+}
+
+priv fn nzlib_bytes(mut vm: Vm, value: Slot) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    let buffer = nd_global(mut vm,"Buffer")
+    if val_is_str(value) || bi_typed_array_buffer_of(vm,value) is .Some(_) {
+        return nd_invoke(mut vm,buffer,"from",[value])
+    }
+    if val_is_obj(value) && bi_typed_view_of(vm,val_as_id(value)) is .Some(_) {
+        let backing = nd_get(mut vm,value,"buffer")
+        let start = nd_get(mut vm,value,"byteOffset")
+        let length = nd_get(mut vm,value,"byteLength")
+        return nd_invoke(mut vm,buffer,"from",[backing,start,length])
+    }
+    let bad = nd_internal(mut vm,"badType")
+    let arg = nd_str(mut vm,"buffer")
+    let kind = nd_str(mut vm,"a string, ArrayBuffer or view")
+    let err = nd_call(mut vm,bad,SLOT_UNDEF,[arg,kind,value])
+    if !vm.has_exception { vm_throw(mut vm,err) }
+    SLOT_UNDEF
+}
+
+priv fn nzlib_error(mut vm: Vm, kind: str, code: str, detail: str) -> Slot {
+    let e = vm_make_error(mut vm,kind,detail)
+    let c = nd_str(mut vm,code)
+    nd_set(mut vm,e,"code",c)
+    e
+}
+
+priv fn nzlib_take_error(mut vm: Vm) -> Slot {
+    let e = vm.exception
+    vm.stack.push(e)
+    vm.exception = SLOT_UNDEF
+    vm.has_exception = false
+    e
+}
+
+priv fn nzlib_codec(mut vm: Vm, index: u64, data: Slot, options: Slot) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    let need = nd_internal(mut vm,"need")
+    if index == 1862 {
+        let seed = if val_is_undef(options) { val_num(0.0) } else { options }
+        let label = nd_str(mut vm,"value")
+        let _ = nd_invoke(mut vm,need,"int",[seed,label,val_num(0.0),val_num(4294967295.0)])
+        if vm.has_exception { return SLOT_UNDEF }
+        let bytes = nzlib_bytes(mut vm,data)
+        if vm.has_exception { return SLOT_UNDEF }
+        let mode = nd_str(mut vm,"crc32")
+        return nd_host(mut vm,"compression",[mode,bytes,seed,val_num(0.0)])
+    }
+    let bytes = nzlib_bytes(mut vm,data)
+    if vm.has_exception { return SLOT_UNDEF }
+    let opts = if val_is_undef(options) { nd_obj(mut vm) } else { options }
+    let level = nd_get(mut vm,opts,"level")
+    let max = nd_get(mut vm,opts,"maxOutputLength")
+    if vm.has_exception { return SLOT_UNDEF }
+    if val_is_nullish(level) { level = val_num(-1.0) }
+    if val_is_nullish(max) { max = val_num(NZ_LIMIT) }
+    let key = nd_str(mut vm,"options.level")
+    let _ = nd_invoke(mut vm,need,"int",[level,key,val_num(-1.0),val_num(9.0)])
+    if vm.has_exception { return SLOT_UNDEF }
+    let bound = nd_str(mut vm,"options.maxOutputLength")
+    let _ = nd_invoke(mut vm,need,"int",[max,bound,val_num(1.0)])
+    if vm.has_exception { return SLOT_UNDEF }
+    if !val_is_nullish(nd_get(mut vm,opts,"dictionary")) {
+        let err = nzlib_error(mut vm,"Error","ERR_FEATURE_UNAVAILABLE","Preset dictionaries are unsupported")
+        vm_throw(mut vm,err)
+        return SLOT_UNDEF
+    }
+    if vm.has_exception { return SLOT_UNDEF }
+    if val_as_num(level) == -1.0 { level = val_num(6.0) }
+    if val_as_num(max) > NZ_LIMIT { max = val_num(NZ_LIMIT) }
+    let codec = NZ_OPS[index].clone()
+    if codec == "unzip" {
+        let a = nd_get(mut vm,bytes,"0")
+        let b = nd_get(mut vm,bytes,"1")
+        codec = if a.raw == val_num(31.0).raw && b.raw == val_num(139.0).raw { "gunzip" } else { "inflate" }
+    }
+    let mode = nd_str(mut vm,codec)
+    let result = nd_host(mut vm,"compression",[mode,bytes,level,max])
+    if vm.has_exception {
+        let err = nzlib_take_error(mut vm)
+        if val_is_obj(err) && val_is_undef(nd_get(mut vm,err,"code")) {
+            let code = nd_str(mut vm,"Z_DATA_ERROR")
+            nd_set(mut vm,err,"code",code)
+        }
+        vm_throw(mut vm,err)
+        return SLOT_UNDEF
+    }
+    let buffer = nd_global(mut vm,"Buffer")
+    nd_invoke(mut vm,buffer,"from",[result])
+}
+
+priv fn nzlib_callback(mut vm: Vm, cb: Slot, value: Slot) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    if vm.has_exception {
+        let err = nzlib_take_error(mut vm)
+        let _ = nd_call(mut vm,cb,SLOT_UNDEF,[err])
+    } else {
+        let _ = nd_call(mut vm,cb,SLOT_UNDEF,[SLOT_NULL,value])
+    }
+    SLOT_UNDEF
+}
+
+priv fn nzlib_call(mut vm: Vm, op: u64, receiver: Slot, args: Vec<Slot>, ctor: bool) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    if op >= 8300u64 { return nzzip_call(mut vm,op,receiver,args,ctor) }
+    let first = bi_core_arg(args,0u64)
+    let second = bi_core_arg(args,1u64)
+    let cb = bi_core_arg(args,2u64)
+    if op >= 1870 { return nzlib_consume(mut vm,op,first) }
+    if op == 1862 { return nzlib_codec(mut vm,op,first,second) }
+    let index = op % 10u64
+    if op < 1810 { return nzlib_codec(mut vm,index,first,second) }
+    if op < 1820 {
+        if ops_is_callable(vm,second) { cb = second; second = SLOT_UNDEF }
+        let need = nd_internal(mut vm,"need")
+        let label = nd_str(mut vm,"callback")
+        let _ = nd_invoke(mut vm,need,"fn",[cb,label])
+        if vm.has_exception { return SLOT_UNDEF }
+        let later = nd_global(mut vm,"setImmediate")
+        let run = nd_func(mut vm,"",1820u64+index,3u8)
+        let _ = nd_call(mut vm,later,SLOT_UNDEF,[run,first,second,cb])
+        return SLOT_UNDEF
+    }
+    if op < 1830 {
+        let result = nzlib_codec(mut vm,index,first,second)
+        return nzlib_callback(mut vm,cb,result)
+    }
+    if op < 1850 {
+        if op < 1840 && !ctor { vm_throw_type(mut vm,"Compression constructors require new"); return SLOT_UNDEF }
+        let api = nd_load(mut vm,"zlib")
+        let class_fn = nd_get(mut vm,api,NZ_NAMES[index])
+        if op >= 1840 { return nd_new(mut vm,class_fn,[first]) }
+        let stream = nd_load(mut vm,"stream")
+        let transform = nd_get(mut vm,stream,"Transform")
+        let instance = vm_new_instance(mut vm,class_fn)
+        vm.stack.push(instance)
+        let opts = if val_is_undef(first) { nd_obj(mut vm) } else { first }
+        let _ = nd_call(mut vm,transform,instance,[opts])
+        if vm.has_exception { return SLOT_UNDEF }
+        nd_set(mut vm,instance,"_options",opts)
+        nd_set(mut vm,instance,"bytesWritten",val_num(0.0))
+        let parts = val_obj(bi_core_new_array(mut vm))
+        nd_set(mut vm,instance,"_parts",parts)
+        return instance
+    }
+    if op == 1861 {
+        if ops_truthy(vm,first) {
+            let close = nd_str(mut vm,"close")
+            let _ = nd_invoke(mut vm,receiver,"once",[close,first])
+        }
+        let _ = nd_invoke(mut vm,receiver,"destroy",[])
+        return SLOT_UNDEF
+    }
+    let parts = nd_get(mut vm,receiver,"_parts")
+    let buffer = nd_global(mut vm,"Buffer")
+    if op == 1860 {
+        let prev = nd_get(mut vm,receiver,"bytesWritten")
+        let size = nd_get(mut vm,first,"length")
+        let total = val_as_num(prev) + val_as_num(size)
+        nd_set(mut vm,receiver,"bytesWritten",val_num(total))
+        if total > NZ_LIMIT {
+            let err = nzlib_error(mut vm,"RangeError","ERR_BUFFER_TOO_LARGE","Compression is limited to 64 MiB")
+            let _ = nd_call(mut vm,cb,SLOT_UNDEF,[err])
+            return SLOT_UNDEF
+        }
+        let chunk = nd_invoke(mut vm,buffer,"from",[first])
+        let _ = nd_invoke(mut vm,parts,"push",[chunk])
+        let _ = nd_call(mut vm,cb,SLOT_UNDEF,[])
+        return SLOT_UNDEF
+    }
+    let opts = nd_get(mut vm,receiver,"_options")
+    let data = nd_invoke(mut vm,buffer,"concat",[parts])
+    if vm.has_exception { return nzlib_callback(mut vm,first,SLOT_UNDEF) }
+    let result = nzlib_codec(mut vm,index,data,opts)
+    if !vm.has_exception {
+        let empty = val_obj(bi_core_new_array(mut vm))
+        nd_set(mut vm,receiver,"_parts",empty)
+    }
+    nzlib_callback(mut vm,first,result)
+}

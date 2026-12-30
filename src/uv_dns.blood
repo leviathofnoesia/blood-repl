@@ -1,0 +1,168 @@
+namespace blood_repl
+
+// libuv name lookup and address text.
+
+priv fn lookup_error(code: i32) -> i32 {
+    match code {
+        0 => 0,
+        11002 => -3001,
+        10022 => -3002,
+        11003 => -3004,
+        10047 => -3005,
+        8 => -3006,
+        11001 => -3008,
+        11004 => -3008,
+        10109 => -3010,
+        10044 => -3011,
+        _ => sys_error(code.to_u32())
+    }
+}
+// Private lookup fields: node 168, service 176, hints 184, raw result 192.
+@export("uv_getaddrinfo") pub fn uv_getaddrinfo(l: u64, req: u64, callback: u64, node: u64, service: u64, hints: u64) -> i32 { provide { std.Unsafe } { provide { Win, Uv, Sock } {
+if req == 0 || (node == 0 && service == 0) || (node != 0 && c_len(node) > 255) { return -4071 }
+start_sockets()
+setup_req(req,8u32)
+store64(req + 112u64,l)
+store64(req + 160u64,callback)
+for i in 21u64..27u64 { store64(req + i * 8u64,0u64) }
+if node != 0 { store64(req + 168u64,to_wide(node,c_len(node)).0) }
+if service != 0 { store64(req + 176u64,to_wide(service,c_len(service)).0) }
+if hints != 0 { let copy = alloc(48u64)
+let _ = Win.copy(copy,hints,16u64)
+store64(req + 184u64,copy) }
+if callback != 0 { return submit(l,req,WORK_LOOKUP) }
+run_lookup(req)
+end_lookup(req,0i32)
+loadi(req + 208u64)
+} } }
+priv fn run_lookup(req: u64) needs { std.Unsafe, Sock } { storei(req + 208u64,Sock.lookup(load64(req + 168u64),load64(req + 176u64),load64(req + 184u64),req + 192u64)) }
+/// Converts the wide result list into one block of addrinfo records.
+priv fn end_lookup(req: u64, status: i32) needs { std.Unsafe, Win, Sock } {
+    for at in [168u64,176u64,184u64] { free_mem(load64(req + at))
+store64(req + at,0u64) }
+    let code = if status != 0 { -3003i32 } else { lookup_error(loadi(req + 208u64)) }
+    storei(req + 208u64,code)
+    let first = load64(req + 192u64)
+    if code == 0 && first != 0 {
+        let total = 0u64
+        let a = first
+        while a != 0 { total += 88u64 + (if load64(a + 24u64) != 0 { wide_len(load64(a + 24u64)) * 3u64 + 8u64 } else { 0u64 })
+a = load64(a + 40u64) }
+        let out = alloc(total)
+        store64(req + 200u64,out)
+        a = first
+        while a != 0 {
+            let _ = Win.copy(out,a,24u64)
+            let size = load64(a + 16u64)
+            let end = out + 48u64 + size
+            store64(out + 32u64,out + 48u64)
+            let _ = Win.copy(out + 48u64,load64(a + 32u64),size)
+            if load64(a + 24u64) != 0 {
+                let text = from_wide(load64(a + 24u64),wide_len(load64(a + 24u64)))
+                store64(out + 24u64,end)
+                let _ = Win.copy(end,text.0,text.1 + 1u64)
+                free_mem(text.0)
+                end += text.1 + 1u64
+            }
+            end = (end + 7u64) / 8u64 * 8u64
+            a = load64(a + 40u64)
+            if a != 0 { store64(out + 40u64,end) }
+            out = end
+        }
+    }
+    if first != 0 { Sock.free_lookup(first) }
+    store64(req + 192u64,0u64)
+}
+priv fn finish_lookup(req: u64, status: i32) needs { std.Unsafe, Win, Uv, Sock } {
+    end_lookup(req,status)
+    if load64(req + 160u64) != 0 { Uv.found(load64(req + 160u64),req,loadi(req + 208u64),load64(req + 200u64)) }
+}
+@export("uv_freeaddrinfo") pub fn uv_freeaddrinfo(list: u64) { provide { std.Unsafe } { provide { Win, Uv, Sock } {
+free_mem(list)
+} } }
+
+@export("uv_getnameinfo") pub fn uv_getnameinfo(l: u64, req: u64, callback: u64, name: u64, flags: i32) -> i32 { provide { std.Unsafe } { provide { Win, Uv, Sock } {
+if req == 0 || name == 0 { return -4071 }
+let family = family_of(name)
+if family != 2 && family != 23 { return -4071 }
+start_sockets()
+setup_req(req,9u32)
+store64(req + 112u64,l)
+store64(req + 160u64,callback)
+let _ = Win.copy(req + 168u64,name,name_size(family).to_u64())
+storei(req + 296u64,flags)
+storei(req + 1360u64,0i32)
+if callback != 0 { return submit(l,req,WORK_NAME) }
+run_name(req)
+loadi(req + 1360u64)
+} } }
+priv fn run_name(req: u64) needs { std.Unsafe, Win, Sock } {
+    let p = alloc(2200u64)
+    let code = Sock.name_info(req + 168u64,name_size(family_of(req + 168u64)),p,1025u32,p + 2052u64,32u32,loadi(req + 296u64))
+    if code == 0 {
+        text_into(wide_text(p),req + 300u64,1025u64)
+        text_into(wide_text(p + 2052u64),req + 1325u64,32u64)
+    }
+    free_mem(p)
+    storei(req + 1360u64,lookup_error(code))
+}
+priv fn finish_name(req: u64, status: i32) needs { std.Unsafe, Uv } {
+    let code = if status != 0 { -3003i32 } else { loadi(req + 1360u64) }
+    if load64(req + 160u64) != 0 { Uv.named(load64(req + 160u64),req,code,if code == 0 { req + 300u64 } else { 0u64 },if code == 0 { req + 1325u64 } else { 0u64 }) }
+}
+
+/// Parses an address without a zone. Returns 0 or EINVAL.
+priv fn parse_ip(family: i32, text: u64, out: u64) -> i32 needs { std.Unsafe, Win, Sock } {
+    start_sockets()
+    let value = c_text(text)
+    if family == 23 { if std.text.find_sub_in(value,0u64,value.len(),"%") is .Some(at) { value = value[0u64..at].clone() } }
+    // Windows accepts forms such as "0x7f.1" only in other functions, so this is strict already.
+    let w = wide_of(value)
+    let ok = Sock.from_text(family,w,out) == 1
+    free_mem(w)
+    if ok { 0i32 } else { -4071i32 }
+}
+@export("uv_inet_pton") pub fn uv_inet_pton(family: i32, text: u64, out: u64) -> i32 { provide { std.Unsafe } { provide { Win, Uv, Sock } {
+if text == 0 || out == 0 { return -4071 }
+if family == 2 || family == 23 { parse_ip(family,text,out) } else { -4089i32 }
+} } }
+priv fn show_ip(family: i32, from: u64, out: u64, cap: u64) -> i32 needs { std.Unsafe, Win, Sock } {
+    if family != 2 && family != 23 { return -4089 }
+    start_sockets()
+    let p = alloc(140u64)
+    let _ = Sock.to_text(family,from,p,66u64)
+    let text = wide_text(p)
+    free_mem(p)
+    if text.len() >= cap { return -4055 }
+    text_into(text,out,cap)
+    0
+}
+@export("uv_inet_ntop") pub fn uv_inet_ntop(family: i32, from: u64, out: u64, cap: u64) -> i32 { provide { std.Unsafe } { provide { Win, Uv, Sock } {
+show_ip(family,from,out,cap)
+} } }
+@export("uv_ip4_name") pub fn uv_ip4_name(name: u64, out: u64, cap: u64) -> i32 { provide { std.Unsafe } { provide { Win, Uv, Sock } {
+show_ip(2i32,name + 4u64,out,cap)
+} } }
+@export("uv_ip6_name") pub fn uv_ip6_name(name: u64, out: u64, cap: u64) -> i32 { provide { std.Unsafe } { provide { Win, Uv, Sock } {
+show_ip(23i32,name + 8u64,out,cap)
+} } }
+@export("uv_ip_name") pub fn uv_ip_name(name: u64, out: u64, cap: u64) -> i32 { provide { std.Unsafe } { provide { Win, Uv, Sock } {
+let family = family_of(name)
+if family == 2 { show_ip(2i32,name + 4u64,out,cap) } else if family == 23 { show_ip(23i32,name + 8u64,out,cap) } else { -4089i32 }
+} } }
+priv fn port_bytes(port: i32) -> u16 { let p = (flag_bits(port) & 65535u64).to_u16()
+(p >> 8u16) | ((p & 255u16) << 8u16) }
+@export("uv_ip4_addr") pub fn uv_ip4_addr(text: u64, port: i32, out: u64) -> i32 { provide { std.Unsafe } { provide { Win, Uv, Sock } {
+store64(out,0u64)
+store64(out + 8u64,0u64)
+store16(out,2u16)
+store16(out + 2u64,port_bytes(port))
+parse_ip(2i32,text,out + 4u64)
+} } }
+@export("uv_ip6_addr") pub fn uv_ip6_addr(text: u64, port: i32, out: u64) -> i32 { provide { std.Unsafe } { provide { Win, Uv, Sock } {
+for i in 0u64..7u64 { store32(out + i * 4u64,0u32) }
+store16(out,23u16)
+store16(out + 2u64,port_bytes(port))
+store32(out + 24u64,scope_of(text))
+parse_ip(23i32,text,out + 8u64)
+} } }

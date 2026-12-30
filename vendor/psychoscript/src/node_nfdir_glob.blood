@@ -1,0 +1,212 @@
+namespace ps
+
+priv fn nfdir_glob_call(mut vm: Vm, op: u64, receiver: Slot, args: Vec<Slot>) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    let first = bi_core_arg(args,0u64)
+    if op == 4031 { return nfdir_matcher(mut vm,first) }
+    if op == 4032 { return val_bool(nfdir_match(mut vm,first,true)) }
+    if op == 4030 {
+        let it = nd_obj(mut vm)
+        let state = nd_obj(mut vm)
+        nd_hide(mut vm,state,"pattern",first)
+        nd_hide(mut vm,state,"options",bi_core_arg(args,1u64))
+        let advance = nd_closure(mut vm,"next",4033u64,0u8,state)
+        let finish = nd_closure(mut vm,"return",4034u64,1u8,state)
+        nd_hide(mut vm,it,"next",advance)
+        nd_hide(mut vm,it,"return",finish)
+        nfdir_symbol(mut vm,it,SYM_ITERATOR,4012u64)
+        return it
+    }
+    let state = nd_env(vm)
+    if op == 4034 {
+        nd_hide(mut vm,state,"stack",SLOT_NULL)
+        return nfdir_result(mut vm,first,true)
+    }
+    let stack = nd_get(mut vm,state,"stack")
+    if val_is_undef(stack) {
+        stack = nfdir_array(mut vm)
+        nd_hide(mut vm,state,"stack",stack)
+        nfdir_glob_init(mut vm,state,stack)
+    }
+    if !bi_arr_is_array(vm,stack) { return nfdir_result(mut vm,SLOT_UNDEF,true) }
+    let f = nfs_core(mut vm)
+    let win = nd_internal(mut vm,"win32")
+    let mark = vm.stack.len()
+    while !vm.has_exception && !vm.has_fatal && bi_core_array_len(vm,val_as_id(stack)) != 0 {
+        if !vm_check_limits(mut vm,1u64) { break }
+        vm.stack.truncate(mark)
+        let frame = nd_invoke(mut vm,stack,"pop",[])
+        let hit = nfdir_walk(mut vm,state,stack,frame,f,win)
+        if !val_is_undef(hit) { return nfdir_result(mut vm,hit,false) }
+    }
+    nd_hide(mut vm,state,"stack",SLOT_NULL)
+    nfdir_result(mut vm,SLOT_UNDEF,true)
+}
+
+priv fn nfdir_frame(mut vm: Vm, stack: Slot, parts: Slot, idx: u64, dir: Slot, rel: str) {
+    let frame = nd_obj(mut vm)
+    let prefix = nd_str(mut vm,rel)
+    nd_set(mut vm,frame,"parts",parts)
+    nd_set(mut vm,frame,"idx",val_num(idx.to_f64()))
+    nd_set(mut vm,frame,"dir",dir)
+    nd_set(mut vm,frame,"rel",prefix)
+    bi_core_array_push(mut vm,val_as_id(stack),frame)
+}
+
+priv fn nfdir_glob_init(mut vm: Vm, it: Slot, stack: Slot) needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    let opts = nd_get(mut vm,it,"options")
+    let cwd = nfdir_option(mut vm,opts,"cwd")
+    if val_is_nullish(cwd) { let api = vm.hooks[4u64]; cwd = nd_invoke(mut vm,api,"cwd",[]) }
+    cwd = nfdir_path(mut vm,cwd,"options.cwd")
+    let types = nfdir_bool(mut vm,opts,"withFileTypes")
+    nd_hide(mut vm,it,"types",val_bool(types))
+    let pattern = nd_get(mut vm,it,"pattern")
+    let expanded: Vec<str> = []
+    let multiple = bi_arr_is_array(vm,pattern)
+    let n = if multiple { bi_core_array_len(vm,val_as_id(pattern)) } else { 1u64 }
+    for i in 0u64..n {
+        let p = if multiple { bi_core_array_get(vm,val_as_id(pattern),i) } else { pattern }
+        nfdir_validate(mut vm,"string",p,"patterns")
+        if vm.has_exception { return }
+        let text = nd_text(mut vm,p)
+        nfdir_braces(mut vm,text,0u64,mut expanded)
+        if vm.has_exception || vm.has_fatal { return }
+    }
+    let exclude = nfdir_option(mut vm,opts,"exclude")
+    if bi_arr_is_array(vm,exclude) {
+        let filters = nfdir_array(mut vm)
+        for i in 0u64..bi_core_array_len(vm,val_as_id(exclude)) {
+            let p = bi_core_array_get(vm,val_as_id(exclude),i)
+            let predicate = nfdir_matcher(mut vm,p)
+            if vm.has_exception || vm.has_fatal { return }
+            bi_core_array_push(mut vm,val_as_id(filters),predicate)
+        }
+        exclude = filters
+    }
+    nd_hide(mut vm,it,"exclude",exclude)
+    let cls = nd_global(mut vm,"Set")
+    let seen = nd_new(mut vm,cls,[])
+    nd_hide(mut vm,it,"seen",seen)
+    let win = nd_internal(mut vm,"win32")
+    let mark = vm.stack.len()
+    for i in 0u64..expanded.len() {
+        let one = expanded[expanded.len() - 1u64 - i].clone()
+        let p = nd_str(mut vm,one)
+        let abs = nd_invoke(mut vm,win,"isAbsolute",[p])
+        let root = ""
+        let dir = cwd
+        if ops_truthy(vm,abs) {
+            let parsed = nd_invoke(mut vm,win,"parse",[p])
+            dir = nd_get(mut vm,parsed,"root")
+            root = nd_text(mut vm,dir)
+        }
+        let parts = nfdir_compile(mut vm,one[root.len()..one.len()].clone(),true,true)
+        if vm.has_exception || vm.has_fatal { return }
+        nd_hide(mut vm,parts,"dirOnly",val_bool(one.ends_with("/") || one.ends_with("\\")))
+        nfdir_frame(mut vm,stack,parts,0u64,dir,root)
+        vm.stack.truncate(mark)
+    }
+}
+
+priv fn nfdir_skip(mut vm: Vm, it: Slot, rel: Slot, entry: Slot) -> bool needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    let exclude = nd_get(mut vm,it,"exclude")
+    if bi_arr_is_array(vm,exclude) {
+        for i in 0u64..bi_core_array_len(vm,val_as_id(exclude)) {
+            let predicate = bi_core_array_get(vm,val_as_id(exclude),i)
+            let hit = nd_call(mut vm,predicate,SLOT_UNDEF,[rel])
+            if ops_truthy(vm,hit) || vm.has_exception { return true }
+        }
+    } else if ops_is_callable(vm,exclude) {
+        let value = if nfdir_bool(mut vm,it,"types") { entry } else { rel }
+        let hit = nd_call(mut vm,exclude,SLOT_UNDEF,[value])
+        return ops_truthy(vm,hit) || vm.has_exception
+    }
+    false
+}
+
+priv fn nfdir_emit(mut vm: Vm, it: Slot, parts: Slot, rel: Slot, entry: Slot) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    if nfdir_bool(mut vm,parts,"dirOnly") && !nfdir_yes(mut vm,entry,"isDirectory") { return SLOT_UNDEF }
+    let seen = nd_get(mut vm,it,"seen")
+    let dup = nd_invoke(mut vm,seen,"has",[rel])
+    if ops_truthy(vm,dup) || nfdir_skip(mut vm,it,rel,entry) { return SLOT_UNDEF }
+    let _ = nd_invoke(mut vm,seen,"add",[rel])
+    if nfdir_bool(mut vm,it,"types") { entry } else { rel }
+}
+
+priv fn nfdir_entry(mut vm: Vm, name: Slot, parent: Slot, code: f64) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    let core = nd_load(mut vm,"internal/fs_core")
+    let cls = nd_get(mut vm,core,"Dirent")
+    nd_new(mut vm,cls,[name,parent,val_num(code)])
+}
+
+// Resume one traversal frame at a time. A globstar first visits the current directory,
+// then resumes its own listing after all matches of the remaining pattern.
+priv fn nfdir_walk(mut vm: Vm, it: Slot, stack: Slot, frame: Slot, f: Slot, win: Slot) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    let dir = nd_get(mut vm,frame,"dir")
+    let prefix = nd_get(mut vm,frame,"rel")
+    let rel = nd_text(mut vm,prefix)
+    let parts = nd_get(mut vm,frame,"parts")
+    let idx = val_as_num(nd_get(mut vm,frame,"idx")).to_u64()
+    let n = bi_core_array_len(vm,val_as_id(parts))
+    if idx >= n { return SLOT_UNDEF }
+    let head = bi_core_array_get(vm,val_as_id(parts),idx)
+    let last = idx + 1u64 == n
+    let star = val_is_null(head)
+    let optional = nd_obj(mut vm)
+    nd_set(mut vm,optional,"throwIfNoEntry",SLOT_FALSE)
+    if val_is_str(head) {
+        let full = nd_invoke(mut vm,win,"join",[dir,head])
+        let stat = nd_invoke(mut vm,f,"lstatSync",[full,optional])
+        if !ops_truthy(vm,stat) { return SLOT_UNDEF }
+        let name = nd_text(mut vm,head)
+        let folder = nfdir_yes(mut vm,stat,"isDirectory")
+        let link = nfdir_yes(mut vm,stat,"isSymbolicLink")
+        if last {
+            let entry = nfdir_entry(mut vm,head,dir,if folder { 2.0 } else if link { 3.0 } else { 1.0 })
+            let path = nd_str(mut vm,"$rel$name")
+            return nfdir_emit(mut vm,it,parts,path,entry)
+        }
+        if folder || link { nfdir_frame(mut vm,stack,parts,idx + 1u64,full,"$rel$name\\") }
+        return SLOT_UNDEF
+    }
+    if star && !nfdir_bool(mut vm,frame,"started") {
+        nd_set(mut vm,frame,"started",SLOT_TRUE)
+        bi_core_array_push(mut vm,val_as_id(stack),frame)
+        if !last { nfdir_frame(mut vm,stack,parts,idx + 1u64,dir,rel); return SLOT_UNDEF }
+        let stat = nd_invoke(mut vm,f,"statSync",[dir,optional])
+        if !ops_truthy(vm,stat) || !nfdir_yes(mut vm,stat,"isDirectory") { return SLOT_UNDEF }
+        let path = nd_str(mut vm,if rel == "" { "." } else if rel.ends_with("\\") { rel[0u64..rel.len() - 1u64].clone() } else { rel.clone() })
+        let name = nd_invoke(mut vm,win,"basename",[dir])
+        let parent = nd_invoke(mut vm,win,"dirname",[dir])
+        let entry = nfdir_entry(mut vm,name,parent,2.0)
+        return nfdir_emit(mut vm,it,parts,path,entry)
+    }
+    let list = nd_get(mut vm,frame,"list")
+    let at = 0u64
+    if val_is_undef(list) {
+        let opts = nd_obj(mut vm)
+        nd_set(mut vm,opts,"withFileTypes",SLOT_TRUE)
+        list = nd_invoke(mut vm,f,"readdirSync",[dir,opts])
+        if vm.has_exception { let _ = nfs_error(mut vm); return SLOT_UNDEF }
+        nd_set(mut vm,frame,"list",list)
+    } else { at = val_as_num(nd_get(mut vm,frame,"at")).to_u64() }
+    if !bi_arr_is_array(vm,list) || at >= bi_core_array_len(vm,val_as_id(list)) { return SLOT_UNDEF }
+    nd_set(mut vm,frame,"at",val_num((at + 1u64).to_f64()))
+    bi_core_array_push(mut vm,val_as_id(stack),frame)
+    let entry = bi_core_array_get(vm,val_as_id(list),at)
+    let name = nd_get(mut vm,entry,"name")
+    let text = nd_text(mut vm,name)
+    if star {
+        if text.starts_with(".") { return SLOT_UNDEF }
+    } else {
+        let match_result = nd_invoke(mut vm,head,"test",[name])
+        if !ops_truthy(vm,match_result) { return SLOT_UNDEF }
+    }
+    let path = nd_str(mut vm,"$rel$text")
+    let folder = nfdir_yes(mut vm,entry,"isDirectory")
+    if last && (!star || !folder) { return nfdir_emit(mut vm,it,parts,path,entry) }
+    if (folder || (!star && nfdir_yes(mut vm,entry,"isSymbolicLink"))) && !nfdir_skip(mut vm,it,path,entry) {
+        let full = nd_invoke(mut vm,win,"join",[dir,name])
+        nfdir_frame(mut vm,stack,parts,if star { idx } else { idx + 1u64 },full,"$rel$text\\")
+    }
+    SLOT_UNDEF
+}

@@ -1,0 +1,130 @@
+namespace ps
+
+priv fn nwr_opt(mut vm: Vm, obj: Slot, key: str) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    if val_is_nullish(obj) { SLOT_UNDEF } else { nd_get(mut vm,obj,key) }
+}
+priv fn nwr_default(mut vm: Vm, opts: Slot, key: str) -> bool needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    nwr_opt(mut vm,opts,key).raw != SLOT_FALSE.raw
+}
+priv fn nwr_state(mut vm: Vm, opts: Slot, stream: Slot, duplex: bool) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    let cls = nd_get(mut vm,nwr_base(vm),"state")
+    let proto = nd_get(mut vm,cls,"prototype")
+    let s = nwr_null_record(mut vm,proto)
+    let mode = nwr_yes(mut vm,opts,"objectMode") || (duplex && nwr_yes(mut vm,opts,"writableObjectMode"))
+    nd_set(mut vm,s,"objectMode",val_bool(mode))
+    let helper = nd_load(mut vm,"internal/stream_state")
+    let high = if ops_truthy(vm,opts) {
+        let field = nd_str(mut vm,"writableHighWaterMark")
+        nd_invoke(mut vm,helper,"high",[opts,field,val_bool(duplex)])
+    } else { nd_invoke(mut vm,helper,"getDefault",[SLOT_FALSE]) }
+    if vm.has_exception { return SLOT_UNDEF }
+    nd_set(mut vm,s,"highWaterMark",high)
+    for name in ["finalCalled","needDrain","ending","ended","finished","destroyed","writing","bufferProcessing",
+        "prefinished","errorEmitted","closed","closeEmitted"] { nd_set(mut vm,s,name,SLOT_FALSE) }
+    for name in ["decodeStrings","emitClose","autoDestroy"] {
+        let enabled = nwr_default(mut vm,opts,name)
+        nd_set(mut vm,s,name,val_bool(enabled))
+    }
+    let enc = nwr_opt(mut vm,opts,"defaultEncoding")
+    if !ops_truthy(vm,enc) { enc = nd_str(mut vm,"utf8") }
+    nd_set(mut vm,s,"defaultEncoding",enc)
+    for name in ["length","corked","writelen","bufferedIndex","pendingcb"] { nd_set(mut vm,s,name,val_num(0.0)) }
+    for name in ["sync","allBuffers","allNoop","constructed"] { nd_set(mut vm,s,name,SLOT_TRUE) }
+    for name in ["writecb","afterWriteTickInfo","errored"] { nd_set(mut vm,s,name,SLOT_NULL) }
+    let queue = nwr_array(mut vm,[])
+    let finish = nwr_array(mut vm,[])
+    nd_set(mut vm,s,"buffered",queue)
+    let callback = if val_is_obj(stream) { nd_closure(mut vm,"",5309u64,1u8,stream) } else { nd_func(mut vm,"",5309u64,1u8) }
+    bi_core_def(mut vm,val_as_id(s),"onwrite",callback,PROP_FIXED)
+    bi_core_def(mut vm,val_as_id(s),"finish",finish,PROP_FIXED | PROP_WRIT)
+    s
+}
+priv fn nwr_has_instance(mut vm: Vm, cls: Slot, obj: Slot) -> bool needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    if !val_is_obj(obj) { return false }
+    let proto = nd_get(mut vm,cls,"prototype")
+    if val_as_bool(bi_core_is_prototype_of(mut vm,proto,obj)) { return true }
+    let base = nwr_base(vm)
+    let direct = nd_get(mut vm,base,"proto")
+    if direct.raw != proto.raw { return false }
+    let state = nd_get(mut vm,base,"state")
+    let writable = nd_get(mut vm,obj,"_writableState")
+    ops_instanceof(mut vm,writable,state) ?? false
+}
+priv fn nwr_init(mut vm: Vm, op: u64, receiver: Slot, input: Slot, ctor: bool) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    let api = nd_get(mut vm,nwr_base(vm),"api")
+    let cls = nd_get(mut vm,api,NWR_CLASSES[op - 5300u64])
+    let stream = receiver
+    let create = ctor || !nwr_has_instance(mut vm,cls,receiver)
+    if create {
+        let proto = nd_get(mut vm,cls,"prototype")
+        stream = nwr_null_record(mut vm,proto)
+    }
+    let duplex = op != 5300
+    let transform = op >= 5302
+    let helper = nd_load(mut vm,"internal/stream_state")
+    let readable = nd_load(mut vm,"internal/readable")
+    let opts = input
+    if transform && ops_truthy(vm,opts) {
+        let key = nd_str(mut vm,"readableHighWaterMark")
+        let high = nd_invoke(mut vm,helper,"high",[opts,key,SLOT_TRUE])
+        if val_is_num(high) && val_as_num(high) == 0.0 {
+            opts = nd_obj(mut vm)
+            let _ = bi_core_object_assign(mut vm,[opts,input])
+            nd_set(mut vm,opts,"highWaterMark",SLOT_NULL)
+            nd_set(mut vm,opts,"readableHighWaterMark",high)
+            if !nwr_yes(mut vm,opts,"writableHighWaterMark") { nd_set(mut vm,opts,"writableHighWaterMark",val_num(0.0)) }
+        }
+    }
+    let old = nd_get(mut vm,stream,"_events")
+    if val_is_nullish(old) {
+        let events = nwr_null_record(mut vm,SLOT_NULL)
+        nd_set(mut vm,stream,"_events",events)
+    }
+    let r = SLOT_UNDEF
+    if duplex {
+        let read = nd_get(mut vm,readable,"Readable")
+        let state = nd_get(mut vm,read,"ReadableState")
+        r = nd_new(mut vm,state,[opts,SLOT_TRUE])
+        nd_set(mut vm,stream,"_readableState",r)
+    }
+    if vm.has_exception { return SLOT_UNDEF }
+    let s = nwr_state(mut vm,opts,stream,duplex)
+    if vm.has_exception { return SLOT_UNDEF }
+    nd_set(mut vm,stream,"_writableState",s)
+    if duplex {
+        let half = nwr_default(mut vm,opts,"allowHalfOpen")
+        nd_set(mut vm,stream,"allowHalfOpen",val_bool(half))
+        if !nwr_default(mut vm,opts,"readable") {
+            nd_set(mut vm,r,"readable",SLOT_FALSE)
+            nd_set(mut vm,r,"ended",SLOT_TRUE)
+            nd_set(mut vm,r,"endEmitted",SLOT_TRUE)
+        }
+        if !nwr_default(mut vm,opts,"writable") {
+            nd_set(mut vm,s,"writable",SLOT_FALSE)
+            for name in ["ending","ended","finished"] { nd_set(mut vm,s,name,SLOT_TRUE) }
+        }
+    }
+    for key in ["read","write","writev","destroy","final","construct"] {
+        if key == "read" && !duplex { continue }
+        let fn_slot = nwr_opt(mut vm,opts,key)
+        if ops_is_callable(vm,fn_slot) { nd_set(mut vm,stream,"_$key",fn_slot) }
+    }
+    let stream_cls = nd_get(mut vm,readable,"Stream")
+    let _ = nd_call(mut vm,stream_cls,stream,[opts])
+    let signal = nwr_opt(mut vm,opts,"signal")
+    if ops_truthy(vm,signal) { let _ = nd_invoke(mut vm,helper,"addAbortSignal",[signal,stream]) }
+    let ready = nd_closure(mut vm,"",5310u64,0u8,stream)
+    let _ = nd_invoke(mut vm,helper,"construct",[stream,ready])
+    if transform {
+        nd_set(mut vm,r,"sync",SLOT_FALSE)
+        nwr_transform_cb(mut vm,stream,SLOT_NULL)
+        for key in ["transform","flush"] {
+            let fn_slot = nwr_opt(mut vm,opts,key)
+            if ops_is_callable(vm,fn_slot) { nd_set(mut vm,stream,"_$key",fn_slot) }
+        }
+        let label = nd_str(mut vm,"prefinish")
+        let listener = nd_func(mut vm,"",5319u64,0u8)
+        let _ = nd_invoke(mut vm,stream,"on",[label,listener])
+    }
+    if create { stream } else { SLOT_UNDEF }
+}

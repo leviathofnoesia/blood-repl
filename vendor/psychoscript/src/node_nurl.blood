@@ -1,0 +1,211 @@
+namespace ps
+
+priv fn nurl_module(mut vm: Vm, name: str) -> Slot {
+    let m = nd_obj(mut vm)
+    if name == "querystring" {
+        nd_method(mut vm,m,"unescapeBuffer",1110u64,2u8)
+        nd_method(mut vm,m,"unescape",1111u64,2u8)
+        nd_method(mut vm,m,"escape",1112u64,1u8)
+        let encode = nd_func(mut vm,"stringify",1113u64,4u8)
+        let decode = nd_func(mut vm,"parse",1114u64,4u8)
+        nd_set(mut vm,m,"stringify",encode)
+        nd_set(mut vm,m,"encode",encode)
+        nd_set(mut vm,m,"parse",decode)
+        nd_set(mut vm,m,"decode",decode)
+        return m
+    }
+    let version = nd_str(mut vm,"2.1.0")
+    nd_set(mut vm,m,"version",version)
+    let ucs = nd_obj(mut vm)
+    nd_method(mut vm,ucs,"decode",1100u64,1u8)
+    nd_method(mut vm,ucs,"encode",1101u64,1u8)
+    nd_set(mut vm,m,"ucs2",ucs)
+    nd_method(mut vm,m,"decode",1102u64,1u8)
+    nd_method(mut vm,m,"encode",1103u64,1u8)
+    nd_method(mut vm,m,"toASCII",1104u64,1u8)
+    nd_method(mut vm,m,"toUnicode",1105u64,1u8)
+    m
+}
+
+priv fn nurl_call(mut vm: Vm, op: u64, _receiver: Slot, args: Vec<Slot>, _ctor: bool) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    if op >= 1110 { return nurl_query(mut vm,op,args) }
+    let value = bi_core_arg(args,0)
+    if op == 1101 {
+        let .Some(points) = bi_core_list_from_iterable(mut vm,value) else { return SLOT_UNDEF }
+        for x in points { vm.stack.push(x) }
+        return bi_str_m_from_code_point(mut vm,points)
+    }
+    let .Some(id) = ops_to_string(mut vm,value) else { return SLOT_UNDEF }
+    vm.stack.push(val_str(id))
+    let n = str_len_utf16(vm.strs,id)
+    if op == 1100 {
+        let points: Vec<Slot> = []
+        let i = 0u64
+        while i < n {
+            if !vm_budget_point(mut vm,i) { return SLOT_UNDEF }
+            let cp = str_code_point_at(vm.strs,id,i) ?? 0u32
+            points.push(val_u32(cp))
+            i = i + (if cp > 65535 { 2u64 } else { 1u64 })
+        }
+        if !bi_arr_reserve_ok(mut vm,points.len()) { return SLOT_UNDEF }
+        return as_array(mut vm,move points)
+    }
+    let out: Vec<u16> = []
+    if op == 1102 {
+        nurl_decode(mut vm,id,0u64,n,false,mut out)
+    } else if op == 1103 {
+        nurl_encode(mut vm,id,0u64,n,mut out)
+    } else {
+        nurl_domain(mut vm,id,n,op == 1104,mut out)
+    }
+    if vm.has_exception || vm.has_fatal { return SLOT_UNDEF }
+    val_str(bi_str_from_units(mut vm,move out))
+}
+
+// Leave the mailbox prefix alone. IDNA admits four dot spellings between labels.
+priv fn nurl_domain(mut vm: Vm, id: u32, n: u64, ascii: bool, mut out: Vec<u16>) needs { std.sys.Clock } {
+    let start = 0u64
+    let stop = n
+    for i in 0u64..n {
+        if str_unit(vm.strs,id,i) == 64 {
+            if start != 0 { stop = i; break }
+            start = i + 1u64
+            bi_str_units_append_range(vm.strs,id,0u64,start,mut out)
+        }
+    }
+    let non_ascii = false
+    let i = start
+    while i <= stop {
+        let c = if i == stop { 46u16 } else { str_unit(vm.strs,id,i) }
+        if c == 46 || c == 0x3002 || c == 0xff0e || c == 0xff61 {
+            if ascii && non_ascii {
+                out.push(120u16); out.push(110u16); out.push(45u16); out.push(45u16)
+                nurl_encode(mut vm,id,start,i,mut out)
+            } else if !ascii && i - start >= 4 && str_unit(vm.strs,id,start) == 120 && str_unit(vm.strs,id,start+1u64) == 110 &&
+                    str_unit(vm.strs,id,start+2u64) == 45 && str_unit(vm.strs,id,start+3u64) == 45 {
+                nurl_decode(mut vm,id,start+4u64,i,true,mut out)
+            } else {
+                bi_str_units_append_range(vm.strs,id,start,i,mut out)
+            }
+            if vm.has_exception || vm.has_fatal { return }
+            if i < stop { out.push(46u16) }
+            start = i + 1u64
+            non_ascii = false
+        } else if c >= 128 { non_ascii = true }
+        i += 1u64
+    }
+}
+
+// RFC 3492 adapts the variable-length digit threshold after each non-basic point.
+priv const NURL_MAX: u64 = 2147483647u64
+priv fn nurl_bias(delta: u64, size: u64, first: bool) -> u64 {
+    let d = if first { delta / 700u64 } else { delta / 2u64 }
+    d += d / size
+    let k = 0u64
+    while d > 455 { d = d / 35u64; k += 36u64 }
+    k + 36u64*d/(d+38u64)
+}
+priv fn nurl_threshold(k: u64, bias: u64) -> u64 {
+    if k <= bias { 1u64 } else if k >= bias + 26u64 { 26u64 } else { k-bias }
+}
+priv fn nurl_digit(d: u64) -> u16 {
+    if d < 26 { (97u64+d).to_u16() } else { (22u64+d).to_u16() }
+}
+priv fn nurl_overflow(mut vm: Vm) {
+    vm_throw_range(mut vm,"Overflow: input needs wider integers to process")
+}
+
+priv fn nurl_encode(mut vm: Vm, id: u32, start: u64, end: u64, mut out: Vec<u16>) needs { std.sys.Clock } {
+    let points: Vec<u64> = []
+    let at = start
+    let basic = 0u64
+    while at < end {
+        let cp = str_code_point_at(vm.strs,id,at) ?? 0u32
+        points.push(cp.to_u64())
+        if cp < 128 { out.push(cp.to_u16()); basic += 1u64 }
+        at = at + (if cp > 65535 { 2u64 } else { 1u64 })
+    }
+    if basic != 0 { out.push(45u16) }
+    let done = basic
+    let n = 128u64
+    let delta = 0u64
+    let bias = 72u64
+    while done < points.len() {
+        if !vm_check_limits(mut vm,points.len()) { return }
+        let next = NURL_MAX
+        for cp in points { if cp >= n && cp < next { next = cp } }
+        if delta > NURL_MAX || next-n > (NURL_MAX-delta)/(done+1u64) { nurl_overflow(mut vm); return }
+        delta += (next-n)*(done+1u64)
+        n = next
+        for cp in points {
+            if cp < n {
+                delta += 1u64
+                if delta > NURL_MAX { nurl_overflow(mut vm); return }
+            }
+            if cp != n { continue }
+            let q = delta
+            let k = 36u64
+            loop {
+                let t = nurl_threshold(k,bias)
+                if q < t { break }
+                out.push(nurl_digit(t + (q-t) % (36u64-t)))
+                q = (q-t) / (36u64-t)
+                k += 36u64
+            }
+            out.push(nurl_digit(q))
+            bias = nurl_bias(delta,done+1u64,done == basic)
+            delta = 0u64
+            done += 1u64
+        }
+        delta += 1u64
+        n += 1u64
+    }
+}
+
+priv fn nurl_decode(mut vm: Vm, id: u32, start: u64, end: u64, lower: bool, mut out: Vec<u16>) needs { std.sys.Clock } {
+    let points: Vec<u32> = []
+    let last = start
+    for j in start..end { if str_unit(vm.strs,id,j) == 45 { last = j } }
+    for j in start..last {
+        let c = str_unit(vm.strs,id,j).to_u32()
+        if c >= 128 { vm_throw_range(mut vm,"Illegal input >= 0x80 (not a basic code point)"); return }
+        points.push(if lower && c >= 65 && c <= 90 { c+32u32 } else { c })
+    }
+    let at = if last > start { last+1u64 } else { start }
+    let n = 128u64
+    let i = 0u64
+    let bias = 72u64
+    while at < end {
+        let old = i
+        let w = 1u64
+        let k = 36u64
+        loop {
+            if at >= end { vm_throw_range(mut vm,"Invalid input"); return }
+            let c = str_unit(vm.strs,id,at).to_u64()
+            at += 1u64
+            let d = if c >= 48 && c <= 57 { c-22u64 } else if c >= 65 && c <= 90 { c-65u64 } else if c >= 97 && c <= 122 { c-97u64 } else {
+                vm_throw_range(mut vm,"Invalid input")
+                return
+            }
+            if d > (NURL_MAX-i)/w { nurl_overflow(mut vm); return }
+            i += d*w
+            let t = nurl_threshold(k,bias)
+            if d < t { break }
+            if w > NURL_MAX/(36u64-t) { nurl_overflow(mut vm); return }
+            w *= 36u64-t
+            k += 36u64
+        }
+        let size = points.len()+1u64
+        bias = nurl_bias(i-old,size,old == 0)
+        n += i/size
+        if n > 1114111 { vm_throw_range(mut vm,"Invalid code point"); return }
+        i = i % size
+        let j = points.len()
+        if !vm_check_limits(mut vm,j-i+1u64) { return }
+        points.push(0u32)
+        while j > i { points[j] = points[j-1u64]; j -= 1u64 }
+        points[i] = n.to_u32()
+        i += 1u64
+    }
+    for cp in points { bi_str_push_cp(mut out,cp) }
+}

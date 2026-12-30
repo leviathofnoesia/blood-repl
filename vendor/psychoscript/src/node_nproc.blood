@@ -1,0 +1,177 @@
+namespace ps
+
+// Worker and child callbacks hold only VM objects. They remain reachable through
+// their owner on the event loop until the last stream or process closes.
+priv fn nproc_module(mut vm: Vm, name: str) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    let exports = nd_obj(mut vm)
+    if name == "internal/stdio" {
+        nd_method(mut vm,exports,"output",2420u64,2u8)
+        nd_method(mut vm,exports,"input",2421u64,1u8)
+        return exports
+    }
+    let emitter = nd_load(mut vm,"events")
+    let parent = nd_get(mut vm,emitter,"prototype")
+    let cls = nd_ctor(mut vm,"ChildProcess",2400u64,3u8)
+    let proto = nd_obj(mut vm)
+    if val_is_obj(parent) { vm.heap.objs[val_as_id(proto).to_u64()].proto = val_as_id(parent).to_i32() }
+    if val_is_obj(emitter) { vm.heap.objs[val_as_id(cls).to_u64()].proto = val_as_id(emitter).to_i32() }
+    nd_hide(mut vm,cls,"prototype",proto)
+    nd_hide(mut vm,proto,"constructor",cls)
+    for (key,op) in [("_done",2407u64),("kill",2408u64),("ref",2409u64),("unref",2410u64)] {
+        let f = nd_func(mut vm,key,op,0u8)
+        nd_hide(mut vm,proto,key,f)
+    }
+    nd_set(mut vm,exports,"ChildProcess",cls)
+    let symbol = nd_global(mut vm,"Symbol")
+    let key = nd_str(mut vm,"nodejs.util.promisify.custom")
+    let custom = nd_invoke(mut vm,symbol,"for",[key])
+    for (label,op) in [("spawn",2401u64),("spawnSync",2402u64),("execFile",2403u64),("execFileSync",2404u64),("exec",2405u64),("execSync",2406u64)] {
+        let f = nd_func(mut vm,label,op,1u8)
+        if (op == 2403 || op == 2405) && val_is_sym(custom) {
+            let wrapper = nd_func(mut vm,"",if op == 2403 { 2411u64 } else { 2412u64 },0u8)
+            bi_core_def_sym(mut vm,val_as_id(f),val_as_id(custom),wrapper,PROP_DEFAULT)
+        }
+        nd_set(mut vm,exports,label,f)
+    }
+    exports
+}
+
+priv fn nproc_call(mut vm: Vm, op: u64, receiver: Slot, args: Vec<Slot>, ctor: bool) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    if op >= 2420 && op <= 2424 { return np_stdio(mut vm,op,receiver,args) }
+    if op >= 2430 && op <= 2434 { return np_io_event(mut vm,op,args) }
+    if op >= 2435 && op <= 2441 { return np_child_event(mut vm,op,args) }
+    if op >= 2450 { return np_exec_event(mut vm,op,args) }
+    if op >= 2407 && op <= 2410 { return np_child_method(mut vm,op,receiver,bi_core_arg(args,0u64)) }
+    if op == 2413 { return np_settle(mut vm,args) }
+    if op == 2400 && !ctor {
+        vm_throw_type(mut vm,"Class constructor ChildProcess cannot be invoked without 'new'")
+        return SLOT_UNDEF
+    }
+    let file = bi_core_arg(args,0u64)
+    let argv = bi_core_arg(args,1u64)
+    let opts = bi_core_arg(args,2u64)
+    let cb = bi_core_arg(args,3u64)
+    let shell = op == 2405 || op == 2406 || op == 2412
+    if shell {
+        cb = if ops_is_callable(vm,argv) { argv } else { opts }
+        opts = if val_is_obj(argv) && !ops_is_callable(vm,argv) { argv } else { SLOT_UNDEF }
+        argv = SLOT_UNDEF
+    } else if ops_is_callable(vm,argv) {
+        cb = argv
+        argv = SLOT_UNDEF
+        opts = SLOT_UNDEF
+    } else {
+        if ops_is_callable(vm,opts) { cb = opts; opts = SLOT_UNDEF }
+        if !bi_arr_is_array(vm,argv) && !val_is_nullish(argv) { opts = argv }
+    }
+    if !bi_arr_is_array(vm,argv) { argv = np_array(mut vm,[]) }
+    if val_is_nullish(opts) { opts = nd_obj(mut vm) }
+    if shell {
+        let object = nd_global(mut vm,"Object")
+        let target = nd_obj(mut vm)
+        opts = nd_invoke(mut vm,object,"assign",[target,opts])
+        if !np_flag(mut vm,opts,"shell") { nd_set(mut vm,opts,"shell",SLOT_TRUE) }
+    }
+    if vm.has_exception || vm.has_fatal { return SLOT_UNDEF }
+    if op == 2402 || op == 2404 || op == 2406 { return np_sync(mut vm,file,argv,opts,op != 2402) }
+    if op == 2400 || op == 2401 { return np_spawn(mut vm,file,argv,opts) }
+    if op == 2411 || op == 2412 { return np_promise(mut vm,file,argv,opts) }
+    np_exec(mut vm,file,argv,opts,cb)
+}
+
+priv fn np_array(mut vm: Vm, values: Vec<Slot>) -> Slot {
+    let id = bi_core_new_array(mut vm)
+    let a = val_obj(id)
+    vm.stack.push(a)
+    for value in values { bi_core_array_push(mut vm,id,value) }
+    a
+}
+
+priv fn np_at(vm: Vm, a: Slot, index: u64) -> Slot {
+    if !bi_arr_is_array(vm,a) { return SLOT_UNDEF }
+    bi_core_array_get(vm,val_as_id(a),index)
+}
+
+priv fn np_set_text(mut vm: Vm, obj: Slot, name: str, text: str) {
+    let value = nd_str(mut vm,text)
+    nd_set(mut vm,obj,name,value)
+}
+
+priv fn np_flag(mut vm: Vm, obj: Slot, name: str) -> bool needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    let v = nd_get(mut vm,obj,name)
+    ops_truthy(vm,v)
+}
+
+priv fn np_number(mut vm: Vm, obj: Slot, name: str, fallback: f64) -> f64 needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    let v = nd_get(mut vm,obj,name)
+    if val_is_nullish(v) { return fallback }
+    ops_to_number(mut vm,v) ?? fallback
+}
+
+priv fn np_error(mut vm: Vm, kind: str, text: str, code: str) -> Slot {
+    let err = vm_make_error(mut vm,kind,text)
+    vm.stack.push(err)
+    if code.len() != 0 { np_set_text(mut vm,err,"code",code) }
+    err
+}
+
+priv fn np_catch(mut vm: Vm) -> Slot {
+    if !vm.has_exception { return SLOT_UNDEF }
+    let e = vm.exception
+    vm.has_exception = false
+    vm.stack.push(e)
+    e
+}
+
+priv fn np_tick(mut vm: Vm, f: Slot) needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    let tick = nd_internal(mut vm,"nextTick")
+    let _ = nd_call(mut vm,tick,SLOT_UNDEF,[f])
+}
+
+priv fn np_emit(mut vm: Vm, child: Slot, event: str, args: Vec<Slot>) needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    let values: Vec<Slot> = [nd_str(mut vm,event)]
+    for arg in args { values.push(arg) }
+    let _ = nd_invoke(mut vm,child,"emit",values)
+}
+
+priv fn np_listen(mut vm: Vm, source: Slot, event: str, op: u64, env: Slot) needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    let label = nd_str(mut vm,event)
+    let f = nd_closure(mut vm,"",op,1u8,env)
+    let _ = nd_invoke(mut vm,source,if event == "data" { "on" } else { "once" },[label,f])
+}
+
+priv fn np_stream(mut vm: Vm, kind: str, options: Slot) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    let stream = nd_load(mut vm,"stream")
+    let ctor = nd_get(mut vm,stream,kind)
+    nd_new(mut vm,ctor,[options])
+}
+
+priv fn np_stdio(mut vm: Vm, op: u64, receiver: Slot, args: Vec<Slot>) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    let first = bi_core_arg(args,0u64)
+    if op == 2424 { return nd_invoke(mut vm,receiver,"push",[SLOT_NULL]) }
+    if op == 2423 { return nd_call(mut vm,bi_core_arg(args,1u64),SLOT_UNDEF,[first]) }
+    if op == 2422 {
+        let write = nd_env(vm)
+        let _ = nd_call(mut vm,write,SLOT_UNDEF,[first])
+        if !vm.has_exception { let _ = nd_call(mut vm,bi_core_arg(args,2u64),SLOT_UNDEF,[]) }
+        return SLOT_UNDEF
+    }
+    let opts = nd_obj(mut vm)
+    if op == 2420 {
+        nd_set(mut vm,opts,"decodeStrings",SLOT_FALSE)
+        let write = nd_closure(mut vm,"write",2422u64,3u8,bi_core_arg(args,1u64))
+        nd_set(mut vm,opts,"write",write)
+    } else { nd_method(mut vm,opts,"read",2424u64,0u8) }
+    let s = np_stream(mut vm,if op == 2420 { "Writable" } else { "Readable" },opts)
+    if !val_is_obj(s) { return SLOT_UNDEF }
+    nd_set(mut vm,s,"fd",first)
+    nd_set(mut vm,s,"isTTY",SLOT_FALSE)
+    if op == 2420 {
+        np_set_text(mut vm,s,"_type","pipe")
+        nd_set(mut vm,s,"_isStdio",SLOT_TRUE)
+        let destroy = nd_get(mut vm,s,"destroy")
+        nd_set(mut vm,s,"destroySoon",destroy)
+        nd_method(mut vm,s,"_destroy",2423u64,2u8)
+    }
+    s
+}

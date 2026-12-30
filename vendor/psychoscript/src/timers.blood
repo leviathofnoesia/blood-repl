@@ -1,0 +1,93 @@
+namespace ps
+
+priv struct ReplTimer {
+    id: u64
+    due: u64
+    repeat_ns: u64
+    callback: Slot
+    args: Vec<Slot>
+    ctx: Slot
+}
+
+priv fn timer_api(mut vm: Vm, op: u64, args: Vec<Slot>) -> Slot
+    needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    let first = bi_core_arg(args, 0u64)
+    if op == 19 {
+        if val_is_num(first) {
+            for i in 0..vm.timers.len() {
+                if vm.timers[i].id.to_f64() == val_as_num(first) {
+                    let _ = vm.timers.swap_remove(i) catch { std.NotFound => return SLOT_UNDEF }
+                    break
+                }
+            }
+        }
+        return SLOT_UNDEF
+    }
+    if !ops_is_callable(vm, first) {
+        vm_throw_type(mut vm, "Expected a timer callback")
+        return SLOT_UNDEF
+    }
+    let delay = ops_to_number(mut vm, bi_core_arg(args, 1u64)) ?? 1.0f64
+    if vm.has_exception || vm.has_fatal { return SLOT_UNDEF }
+    if vm.timers.len() >= 16384 || args.len() > 258 {
+        vm_throw_range(mut vm, "Too many timers or timer arguments")
+        return SLOT_UNDEF
+    }
+    let ns = if delay >= 1.0f64 && delay <= 2147483647.0f64 { delay.to_u64() * 1000000u64 } else if delay < 0.0f64 { 0u64 } else { 1000000u64 }
+    let rest: Vec<Slot> = []
+    for i in 2u64..args.len() { rest.push(args[i]) }
+    vm.timer_id += 1u64
+    let id = vm.timer_id
+    vm.timers.push(ReplTimer { id: id, due: vm_mono_ns() + ns, repeat_ns: if op == 18 { ns } else { 0u64 }, callback: first, args: rest, ctx: vm.async_ctx })
+    val_num(id.to_f64())
+}
+
+// The REPL has a single execution thread. Only a pending submission can
+// block on the clock. Check its deadline before sleeping and after waking.
+priv fn drain_timers(mut vm: Vm, result: Slot)
+    needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    vm.weak_keep.clear()
+    while vm.timers.len() > 0 && !vm.has_exception && vm_check_limits(mut vm, 1u64) {
+        let at: u64 = 0
+        for i in 1u64..vm.timers.len() {
+            if vm.timers[i].due < vm.timers[at].due ||
+                (vm.timers[i].due == vm.timers[at].due && vm.timers[i].id < vm.timers[at].id) { at = i }
+        }
+        let now = vm_mono_ns()
+        let due = vm.timers[at].due
+        if now < due {
+            if rt_promise_status(vm, result) != RT_PROM_PENDING { break }
+            let deadline = vm.start_ns + vm.limits.timeout_ms * 1000000u64
+            let wake = if due < deadline { due } else { deadline }
+            if wake > now && ps.Host.idle(wake-now) && ops_is_callable(vm,vm.hooks[2u64]) {
+                let _ = vm_call(mut vm,vm.hooks[2u64],SLOT_UNDEF,[])
+                prom_drain_jobs(mut vm)
+            }
+            continue
+        }
+        let callback = vm.timers[at].callback
+        let args = vm.timers[at].args.clone()
+        let outer = vm.async_ctx
+        let inner = vm.timers[at].ctx
+        if vm.timers[at].repeat_ns > 0 {
+            vm.timers[at].due = now + vm.timers[at].repeat_ns
+        } else { let _ = vm.timers.swap_remove(at) catch { std.NotFound => return } }
+        // A one-shot has left the timer list. Its callback and context must
+        // survive collections triggered by a finalizer before dispatch.
+        let mark = vm.stack.len()
+        vm.stack.push(callback)
+        vm.stack.push(outer)
+        vm.stack.push(inner)
+        for arg in args { vm.stack.push(arg) }
+        run_finalizers(mut vm)
+        if !vm.has_exception && !vm.has_fatal {
+            vm.async_ctx = inner
+            let _ = vm_call(mut vm, callback, SLOT_UNDEF, args)
+            vm.async_ctx = outer
+        }
+        vm.stack.truncate(mark)
+        if vm.has_exception || vm.has_fatal { break }
+        prom_drain_jobs(mut vm)
+        vm.weak_keep.clear()
+    }
+}

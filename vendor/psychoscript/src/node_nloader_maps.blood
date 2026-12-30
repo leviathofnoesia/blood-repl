@@ -1,0 +1,195 @@
+namespace ps
+
+priv fn nl_setup_maps(mut vm: Vm, f: Slot, state: Slot) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    let options = nd_obj(mut vm)
+    for key in ["enabled","nodeModules","generatedCode"] { nd_set(mut vm,options,key,SLOT_FALSE) }
+    nd_set(mut vm,state,"maps",options)
+    let weak = nd_global(mut vm,"WeakMap")
+    let entries = nd_new(mut vm,weak,[])
+    nd_set(mut vm,state,"mapData",entries)
+    let ctor = nl_class(mut vm,"SourceMap",6550u64,1u8)
+    let proto = nd_get(mut vm,ctor,"prototype")
+    for pair in [("payload",6551u64),("lineLengths",6552u64)] {
+        let getter = nd_func(mut vm,"get ${pair.0}",pair.1,0u8)
+        nl_getter(mut vm,proto,pair.0,getter,0u8)
+    }
+    for pair in [("findEntry",6553u64),("findOrigin",6554u64)] {
+        let method = nd_func(mut vm,pair.0,pair.1,2u8)
+        nd_hide(mut vm,proto,pair.0,method)
+    }
+    nd_set(mut vm,state,"SourceMap",ctor)
+    nd_set(mut vm,f,"SourceMap",ctor)
+    f
+}
+priv fn nl_maps(mut vm: Vm, op: u64, a: Slot, b: Slot) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    if op == 6463 {
+        let cache = nl_field(mut vm,"cache")
+        let file = nd_text(mut vm,a)
+        let m = nd_get(mut vm,cache,file)
+        if !ops_truthy(vm,m) { return SLOT_UNDEF }
+        let code = nl_read(mut vm,a)
+        let s = nd_text(mut vm,code)
+        let prefix = "//# sourceMappingURL=data:application/json"
+        let pos = nl_find(s,0u64,prefix)
+        if pos == s.len() { return SLOT_UNDEF }
+        let comma = nl_find(s,pos+prefix.len(),",")
+        if comma == s.len() { return SLOT_UNDEF }
+        let start = comma+1u64
+        let end = nl_find(s,start,"\n")
+        let cr = nl_find(s,start,"\r")
+        if cr < end { end = cr }
+        let encoded = nd_str(mut vm,s[start..end].clone())
+        let json = nl_decode(mut vm,encoded,true)
+        let payload = nl_parse(mut vm,json)
+        let sm = nl_field(mut vm,"SourceMap")
+        return nd_new(mut vm,sm,[payload])
+    }
+    let options = nl_field(mut vm,"maps")
+    if op == 6464 {
+        let out = nd_obj(mut vm)
+        let _ = bi_core_object_assign(mut vm,[out,options])
+        return nl_freeze(mut vm,out)
+    }
+    if !nl_check(mut vm,"bool",a,"enabled") { return SLOT_UNDEF }
+    let mods = nl_opt(mut vm,b,"nodeModules")
+    let gen = nl_opt(mut vm,b,"generatedCode")
+    if !vm.has_exception {
+        nd_set(mut vm,options,"enabled",a)
+        nd_set(mut vm,options,"nodeModules",val_bool(ops_truthy(vm,mods)))
+        nd_set(mut vm,options,"generatedCode",val_bool(ops_truthy(vm,gen)))
+    }
+    SLOT_UNDEF
+}
+priv fn nl_digit(c: u8) -> u64 {
+    if c >= 65 && c <= 90 { return c.to_u64()-65u64 }
+    if c >= 97 && c <= 122 { return c.to_u64()-71u64 }
+    if c >= 48 && c <= 57 { return c.to_u64()+4u64 }
+    if c == 43 { 62u64 } else { 63u64 }
+}
+
+// Generated columns reset at each semicolon. The source, original position
+// and optional name are deltas across the entire mappings string.
+priv fn nl_rows(mut vm: Vm, entry: Slot, payload: Slot) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    let prior = nd_get(mut vm,entry,"rows")
+    if val_is_obj(prior) { return prior }
+    let text = nl_text(mut vm,payload,"mappings")
+    let bytes = std.bytes.of_str(text)
+    let rows: Vec<Slot> = []
+    let state = [0.0f64,0.0f64,0.0f64,0.0f64,0.0f64]
+    let line = 0u64
+    let index = 0u64
+    let n = 0u64
+    let shift = 0u64
+    for i in 0u64..(bytes.len()+1u64) {
+        if !vm_budget_point(mut vm,i) { return SLOT_UNDEF }
+        let c = if i < bytes.len() { bytes[i] } else { 59u8 }
+        if c == 44 || c == 59 {
+            if index != 0 {
+                let fields: Vec<Slot> = [val_num(line.to_f64()),val_num(state[0u64])]
+                if index > 1 {
+                    for j in 1u64..4u64 { fields.push(val_num(state[j])) }
+                    if index > 4 { fields.push(val_num(state[4u64])) }
+                }
+                rows.push(nl_list(mut vm,move fields))
+            }
+            index = 0u64
+            shift = 0u64
+            n = 0u64
+            if c == 59 { line += 1u64
+                state[0u64] = 0.0f64 }
+            continue
+        }
+        let d = nl_digit(c)
+        if shift < 60 { n = n | ((d & 31u64) << shift) }
+        if (d & 32u64) != 0 { shift += 5u64
+            continue }
+        let delta = (n >> 1u64).to_f64()
+        if index < 5 {
+            state[index] += if (n & 1u64) != 0 { -delta } else { delta }
+        }
+        index += 1u64
+        n = 0u64
+        shift = 0u64
+    }
+    let result = nl_list(mut vm,move rows)
+    nd_set(mut vm,entry,"rows",result)
+    result
+}
+priv fn nl_num(mut vm: Vm, v: Slot) -> f64 needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    ops_to_number(mut vm,v) ?? std.f64.NAN
+}
+priv fn nl_find_entry(mut vm: Vm, entry: Slot, payload: Slot, line: f64, col: f64) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    let rows = nl_rows(mut vm,entry,payload)
+    let items: Vec<Slot> = bi_core_array_like(mut vm,rows) ?? []
+    let out = nd_obj(mut vm)
+    let i = items.len()
+    while i > 0 {
+        i -= 1u64
+        let row = items[i]
+        let l = nd_get(mut vm,row,"0")
+        let c = nd_get(mut vm,row,"1")
+        if !(val_as_num(l) < line || (val_as_num(l) == line && val_as_num(c) <= col)) { continue }
+        nd_set(mut vm,out,"generatedLine",l)
+        nd_set(mut vm,out,"generatedColumn",c)
+        let source = nd_get(mut vm,row,"2")
+        if !val_is_undef(source) {
+            let sources = nd_get(mut vm,payload,"sources")
+            let key = nd_text(mut vm,source)
+            let file = nd_get(mut vm,sources,key)
+            nd_set(mut vm,out,"originalSource",file)
+            let original_line = nd_get(mut vm,row,"3")
+            let original_column = nd_get(mut vm,row,"4")
+            nd_set(mut vm,out,"originalLine",original_line)
+            nd_set(mut vm,out,"originalColumn",original_column)
+            let name = SLOT_UNDEF
+            let id = nd_get(mut vm,row,"5")
+            if !val_is_undef(id) {
+                let names = nd_get(mut vm,payload,"names")
+                let index = nd_text(mut vm,id)
+                name = nd_get(mut vm,names,index)
+            }
+            nd_set(mut vm,out,"name",name)
+        }
+        break
+    }
+    out
+}
+priv fn nl_map_call(mut vm: Vm, op: u64, receiver: Slot, a: Slot, b: Slot, ctor: bool) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    let data = nl_field(mut vm,"mapData")
+    if op == 6550 {
+        if !ctor { vm_throw_type(mut vm,"Class constructor SourceMap cannot be invoked without 'new'")
+            return SLOT_UNDEF }
+        if !nl_check(mut vm,"object",a,"payload") { return SLOT_UNDEF }
+        let f = nl_field(mut vm,"SourceMap")
+        let obj = nl_instance(mut vm,f)
+        let entry = nd_obj(mut vm)
+        nd_set(mut vm,entry,"payload",a)
+        let _ = nd_invoke(mut vm,data,"set",[obj,entry])
+        return obj
+    }
+    if op == 6552 { return SLOT_UNDEF }
+    let entry = nd_invoke(mut vm,data,"get",[receiver])
+    let payload = nd_get(mut vm,entry,"payload")
+    if op == 6551 {
+        let clone = nd_global(mut vm,"structuredClone")
+        return nd_call(mut vm,clone,SLOT_UNDEF,[payload])
+    }
+    let line = nl_num(mut vm,a)
+    let col = nl_num(mut vm,b)
+    if op == 6553 { return nl_find_entry(mut vm,entry,payload,line,col) }
+    let e = nd_invoke(mut vm,receiver,"findEntry",[val_num(line-1.0f64),val_num(col-1.0f64)])
+    let out = nd_obj(mut vm)
+    let src = nd_get(mut vm,e,"originalSource")
+    if val_is_undef(src) { return out }
+    let name = nd_get(mut vm,e,"name")
+    nd_set(mut vm,out,"name",name)
+    nd_set(mut vm,out,"fileName",src)
+    let ol = nd_get(mut vm,e,"originalLine")
+    let oc = nd_get(mut vm,e,"originalColumn")
+    let gl = nd_get(mut vm,e,"generatedLine")
+    let gc = nd_get(mut vm,e,"generatedColumn")
+    nd_set(mut vm,out,"lineNumber",val_num(val_as_num(ol)+line-val_as_num(gl)))
+    nd_set(mut vm,out,"columnNumber",val_num(val_as_num(oc)+col-val_as_num(gc)))
+    out
+}
+

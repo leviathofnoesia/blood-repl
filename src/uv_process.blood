@@ -1,0 +1,439 @@
+namespace blood_repl
+
+// libuv child processes and signals.
+
+// uv_process_t: exit callback 96, pid 104, wait handle 112, record 120, process handle 248.
+
+/// Quotes one argument by the rules of the C runtime's command line parser.
+priv fn quote_arg(text: str) -> str {
+    if text.len() > 0 && !text.contains(" ") && !text.contains("\t") && !text.contains("\"") { return text.clone() }
+    if !text.contains("\"") && !text.contains("\\") { return "\"$text\"" }
+    let out = "\""
+    let slashes = 0u64
+    for i in 0u64..text.len() {
+        let c = text.byte(i)
+        if c == '\\' { slashes += 1u64
+continue }
+        for _n in 0u64..(if c == '"' { slashes * 2u64 + 1u64 } else { slashes }) { out.push("\\") }
+        slashes = 0
+        // Copy the whole UTF-8 sequence that starts here.
+        if (c & 192u8) != 128 {
+            let end = i + 1u64
+            while end < text.len() && (text.byte(end) & 192u8) == 128 { end += 1u64 }
+            out.push(text[i..end])
+        }
+    }
+    for _n in 0u64..(slashes * 2u64) { out.push("\\") }
+    out.push("\"")
+    out
+}
+priv fn c_text(p: u64) -> str needs { std.Unsafe, Win } { if p == 0 { "" } else { text_at(p,c_len(p)) } }
+priv fn wide_text(p: u64) -> str needs { std.Unsafe, Win } {
+    let t = from_wide(p,wide_len(p))
+    let s = text_at(t.0,t.1)
+    free_mem(t.0)
+    s
+}
+/// A NUL-terminated UTF-16 heap copy. The caller frees it.
+priv fn wide_of(text: str) -> u64 needs { std.Unsafe, Win } {
+    let p = c_copy(std.bytes.of_str(text))
+    let w = to_wide(p,text.len())
+    free_mem(p)
+    w.0
+}
+priv fn env_value(name: str) -> str needs { std.Unsafe, Win } {
+    let key = wide_of(name)
+    let n = Win.get_env(key,0u64,0u32)
+    if n == 0 { free_mem(key)
+return "" }
+    let p = alloc(n.to_u64() * 2u64 + 2u64)
+    let _ = Win.get_env(key,p,n)
+    let s = wide_text(p)
+    free_mem(p)
+    free_mem(key)
+    s
+}
+priv fn is_file(path: str) -> bool needs { std.Unsafe, Win } {
+    let p = wide_of(path)
+    let a = Win.attributes(p)
+    free_mem(p)
+    a != 0xffffffffu32 && (a & 16u32) == 0
+}
+/// Finds a program like libuv: an explicit path as given, or each PATH entry with .com and .exe.
+priv fn find_program(file: str, cwd: str, path: str) -> str needs { std.Unsafe, Win } {
+    let named = file.contains("\\") || file.contains("/") || (file.len() > 1 && file.byte(1) == ':')
+    let dot = false
+    for i in 0u64..file.len() { let c = file.byte(i)
+if c == '.' { dot = true } else if c == '\\' || c == '/' { dot = false } }
+    let dirs: Vec<str> = []
+    if named { dirs.push(if absolute(file) || file.starts_with("\\") || file.starts_with("/") || (file.len() > 1 && file.byte(1) == ':') || cwd.len() == 0 { "" } else { "$cwd\\" }) }
+    else {
+        dirs.push(if cwd.len() == 0 { "" } else { "$cwd\\" })
+        for part in path.split(";") {
+            let dir = part.trim().replace("\"","")
+            if dir.len() > 0 { dirs.push("$dir\\") }
+        }
+    }
+    for dir in dirs {
+        if dot && is_file("$dir$file") { return "$dir$file" }
+        for ext in [".com",".exe"] { if is_file("$dir$file$ext") { return "$dir$file$ext" } }
+    }
+    ""
+}
+/// Builds a sorted UTF-16 environment block and keeps the variables Windows programs require.
+priv fn env_block(list: u64) -> u64 needs { std.Unsafe, Win } {
+    let items: Vec<str> = []
+    let at = list
+    while load64(at) != 0 { let one = c_text(load64(at))
+if one.contains("=") { items.push(one) }
+at += 8u64 }
+    for name in ["HOMEDRIVE","HOMEPATH","LOGONSERVER","PATH","SYSTEMDRIVE","SYSTEMROOT","TEMP","USERDOMAIN","USERNAME","USERPROFILE","WINDIR"] {
+        let found = false
+        for one in items { if std.text.upper(one).starts_with("$name=") { found = true } }
+        let value = if found { "" } else { env_value(name) }
+        if value.len() > 0 { items.push("$name=$value") }
+    }
+    // Windows wants the block ordered by upper-case name.
+    for i in 1u64..items.len() {
+        let j = i
+        while j > 0 && std.text.upper(items[j]) < std.text.upper(items[j - 1u64]) { items.swap(j,j - 1u64)
+j -= 1u64 }
+    }
+    let total = 2u64
+    for one in items { total += one.len() * 2u64 + 2u64 }
+    let block = alloc(total)
+    let out = block
+    for one in items {
+        let w = wide_of(one)
+        let n = wide_len(w)
+        let _ = Win.copy(out,w,n * 2u64)
+        out += n * 2u64 + 2u64
+        free_mem(w)
+    }
+    block
+}
+
+@export("uv_spawn") pub fn uv_spawn(l: u64, h: u64, options: u64) -> i32 { provide { std.Unsafe } { provide { Win, Uv, Sock } {
+spawn(l,h,options)
+} } }
+priv fn spawn(l: u64, h: u64, options: u64) -> i32 needs { std.Unsafe, Win, Sock } {
+    setup_handle(l,h,10u32)
+    for i in 12u64..33u64 { store64(h + i * 8u64,0u64) }
+    let flags = load32(options + 40u64)
+    if (flags & 3u32) != 0 { return -4049 }
+    if load64(options + 8u64) == 0 || load64(options + 16u64) == 0 { return -4071 }
+    let env = load64(options + 24u64)
+    let cwd = c_text(load64(options + 32u64))
+    let path = env_value("PATH")
+    if env != 0 {
+        let at = env
+        while load64(at) != 0 { let one = c_text(load64(at))
+if std.text.upper(one).starts_with("PATH=") { path = one[5u64..one.len()].clone() }
+at += 8u64 }
+    }
+    let file = c_text(load64(options + 8u64))
+    let program = find_program(file,cwd,path)
+    if program.len() == 0 { return -4058 }
+    let command = ""
+    let arg = load64(options + 16u64)
+    while load64(arg) != 0 {
+        if command.len() > 0 { command.push(" ") }
+        let one = c_text(load64(arg))
+        command.push(if (flags & 4u32) != 0 { one } else { quote_arg(one) })
+        arg += 8u64
+    }
+    let handles: Vec<u64> = []
+    let kinds: Vec<u8> = []
+    let close: Vec<u64> = []
+    let status = 0i32
+    let count = load32(options + 44u64).to_u64()
+    for i in 0u64..count {
+        if status != 0 { break }
+        status = child_stdio(l,load64(options + 48u64) + i * 16u64,mut handles,mut kinds,mut close)
+    }
+    // The first three descriptors always exist for the child.
+    while status == 0 && handles.len() < 3 { let nul = open_null(handles.len() == 0)
+handles.push(nul)
+kinds.push(65u8)
+close.push(nul) }
+    let info = alloc(24u64)
+    let work = 0u64
+    let block = 0u64
+    if status == 0 {
+        // The C runtime reads inherited descriptors from this block: count, flag bytes, handles.
+        let n = handles.len()
+        work = alloc(4u64 + n * 9u64)
+        store32(work,n.to_u32())
+        for i in 0u64..n { store8(work + 4u64 + i,kinds[i])
+store32(work + 4u64 + n + i * 8u64,(handles[i] & 0xffffffffu64).to_u32())
+store32(work + 8u64 + n + i * 8u64,(handles[i] >> 32u64).to_u32()) }
+        let startup = alloc(104u64)
+        store32(startup,104u32)
+        let hide_window = (flags & 16u32) != 0 || (flags & 64u32) != 0
+        store32(startup + 60u64,0x101u32)
+        store16(startup + 64u64,if hide_window { 0u16 } else { 10u16 })
+        store16(startup + 66u64,(4u64 + n * 9u64).to_u16())
+        store64(startup + 72u64,work)
+        store64(startup + 80u64,handles[0u64])
+        store64(startup + 88u64,handles[1u64])
+        store64(startup + 96u64,handles[2u64])
+        if env != 0 { block = env_block(env) }
+        let app = wide_of(program)
+        let line = wide_of(command)
+        let dir = if cwd.len() > 0 { wide_of(cwd) } else { 0u64 }
+        let mode = 0x400u32 | (if (flags & 8u32) != 0 { 0x208u32 } else { 0u32 }) | (if (flags & 32u32) != 0 || (flags & 16u32) != 0 { 0x08000000u32 } else { 0u32 })
+        if Win.create_process(app,line,0u64,0u64,1i32,mode,block,dir,startup,info) == 0 { status = last_status() }
+        free_mem(app)
+        free_mem(line)
+        free_mem(dir)
+        free_mem(startup)
+    }
+    for one in close { let _ = Win.close_handle(one) }
+    free_mem(work)
+    free_mem(block)
+    if status != 0 { free_mem(info)
+return status }
+    let process = load64(info)
+    let _ = Win.close_handle(load64(info + 8u64))
+    let pid = load32(info + 16u64)
+    free_mem(info)
+    // Handles sent over the IPC pipe must be duplicated for the child, not for this process.
+    for i in 0u64..count {
+        let slot = load64(options + 48u64) + i * 16u64
+        if (load32(slot) & 1u32) != 0 { let pipe = load64(slot + 8u64)
+if load32(pipe + S_IPC) != 0 { store32(pipe + S_IPC,pid) } }
+    }
+    // Without the detached flag the child ends with this process.
+    if (flags & 8u32) == 0 { let job = kill_job()
+if job != 0 { let _ = Win.join_job(job,process) } }
+    store64(h + 96u64,load64(options))
+    storei(h + 104u64,pid.to_i32())
+    store64(h + 248u64,process)
+    let o = new_op(OP_EXIT,l,h,0u64)
+    store64(h + 120u64,o)
+    start_handle(h)
+    let wait: u64 = 0u64
+    if Win.watch(mut wait,process,own_proc(c"br_exited"),o,0xffffffffu32,8u32) == 0 { soon(o,last_status()) }
+    store64(h + 112u64,wait)
+    0
+}
+@export("br_exited") pub fn br_exited(o: u64, _timeout: u8) { provide { std.Unsafe } { provide { Win, Uv, Sock } {
+store32(o + O_STATE,1u32)
+post(o,0i32)
+} } }
+priv fn finish_exit(o: u64) needs { std.Unsafe, Win, Uv } {
+    let h = load64(o + O_HANDLE)
+    let code: u32 = 0u32
+    if !has(h,CLOSING) { let _ = Win.exit_code(load64(h + 248u64),mut code) }
+    if load64(h + 112u64) != 0 { let _ = Win.unwatch(load64(h + 112u64),0u64)
+store64(h + 112u64,0u64) }
+    store64(h + 120u64,0u64)
+    let signal = loadi(h + 128u64)
+    stop_handle(h)
+    end_op(o)
+    if has(h,CLOSING) { return }
+    // The code is unsigned, as in Node: a crash reports its NTSTATUS.
+    if load64(h + 96u64) != 0 { Uv.exited(load64(h + 96u64),h,code.to_i64(),signal) }
+}
+priv fn close_process(h: u64) needs { std.Unsafe, Win } {
+    if load64(h + 112u64) != 0 {
+        // Wait for a running callback, then finish the operation unless it already posted.
+        let _ = Win.unwatch(load64(h + 112u64),0xffffffffffffffffu64)
+        store64(h + 112u64,0u64)
+        if load64(h + 120u64) != 0 && load32(load64(h + 120u64) + O_STATE) == 0 { soon(load64(h + 120u64),0i32) }
+    }
+    if load64(h + 248u64) != 0 { let _ = Win.close_handle(load64(h + 248u64)) }
+    store64(h + 248u64,0u64)
+}
+priv fn kill_job() -> u64 needs { std.Unsafe, Win } {
+    let g = process_state()
+    if load64(g + G_JOB) == 0 {
+        let job = Win.new_job(0u64,0u64)
+        let limits = alloc(144u64)
+        // Break away silently, survive unhandled errors, and kill the group on close.
+        store32(limits + 16u64,0x3c00u32)
+        let _ = Win.job_limits(job,9i32,limits,144u32)
+        free_mem(limits)
+        store64(g + G_JOB,job)
+    }
+    load64(g + G_JOB)
+}
+priv fn inheritable(file: u64) -> u64 needs { std.Unsafe, Win } {
+    let out: u64 = 0u64
+    let me = Win.process()
+    if Win.duplicate(me,file,me,mut out,0u32,1i32,2u32) == 0 { 0u64 } else { out }
+}
+priv fn open_null(read: bool) -> u64 needs { std.Unsafe, Win } {
+    let name = wide_of("NUL")
+    let file = Win.open_file(name,if read { 0x80000080u32 } else { 0x40000080u32 },3u32,0u64,3u32,0u32,0u64)
+    free_mem(name)
+    let out = inheritable(file)
+    let _ = Win.close_handle(file)
+    out
+}
+/// Prepares one stdio container for the child.
+priv fn child_stdio(l: u64, slot: u64, mut handles: Vec<u64>, mut kinds: Vec<u8>, mut close: Vec<u64>) -> i32 needs { std.Unsafe, Win } {
+    let flags = load32(slot)
+    let kind = flags & 7u32
+    if kind == 0 {
+        if handles.len() < 3 { let nul = open_null(handles.len() == 0)
+handles.push(nul)
+kinds.push(65u8)
+close.push(nul) }
+        else { handles.push(0xffffffffffffffffu64)
+kinds.push(0u8) }
+        return 0
+    }
+    if kind == 1 {
+        let pipe = load64(slot + 8u64)
+        if pipe == 0 || load64(pipe + 280u64) != 0 { return -4071 }
+        let ours: u64 = 0u64
+        let theirs: u64 = 0u64
+        let status = pipe_pair(mut ours,mut theirs,true,(flags & 64u32) != 0,true)
+        if status != 0 { return status }
+        if !attach(l,ours) { return last_status() }
+        store64(pipe + 280u64,ours)
+        mark(pipe,CONNECTED,true)
+        // The child's readable end is the parent's writable end.
+        if (flags & 16u32) != 0 || load32(pipe + S_IPC) != 0 { mark(pipe,WRITABLE,true) }
+        if (flags & 32u32) != 0 || load32(pipe + S_IPC) != 0 { mark(pipe,READABLE,true) }
+        let _ = Win.handle_info(theirs,1u32,1u32)
+        handles.push(theirs)
+        kinds.push(9u8)
+        close.push(theirs)
+        return 0
+    }
+    let file = if kind == 2 { file_of(loadi(slot + 8u64)) } else { os_handle(load64(slot + 8u64)) }
+    if file == 0 {
+        // Inheriting a missing standard descriptor means an ignored one.
+        if kind == 2 && loadi(slot + 8u64) >= 0 && loadi(slot + 8u64) < 3 { let nul = open_null(handles.len() == 0)
+handles.push(nul)
+kinds.push(65u8)
+close.push(nul)
+return 0 }
+        return -4083
+    }
+    let copy = inheritable(file)
+    if copy == 0 { return last_status() }
+    let form = Win.file_type(file)
+    handles.push(copy)
+    kinds.push(if form == 3 { 9u8 } else if form == 2 { 65u8 } else { 1u8 })
+    close.push(copy)
+    0
+}
+
+priv fn kill_process(process: u64, signal: i32) -> i32 needs { std.Unsafe, Win } {
+    if signal < 0 || signal >= 32 { return -4071 }
+    if signal == 0 {
+        let state = Win.wait(process,0u32)
+        return if state == 0 { -4040i32 } else if state == 258 { 0i32 } else { last_status() }
+    }
+    if signal != 2 && signal != 3 && signal != 9 && signal != 15 { return -4054 }
+    if Win.end_process(process,1u32) != 0 { return 0 }
+    let code: u32 = 0u32
+    let status = last_status()
+    if Win.exit_code(process,mut code) != 0 && code != 259 { return -4040 }
+    status
+}
+@export("uv_process_kill") pub fn uv_process_kill(h: u64, signal: i32) -> i32 { provide { std.Unsafe } { provide { Win, Uv, Sock } {
+if load64(h + 248u64) == 0 { return -4071 }
+let status = kill_process(load64(h + 248u64),signal)
+if status == 0 { storei(h + 128u64,signal) }
+status
+} } }
+@export("uv_process_get_pid") pub fn uv_process_get_pid(h: u64) -> i32 { provide { std.Unsafe } { provide { Win, Uv, Sock } {
+loadi(h + 104u64)
+} } }
+@export("uv_kill") pub fn uv_kill(pid: i32, signal: i32) -> i32 { provide { std.Unsafe } { provide { Win, Uv, Sock } {
+let process = if pid == 0 { Win.process() } else { Win.open_process(0x101401u32,0i32,pid.to_u32()) }
+if process == 0 { return if Win.last_error() == 87 { -4040i32 } else { last_status() } }
+let status = kill_process(process,signal)
+if pid != 0 { let _ = Win.close_handle(process) }
+status
+} } }
+@export("uv_disable_stdio_inheritance") pub fn uv_disable_stdio_inheritance() { provide { std.Unsafe } { provide { Win, Uv, Sock } {
+for which in [0xfffffff6u32,0xfffffff5u32,0xfffffff4u32] { let file = Win.std_handle(which)
+if file != 0 && file != 0xffffffffffffffffu64 { let _ = Win.handle_info(file,1u32,0u32) } }
+} } }
+
+// uv_signal_t: callback 96, number 104. Watchers form a list read by the console control thread.
+priv const N_SIGNAL_NEXT: u64 = 112u64
+priv const N_SIGNAL_OP: u64 = 120u64
+priv const N_ONESHOT: u64 = 128u64
+@export("uv_signal_init") pub fn uv_signal_init(l: u64, h: u64) -> i32 { provide { std.Unsafe } { provide { Win, Uv, Sock } {
+setup_handle(l,h,16u32)
+for i in 12u64..33u64 { store64(h + i * 8u64,0u64) }
+0i32
+} } }
+priv fn start_signal(h: u64, callback: u64, signal: i32, once: u64) -> i32 needs { std.Unsafe, Win } {
+    if has(h,CLOSING) || signal <= 0 || signal >= 32 { return -4071 }
+    if has(h,ACTIVE) && loadi(h + 104u64) == signal { store64(h + 96u64,callback)
+return 0 }
+    stop_signal(h)
+    let g = process_state()
+    store64(h + 96u64,callback)
+    storei(h + 104u64,signal)
+    store64(h + N_ONESHOT,once)
+    Win.lock(g + G_LOCK)
+    let first = load64(g + G_SIGNALS) == 0
+    store64(h + N_SIGNAL_NEXT,load64(g + G_SIGNALS))
+    store64(g + G_SIGNALS,h)
+    Win.unlock(g + G_LOCK)
+    if first { let _ = Win.control_handler(own_proc(c"br_control"),1i32) }
+    start_handle(h)
+    0
+}
+@export("uv_signal_start") pub fn uv_signal_start(h: u64, callback: u64, signal: i32) -> i32 { provide { std.Unsafe } { provide { Win, Uv, Sock } {
+start_signal(h,callback,signal,0u64)
+} } }
+@export("uv_signal_start_oneshot") pub fn uv_signal_start_oneshot(h: u64, callback: u64, signal: i32) -> i32 { provide { std.Unsafe } { provide { Win, Uv, Sock } {
+start_signal(h,callback,signal,1u64)
+} } }
+@export("uv_signal_stop") pub fn uv_signal_stop(h: u64) -> i32 { provide { std.Unsafe } { provide { Win, Uv, Sock } {
+stop_signal(h)
+0i32
+} } }
+priv fn stop_signal(h: u64) needs { std.Unsafe, Win } {
+    if !has(h,ACTIVE) { return }
+    let g = process_state()
+    Win.lock(g + G_LOCK)
+    let at = g + G_SIGNALS
+    while load64(at) != 0 && load64(at) != h { at = load64(at) + N_SIGNAL_NEXT }
+    if load64(at) == h { store64(at,load64(h + N_SIGNAL_NEXT)) }
+    let last = load64(g + G_SIGNALS) == 0
+    Win.unlock(g + G_LOCK)
+    if last { let _ = Win.control_handler(own_proc(c"br_control"),0i32) }
+    stop_handle(h)
+}
+/// Maps console events to SIGINT, SIGBREAK and SIGHUP and wakes the matching watchers.
+@export("br_control") pub fn br_control(event: u32) -> i32 { provide { std.Unsafe } { provide { Win, Uv, Sock } {
+let signal = if event == 0 { 2i32 } else if event == 1 { 21i32 } else if event == 2 { 1i32 } else { return 0 }
+let g = process_state()
+let handled = 0i32
+Win.lock(g + G_LOCK)
+let h = load64(g + G_SIGNALS)
+while h != 0 { if loadi(h + 104u64) == signal { let o = alloc(128u64)
+store32(o + O_KIND,OP_SIGNAL)
+store64(o + O_PORT,load64(load64(h + U_LOOP) + L_PORT))
+store64(o + O_REQ,h)
+storei(o + O_C,signal)
+store32(o + O_REFS,1u32)
+let _ = Win.post(load64(o + O_PORT),0u32,0u64,o)
+handled = 1 }
+h = load64(h + N_SIGNAL_NEXT) }
+Win.unlock(g + G_LOCK)
+if event == 2 && handled != 0 { Win.sleep(0xffffffffu32) }
+handled
+} } }
+priv fn finish_signal(o: u64) needs { std.Unsafe, Win, Uv } {
+    let h = load64(o + O_REQ)
+    let signal = loadi(o + O_C)
+    free_mem(o)
+    // The watcher may have been stopped or closed since the event.
+    let at = load64(process_state() + G_SIGNALS)
+    while at != 0 && at != h { at = load64(at + N_SIGNAL_NEXT) }
+    if at == 0 || loadi(h + 104u64) != signal { return }
+    let once = load64(h + N_ONESHOT) != 0
+    Uv.status(load64(h + 96u64),h,signal)
+    if once { stop_signal(h) }
+}

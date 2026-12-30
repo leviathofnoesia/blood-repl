@@ -1,0 +1,118 @@
+namespace ps
+
+// All hook registries belong to the current session. They live through async
+// suspensions and are traced with the VM's other host hooks.
+priv fn nh_init(mut vm: Vm) {
+    if val_is_undef(vm.hooks[7u64]) {
+        let state = nd_obj(mut vm)
+        vm.hooks[7u64] = state
+    }
+}
+
+priv fn nhook_module(mut vm: Vm, name: str) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    nh_init(mut vm)
+    if name == "async_hooks" { nh_async_module(mut vm) } else { nh_diag_module(mut vm) }
+}
+
+priv fn nh_reg(mut vm: Vm, key: str, value: Slot) {
+    let state = vm.hooks[7u64]
+    nd_set(mut vm,state,key,value)
+}
+
+priv fn nh_lookup(mut vm: Vm, key: str) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    let state = vm.hooks[7u64]
+    nd_get(mut vm,state,key)
+}
+
+priv fn nh_class(mut vm: Vm, exports: Slot, name: str, op: u64, methods: Vec<(str,u64,u8)>) -> Slot {
+    let ctor = nd_ctor(mut vm,name,op,1u8)
+    let proto = nd_obj(mut vm)
+    nd_hide(mut vm,ctor,"prototype",proto)
+    nd_hide(mut vm,proto,"constructor",ctor)
+    for m in methods {
+        let method = nd_func(mut vm,m.0,m.1,m.2)
+        nd_hide(mut vm,proto,m.0,method)
+    }
+    nh_reg(mut vm,name,proto)
+    if !val_is_undef(exports) { nd_set(mut vm,exports,name,ctor) }
+    ctor
+}
+
+priv fn nh_instance(mut vm: Vm, kind: str) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    let proto = nh_lookup(mut vm,kind)
+    let obj = nd_obj(mut vm)
+    vm.heap.objs[val_as_id(obj).to_u64()].proto = val_as_id(proto).to_i32()
+    obj
+}
+
+priv fn nh_tail(args: Vec<Slot>, start: u64) -> Vec<Slot> {
+    let out: Vec<Slot> = []
+    for i in start..args.len() { out.push(args[i]) }
+    out
+}
+
+priv fn nh_error(mut vm: Vm, kind: str, code: str, message: str) -> Slot {
+    let err = vm_make_error(mut vm,kind,message)
+    let tag = nd_str(mut vm,code)
+    nd_set(mut vm,err,"code",tag)
+    vm_throw(mut vm,err)
+    SLOT_UNDEF
+}
+
+priv fn nh_check(mut vm: Vm, f: Slot, name: str) -> bool needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    if ops_is_callable(vm,f) { return true }
+    let need = nd_internal(mut vm,"need")
+    let key = nd_str(mut vm,name)
+    let _ = nd_invoke(mut vm,need,"fn",[f,key])
+    false
+}
+
+priv fn nh_map(mut vm: Vm) -> Slot {
+    let out = val_obj(heap_alloc_map(mut vm.heap,vm.protos.map_proto.to_i32()))
+    vm.stack.push(out)
+    out
+}
+
+priv fn nh_pairs(mut vm: Vm, map: Slot) -> Vec<(Slot,Slot)> {
+    let out: Vec<(Slot,Slot)> = []
+    if bi_col_map_payload(map,vm) is .Some(id) {
+        for pair in vm.heap.maps[id.to_u64()].entries {
+            if pair.alive {
+                out.push((pair.key,pair.val))
+                vm.stack.push(pair.key)
+                vm.stack.push(pair.val)
+            }
+        }
+    }
+    out
+}
+
+priv fn nh_put(mut vm: Vm, map: Slot, key: Slot, value: Slot) {
+    let _ = bi_col_map_direct(mut vm,BI_MP_SET,map,2u64,key,value)
+}
+
+priv fn nh_find(mut vm: Vm, map: Slot, key: Slot, op: u64) -> Slot {
+    bi_col_map_direct(mut vm,op,map,1u64,key,SLOT_UNDEF) ?? SLOT_UNDEF
+}
+
+priv fn nh_scope(mut vm: Vm, op: u64, env: Slot) -> Slot {
+    let scope = nd_obj(mut vm)
+    let dispose = nd_closure(mut vm,"[Symbol.dispose]",op,0u8,env)
+    bi_core_def_sym(mut vm,val_as_id(scope),13u32,dispose,PROP_DEFAULT)
+    scope
+}
+
+// Keep a pending thrown value alive while a finally block runs user code.
+priv fn nh_catch(mut vm: Vm) -> Slot {
+    let e = vm.exception
+    vm.stack.push(e)
+    vm.has_exception = false
+    vm.exception = SLOT_UNDEF
+    e
+}
+
+priv fn nhook_call(mut vm: Vm, op: u64, receiver: Slot, args: Vec<Slot>, ctor: bool) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    if op < 1940 { return nh_async_call(mut vm,op,receiver,args,ctor) }
+    if op < 1970 { return nh_channel_call(mut vm,op,receiver,args,ctor) }
+    nh_trace_call(mut vm,op,receiver,args,ctor)
+}

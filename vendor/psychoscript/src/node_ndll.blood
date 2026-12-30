@@ -1,0 +1,43 @@
+namespace ps
+
+priv fn ndll_call(mut vm: Vm, op: u64, receiver: Slot, args: Vec<Slot>) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    let a = bi_core_arg(args,0)
+    let b = bi_core_arg(args,1)
+    if op == 9850 || op == 9853 {
+        if !val_is_str(a) { vm_throw_type(mut vm,"Expected a library path"); return SLOT_UNDEF }
+        if val_is_obj(b) {
+            let keys = nd_invoke(mut vm,nd_global(mut vm,"Object"),"keys",[b])
+            if val_as_num(nd_get(mut vm,keys,"length")) > 0.0 { return nl_error(mut vm,"ERR_NOT_SUPPORTED","Typed function bindings are unavailable") }
+        }
+        let id = nd_host(mut vm,"ffi.open",[a])
+        if vm.has_exception || vm.has_fatal { return SLOT_UNDEF }
+        let cls = nd_get(mut vm,nd_load(mut vm,"ffi"),"DynamicLibrary")
+        let lib = vm_new_instance(mut vm,cls)
+        vm.stack.push(lib)
+        nd_hide(mut vm,lib,"_libraryId",id)
+        let functions = nd_obj(mut vm)
+        nd_set(mut vm,lib,"functions",functions)
+        if op == 9850 { return lib }
+        let result = nd_obj(mut vm)
+        nd_set(mut vm,result,"lib",lib)
+        nd_set(mut vm,result,"functions",functions)
+        return result
+    }
+    let address = SLOT_UNDEF
+    if op == 9856 { address = nd_host(mut vm,"ffi.loop",[]) }
+    else {
+        let lib = if op == 9854 || op == 9855 { a } else { receiver }
+        let id = nd_get(mut vm,lib,"_libraryId")
+        if op == 9852 || op == 9854 {
+            if val_is_num(id) {
+                let _ = nd_host(mut vm,"ffi.close",[id])
+                nd_hide(mut vm,lib,"_libraryId",SLOT_NULL)
+            }
+            return SLOT_UNDEF
+        }
+        if !val_is_num(id) { return nl_error(mut vm,"ERR_INVALID_STATE","Library is closed") }
+        address = nd_host(mut vm,"ffi.symbol",[id,if op == 9855 { b } else { a }])
+    }
+    if vm.has_exception || vm.has_fatal { return SLOT_UNDEF }
+    nd_call(mut vm,nd_global(mut vm,"BigInt"),SLOT_UNDEF,[address])
+}

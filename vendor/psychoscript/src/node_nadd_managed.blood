@@ -1,0 +1,114 @@
+namespace ps
+
+/// The map owns each promise until the addon settles it. Removing it
+/// before resolution lets a thenable safely reenter the addon.
+priv fn nadd_deferred(mut vm: Vm, state: Slot, packet: Slot, op: u64, value: Slot) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    let map = nadd_field(mut vm,state,"deferreds")
+    let key = nadd_at(vm,packet,2u64)
+    if op == 18 {
+        let pid = prom_new(mut vm)
+        if pid == PROM_BAD { return SLOT_UNDEF }
+        let promise = val_obj(pid)
+        vm.stack.push(promise)
+        let _ = nd_invoke(mut vm,map,"set",[key,promise])
+        return promise
+    }
+    let promise = nd_invoke(mut vm,map,"get",[key])
+    let _ = nd_invoke(mut vm,map,"delete",[key])
+    if prom_is_promise(vm,promise) {
+        let pid = val_as_id(promise)
+        if nadd_num(vm,packet,3u64) == 0 { prom_resolve(mut vm,pid,value) }
+        else { prom_reject(mut vm,pid,value) }
+    }
+    SLOT_UNDEF
+}
+
+priv fn nadd_track(mut vm: Vm, state: Slot, value: Slot, record: Slot) needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    let live = nadd_field(mut vm,state,"live")
+    let _ = nd_invoke(mut vm,live,"add",[record])
+    let registry = nadd_field(mut vm,state,"registry")
+    let _ = nd_invoke(mut vm,registry,"register",[value,record,value])
+}
+
+/// A zero-count reference does not own its target. Keep weak slots in
+/// the VM weak table and return them upon promotion or deletion.
+priv fn nadd_reference(mut vm: Vm, state: Slot, r: Slot, op: u64, a: Slot) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    let refs = nadd_field(mut vm,state,"refs")
+    let key = nadd_at(vm,r,2u64)
+    let strong = nadd_num(vm,r,3u64) != 0
+    let entry = if op == 73 { nd_obj(mut vm) } else { nd_invoke(mut vm,refs,"get",[key]) }
+    if !val_is_obj(entry) { return SLOT_UNDEF }
+    let weak = nadd_field(mut vm,entry,"weak")
+    let value = if op == 73 { a } else { nadd_field(mut vm,entry,"value") }
+    if op == 76 {
+        if val_is_num(weak) { let _ = dynamic_api(mut vm,28u64,[val_num(6.0),weak]) }
+        let _ = nd_invoke(mut vm,refs,"delete",[key])
+        return SLOT_UNDEF
+    }
+    if op == 75 {
+        if val_is_num(weak) { return dynamic_api(mut vm,28u64,[val_num(1.0),weak]) }
+        return value
+    }
+    if strong && val_is_num(weak) {
+        value = dynamic_api(mut vm,28u64,[val_num(1.0),weak])
+        let _ = dynamic_api(mut vm,28u64,[val_num(6.0),weak])
+        nd_set(mut vm,entry,"weak",SLOT_UNDEF)
+    }
+    if !strong && val_is_obj(value) {
+        let index = dynamic_api(mut vm,28u64,[val_num(0.0),value])
+        nd_set(mut vm,entry,"weak",index)
+        value = SLOT_UNDEF
+    }
+    nd_set(mut vm,entry,"value",value)
+    if op == 73 { let _ = nd_invoke(mut vm,refs,"set",[key,entry]) }
+    SLOT_UNDEF
+}
+
+priv fn nadd_managed(mut vm: Vm, state: Slot, r: Slot, op: u64, a: Slot, b: Slot) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    let n = nadd_at(vm,r,2u64)
+    let data = nadd_at(vm,r,3u64)
+    if op >= 73 && op <= 76 { return nadd_reference(mut vm,state,r,op,a) }
+    if op == 25 || op == 29 {
+        let map = nadd_field(mut vm,state,if op == 25 { "wraps" } else { "tags" })
+        let found = nd_invoke(mut vm,map,"has",[a])
+        if ops_truthy(vm,found) { return val_num(0.0) }
+        let _ = nd_invoke(mut vm,map,"set",[a,if op == 25 { data } else { b }])
+        if op == 25 { nadd_track(mut vm,state,a,data) }
+        return val_num(1.0)
+    }
+    if op == 26 {
+        let wraps = nadd_field(mut vm,state,"wraps")
+        let record = nd_invoke(mut vm,wraps,"get",[a])
+        if val_is_nullish(record) { return val_num(0.0) }
+        if ops_truthy(vm,n) {
+            let _ = nd_invoke(mut vm,wraps,"delete",[a])
+            let live = nadd_field(mut vm,state,"live")
+            let _ = nd_invoke(mut vm,live,"delete",[record])
+        }
+        return record
+    }
+    if op == 30 {
+        let tags = nadd_field(mut vm,state,"tags")
+        let tag = nd_invoke(mut vm,tags,"get",[a])
+        return nadd_flag(ops_strict_eq(vm,tag,b))
+    }
+    if op == 77 {
+        let obj = val_obj(bi_core_new_object(mut vm,-1i32))
+        vm.stack.push(obj)
+        let externals = nadd_field(mut vm,state,"externals")
+        let _ = nd_invoke(mut vm,externals,"set",[obj,n])
+        if ops_truthy(vm,data) { nadd_track(mut vm,state,obj,data) }
+        return obj
+    }
+    if op == 78 {
+        nadd_track(mut vm,state,a,n)
+    } else if op == 85 {
+        let live = nadd_field(mut vm,state,"live")
+        let _ = nd_invoke(mut vm,live,"add",[n])
+        let f = nadd_field(mut vm,state,"finalize")
+        nadd_later(mut vm,f,n)
+    } else {
+        vm_throw_type(mut vm,"Unknown native addon operation")
+    }
+    SLOT_UNDEF
+}

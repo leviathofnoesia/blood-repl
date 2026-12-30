@@ -1,0 +1,152 @@
+namespace ps
+
+priv fn nevt_emit(mut vm: Vm, target: Slot, args: Vec<Slot>) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    let name = bi_core_arg(args,0u64)
+    let events = nd_get(mut vm,target,"_events")
+    let state = nevt_state(vm)
+    let values: Vec<Slot> = []
+    for i in 1u64..args.len() { values.push(args[i]) }
+    if val_is_str(name) && str_get_utf8(vm.strs,val_as_id(name)) == "error" {
+        let emitter = nd_get(mut vm,state,"emitter")
+        let monitor = nd_get(mut vm,emitter,"errorMonitor")
+        if !val_is_undef(nevt_get(mut vm,events,monitor)) {
+            let params: Vec<Slot> = [monitor]
+            for value in values { params.push(value) }
+            let _ = nd_invoke(mut vm,target,"emit",params)
+            if vm.has_exception { return SLOT_UNDEF }
+        }
+        if val_is_undef(nevt_option(mut vm,events,"error")) {
+            let cause = bi_core_arg(values,0u64)
+            let base = nd_global(mut vm,"Error")
+            if ops_instanceof(mut vm,cause,base) ?? false {
+                vm_throw(mut vm,cause)
+                return SLOT_UNDEF
+            }
+            let detail = if val_is_str(cause) { "'${nd_text(mut vm,cause)}'" } else {
+                let util = nd_load(mut vm,"util")
+                let text = nd_invoke(mut vm,util,"inspect",[cause])
+                nd_text(mut vm,text)
+            }
+            let coded = nd_internal(mut vm,"coded")
+            let code = nd_str(mut vm,"ERR_UNHANDLED_ERROR")
+            let message = nd_str(mut vm,"Unhandled error. ($detail)")
+            let err = nd_call(mut vm,coded,SLOT_UNDEF,[base,code,message])
+            nd_set(mut vm,err,"context",cause)
+            vm_throw(mut vm,err)
+            return SLOT_UNDEF
+        }
+    }
+    let list = nevt_get(mut vm,events,name)
+    if val_is_undef(list) { return SLOT_FALSE }
+    let listeners = nevt_raw(mut vm,list)
+    for handler in listeners {
+        let result = nd_call(mut vm,handler,target,values)
+        if vm.has_exception || vm.has_fatal { return SLOT_UNDEF }
+        if !val_is_obj(result) || ops_is_callable(vm,result) { continue }
+        let key = nd_get(mut vm,state,"capture")
+        let flag = nevt_get(mut vm,target,key)
+        if !ops_truthy(vm,flag) { continue }
+        let then = nd_get(mut vm,result,"then")
+        if !ops_is_callable(vm,then) { continue }
+        let ctx = nd_obj(mut vm)
+        let params = nevt_array(mut vm,args)
+        nd_set(mut vm,ctx,"args",params)
+        nd_set(mut vm,ctx,"target",target)
+        let callback = nevt_bound(mut vm,ctx,1617u64)
+        let _ = nd_call(mut vm,then,result,[SLOT_UNDEF,callback])
+    }
+    SLOT_TRUE
+}
+
+// Rejections reach the next tick, never the current emit call. A rejected
+// error listener must not recursively feed the capture hook.
+priv fn nevt_rejection(mut vm: Vm, op: u64, ctx: Slot, error: Slot) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    if op == 1617 {
+        let tick = nd_internal(mut vm,"nextTick")
+        let run = nevt_bound(mut vm,ctx,1618u64)
+        return nd_call(mut vm,tick,SLOT_UNDEF,[run,error])
+    }
+    let target = nd_get(mut vm,ctx,"target")
+    let state = nevt_state(vm)
+    let emitter = nd_get(mut vm,state,"emitter")
+    let key = nd_get(mut vm,emitter,"captureRejectionSymbol")
+    let fn_slot = nevt_get(mut vm,target,key)
+    if ops_is_callable(vm,fn_slot) {
+        let params: Vec<Slot> = [error]
+        let args = nd_get(mut vm,ctx,"args")
+        for arg in nevt_items(vm,args) { params.push(arg) }
+        return nd_call(mut vm,fn_slot,target,params)
+    }
+    let capture = nd_get(mut vm,state,"capture")
+    let old = nevt_get(mut vm,target,capture)
+    let name = nd_str(mut vm,"error")
+    nevt_set(mut vm,target,capture,SLOT_FALSE)
+    let _ = nd_invoke(mut vm,target,"emit",[name,error])
+    if val_is_obj(target) && val_is_sym(capture) {
+        bi_core_def_sym(mut vm,val_as_id(target),val_as_id(capture),old,PROP_HIDDEN)
+    }
+    SLOT_UNDEF
+}
+
+priv fn nevt_warn(mut vm: Vm, target: Slot, name: Slot, size: Slot, limit: Slot) needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    let util = nd_load(mut vm,"util")
+    let opts = nd_obj(mut vm)
+    nd_set(mut vm,opts,"depth",val_num(-1.0))
+    let inspected = nd_invoke(mut vm,util,"inspect",[target,opts])
+    let text = nd_text(mut vm,inspected)
+    let string = nd_global(mut vm,"String")
+    let key = nd_call(mut vm,string,SLOT_UNDEF,[name])
+    let kind = nd_text(mut vm,key)
+    let count = nd_text(mut vm,size)
+    let max = nd_text(mut vm,limit)
+    let msg = nd_str(mut vm,"Possible EventEmitter memory leak detected. $count $kind listeners added to $text. MaxListeners is $max. Use emitter.setMaxListeners() to increase limit")
+    let base = nd_global(mut vm,"Error")
+    let err = nd_new(mut vm,base,[msg])
+    let title = nd_str(mut vm,"MaxListenersExceededWarning")
+    nd_set(mut vm,err,"name",title)
+    nd_set(mut vm,err,"emitter",target)
+    nd_set(mut vm,err,"type",name)
+    nd_set(mut vm,err,"count",size)
+    let process = nd_load(mut vm,"process")
+    let _ = nd_invoke(mut vm,process,"emitWarning",[err])
+}
+
+priv fn nevt_limits(mut vm: Vm, op: u64, t: Slot, args: Vec<Slot>) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    let state = nevt_state(vm)
+    let max = nd_get(mut vm,state,"max")
+    if op == 1627 { return max }
+    if op == 1603 {
+        let size = nd_get(mut vm,t,"_maxListeners")
+        return if val_is_undef(size) { max } else { size }
+    }
+    let a = bi_core_arg(args,0u64)
+    let targets = nd_get(mut vm,state,"targets")
+    if op == 1624 {
+        if nevt_has(mut vm,a,"getMaxListeners") { return nd_invoke(mut vm,a,"getMaxListeners",[]) }
+        if !nevt_has(mut vm,a,"addEventListener") { return nevt_bad(mut vm,"badType","emitter","an instance of EventEmitter or EventTarget",a) }
+        let current = nd_invoke(mut vm,targets,"get",[a])
+        if !val_is_undef(current) { return current }
+        let signal = nd_global(mut vm,"AbortSignal")
+        if ops_instanceof(mut vm,a,signal) ?? false { return val_num(0.0) }
+        return max
+    }
+    if op == 1626 && val_is_undef(a) { a = max }
+    let key = if op == 1628 { "defaultMaxListeners" } else { "n" }
+    if !val_is_num(a) { return nevt_bad(mut vm,"badType",key,"of type number",a) }
+    if !(val_as_num(a) >= 0.0) { return nevt_bad(mut vm,"badRange",key,"a non-negative number",a) }
+    if op == 1602 {
+        nd_set(mut vm,t,"_maxListeners",a)
+        return t
+    }
+    if op == 1628 || args.len() <= 1 {
+        nd_set(mut vm,state,"max",a)
+        return SLOT_UNDEF
+    }
+    for i in 1u64..args.len() {
+        let target = args[i]
+        if nevt_has(mut vm,target,"on") { let _ = nd_invoke(mut vm,target,"setMaxListeners",[a]) }
+        else if nevt_has(mut vm,target,"addEventListener") { let _ = nd_invoke(mut vm,targets,"set",[target,a]) }
+        else { return nevt_bad(mut vm,"badType","eventTargets","an instance of EventEmitter or EventTarget",target) }
+    }
+    SLOT_UNDEF
+}

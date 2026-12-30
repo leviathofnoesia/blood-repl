@@ -1,0 +1,187 @@
+namespace ps
+
+// Shared state for classic Node streams, Web streams and completion tracking.
+priv fn nstrstate_module(mut vm: Vm, name: str) -> Slot {
+    if name == "internal/stream_operators" { return nd_func(mut vm,"",4300u64,1u8) }
+    let s = nd_obj(mut vm)
+    let m = nd_obj(mut vm)
+    nd_set(mut vm,s,"highBytes",val_num(65536.0))
+    nd_set(mut vm,s,"highObjects",val_num(16.0))
+    let symbol = sym_new(mut vm,.Some("kConstruct"))
+    nd_set(mut vm,s,"construct",symbol)
+    let methods = ["premature","isNode","isReadableNode","isWritableNode","isWebReadable","isWebWritable","isTransformPair","isIterable",
+        "readableEnded","writableFinished","isDestroyed","isReadable","isWritable","isErrored","isDisturbed","getDefault","setDefault","high",
+        "destroy","errorOrDestroy","construct","destroyer","eos","finished","addAbortSignal"]
+    for i in 0u64..methods.len() {
+        let n = if i == 0 { 0u8 } else if i == 17 || i == 19 || i == 22 { 3u8 } else if i == 7 || i >= 16 { 2u8 } else { 1u8 }
+        let f = nd_closure(mut vm,methods[i],4200u64+i,n,s)
+        nd_set(mut vm,m,methods[i],f)
+    }
+    m
+}
+
+priv fn ns_opt(mut vm: Vm, obj: Slot, key: str) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    if val_is_nullish(obj) { SLOT_UNDEF } else { nd_get(mut vm,obj,key) }
+}
+priv fn ns_bool(mut vm: Vm, obj: Slot, key: str) -> bool needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    let value = ns_opt(mut vm,obj,key)
+    ops_truthy(vm,value)
+}
+priv fn ns_method(mut vm: Vm, obj: Slot, key: str) -> bool needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    let value = ns_opt(mut vm,obj,key)
+    ops_is_callable(vm,value)
+}
+priv fn ns_node_state(mut vm: Vm, s: Slot) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    if !val_is_obj(s) || ops_is_callable(vm,s) { return SLOT_FALSE }
+    for field in ["_readableState","_writableState"] {
+        let state = nd_get(mut vm,s,field)
+        if ops_truthy(vm,state) { return state }
+    }
+    val_bool((ns_method(mut vm,s,"write") || ns_method(mut vm,s,"pipe")) && ns_method(mut vm,s,"on"))
+}
+priv fn ns_node(mut vm: Vm, s: Slot) -> bool needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    let state = ns_node_state(mut vm,s)
+    ops_truthy(vm,state)
+}
+priv fn ns_read_node(mut vm: Vm, s: Slot) -> bool needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    if !ns_method(mut vm,s,"pipe") || !ns_method(mut vm,s,"on") { return false }
+    if !ns_bool(mut vm,s,"_writableState") { return true }
+    let r = ns_opt(mut vm,s,"_readableState")
+    ops_truthy(vm,r) && ns_opt(mut vm,r,"readable").raw != SLOT_FALSE.raw
+}
+priv fn ns_write_node(mut vm: Vm, s: Slot) -> bool needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    if !ns_method(mut vm,s,"write") || !ns_method(mut vm,s,"on") { return false }
+    let w = ns_opt(mut vm,s,"_writableState")
+    !ns_bool(mut vm,s,"_readableState") || ns_opt(mut vm,w,"writable").raw != SLOT_FALSE.raw
+}
+priv fn ns_web(mut vm: Vm, s: Slot, read: bool) -> bool needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    if !val_is_obj(s) || ns_node(mut vm,s) { return false }
+    if read { return ns_method(mut vm,s,"pipeThrough") && ns_method(mut vm,s,"getReader") && ns_method(mut vm,s,"cancel") }
+    ns_method(mut vm,s,"getWriter") && ns_method(mut vm,s,"abort")
+}
+priv fn ns_either(mut vm: Vm, s: Slot, key: str) -> bool needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    let r = ns_opt(mut vm,s,"_readableState")
+    let w = ns_opt(mut vm,s,"_writableState")
+    ns_bool(mut vm,r,key) || ns_bool(mut vm,w,key)
+}
+priv fn ns_destroyed(mut vm: Vm, s: Slot) -> bool needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    ns_bool(mut vm,s,"destroyed") || ns_either(mut vm,s,"destroyed")
+}
+priv fn ns_ended(mut vm: Vm, s: Slot, read: bool) -> bool needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    let side = ns_opt(mut vm,s,if read { "_readableState" } else { "_writableState" })
+    ns_bool(mut vm,s,if read { "readableEnded" } else { "writableFinished" }) ||
+        ns_bool(mut vm,side,if read { "endEmitted" } else { "finished" })
+}
+priv fn ns_err(mut vm: Vm, kind: str, code: str, msg: str) -> Slot {
+    let e = vm_make_error(mut vm,kind,msg)
+    let v = nd_str(mut vm,code)
+    nd_set(mut vm,e,"code",v)
+    nd_root(mut vm,e)
+}
+priv fn ns_premature(mut vm: Vm) -> Slot {
+    ns_err(mut vm,"Error","ERR_STREAM_PREMATURE_CLOSE","Premature close")
+}
+priv fn ns_take(mut vm: Vm) -> Slot {
+    let error = vm.exception
+    let e = nd_root(mut vm,error)
+    vm.has_exception = false
+    vm.exception = SLOT_UNDEF
+    e
+}
+priv fn ns_abort(mut vm: Vm, signal: Slot) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    let f = nd_internal(mut vm,"abortError")
+    nd_call(mut vm,f,SLOT_UNDEF,[signal])
+}
+priv fn ns_bad(mut vm: Vm, kind: str, key: str, other: Vec<Slot>) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    let fn_slot = nd_internal(mut vm,kind)
+    let args: Vec<Slot> = [nd_str(mut vm,key)]
+    for v in other { args.push(v) }
+    let e = nd_call(mut vm,fn_slot,SLOT_UNDEF,args)
+    if !vm.has_exception { vm_throw(mut vm,e) }
+    SLOT_UNDEF
+}
+priv fn ns_high(mut vm: Vm, state: Slot, op: u64, a: Slot, b: Slot, c: Slot) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    let objects = ops_truthy(vm,a)
+    if op == 4217 {
+        let key = nd_text(mut vm,b)
+        let duplex = ops_truthy(vm,c)
+        let obj_key = if key.starts_with("readable") { "readableObjectMode" } else { "writableObjectMode" }
+        objects = ns_bool(mut vm,a,"objectMode") || (duplex && ns_bool(mut vm,a,obj_key))
+        let high = nd_get(mut vm,a,"highWaterMark")
+        let use_key = duplex && val_is_nullish(high)
+        let v = if use_key { nd_get(mut vm,a,key) } else { high }
+        if !val_is_nullish(v) {
+            if !val_is_num(v) || !std.f64.is_finite(val_as_num(v)) || val_as_num(v) < 0.0 || val_as_num(v).floor() != val_as_num(v) {
+                let field = if use_key { "options.$key" } else { "options.highWaterMark" }
+                return ns_bad(mut vm,"badValue",field,[v])
+            }
+            return v
+        }
+    }
+    let name = if objects { "highObjects" } else { "highBytes" }
+    if op == 4216 {
+        let need = nd_internal(mut vm,"need")
+        let label = nd_str(mut vm,"value")
+        let _ = nd_invoke(mut vm,need,"int",[b,label,val_num(0.0)])
+        if !vm.has_exception { nd_set(mut vm,state,name,b) }
+        return SLOT_UNDEF
+    }
+    nd_get(mut vm,state,name)
+}
+priv fn ns_inspect(mut vm: Vm, op: u64, s: Slot, which: Slot) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    if op == 4200 { return ns_premature(mut vm) }
+    if op == 4201 { return ns_node_state(mut vm,s) }
+    if op == 4202 { return val_bool(ns_read_node(mut vm,s)) }
+    if op == 4203 { return val_bool(ns_write_node(mut vm,s)) }
+    if op == 4204 || op == 4205 { return val_bool(ns_web(mut vm,s,op == 4204)) }
+    if op == 4206 {
+        if !val_is_obj(s) || ns_node(mut vm,s) { return SLOT_FALSE }
+        let r = nd_get(mut vm,s,"readable")
+        let w = nd_get(mut vm,s,"writable")
+        return val_bool(val_is_obj(r) && val_is_obj(w) && !ops_is_callable(vm,r) && !ops_is_callable(vm,w))
+    }
+    if op == 4207 {
+        if val_is_nullish(s) { return SLOT_FALSE }
+        for sym in [SYM_ASYNC_ITERATOR,SYM_ITERATOR] {
+            if val_is_bool(which) && (which.raw == SLOT_TRUE.raw) != (sym == SYM_ASYNC_ITERATOR) { continue }
+            if ops_get_prop(mut vm,s,sym,true) is .Some(f) && ops_is_callable(vm,f) { return SLOT_TRUE }
+        }
+        return SLOT_FALSE
+    }
+    if op == 4208 || op == 4209 { return val_bool(ns_ended(mut vm,s,op == 4208)) }
+    if op == 4210 { return val_bool(ns_destroyed(mut vm,s)) }
+    if !ops_truthy(vm,s) { return if op <= 4212 { s } else { SLOT_FALSE } }
+    if op != 4212 {
+        let name = if op == 4211 { "readable" } else if op == 4213 { "errored" } else { "disturbed" }
+        let key = nd_str(mut vm,"nodejs.stream.$name")
+        let sym = sym_call(mut vm,1i64,key)
+        let v = ops_get_prop(mut vm,s,val_as_id(sym),true) ?? SLOT_UNDEF
+        if !val_is_nullish(v) { return if op == 4211 { v } else { val_bool(ops_truthy(vm,v)) } }
+    }
+    if op == 4213 {
+        for k in ["readableErrored","writableErrored","_readableState","_writableState"] {
+            let v = nd_get(mut vm,s,k)
+            if k.starts_with("_") { v = ns_opt(mut vm,v,"errored") }
+            if !val_is_nullish(v) { return val_bool(ops_truthy(vm,v)) }
+        }
+        return SLOT_FALSE
+    }
+    if op == 4214 { return val_bool(ns_bool(mut vm,s,"readableDidRead") || ns_bool(mut vm,s,"readableAborted")) }
+    let active = nd_get(mut vm,s,if op == 4211 { "readable" } else { "writable" })
+    if !val_is_bool(active) { return SLOT_NULL }
+    if active.raw == SLOT_FALSE.raw || ns_destroyed(mut vm,s) { return SLOT_FALSE }
+    if op == 4211 { return val_bool(ns_read_node(mut vm,s) && !ns_ended(mut vm,s,true)) }
+    val_bool(ns_write_node(mut vm,s) && !ns_bool(mut vm,s,"writableEnded"))
+}
+
+priv fn nstrstate_call(mut vm: Vm, op: u64, receiver: Slot, args: Vec<Slot>, _ctor: bool) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    let a = bi_core_arg(args,0u64)
+    let b = bi_core_arg(args,1u64)
+    let c = bi_core_arg(args,2u64)
+    let state = nd_env(vm)
+    if op < 4215 { return ns_inspect(mut vm,op,a,b) }
+    if op < 4218 { return ns_high(mut vm,state,op,a,b,c) }
+    if op >= 4300 { return ns_operator(mut vm,op,receiver,args,state) }
+    if (op >= 4222 && op <= 4224) || op >= 4250 { return ns_watch(mut vm,op,state,a,b,c) }
+    ns_life(mut vm,op,state,receiver,a,b,c)
+}

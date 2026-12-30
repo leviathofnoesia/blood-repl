@@ -1,0 +1,167 @@
+namespace ps
+
+// Inspector protocol helpers.  The public Network and DOMStorage objects share
+// one local backend with every Session created by inspector or inspector/promises.
+priv fn nip_state(mut vm: Vm) -> Slot {
+    if vm.modules_loaded.lookup_str("!inspector") is .Some(state) { return state }
+    let state = nd_obj(mut vm)
+    nd_hide(mut vm,state,"sessions",val_obj(bi_core_new_array(mut vm)))
+    nd_hide(mut vm,state,"resources",nd_obj(mut vm))
+    nd_hide(mut vm,state,"bodies",nd_obj(mut vm))
+    nd_hide(mut vm,state,"storages",nd_obj(mut vm))
+    vm.modules_loaded.insert("!inspector",state)
+    vm.module_roots.push(state)
+    state
+}
+
+priv fn nip_session_init(mut vm: Vm, session: Slot) needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    let domains = nd_obj(mut vm)
+    nd_hide(mut vm,domains,"Network",SLOT_FALSE)
+    nd_hide(mut vm,domains,"DOMStorage",SLOT_FALSE)
+    nd_hide(mut vm,session,"_inspectorDomains",domains)
+    let state = nip_state(mut vm)
+    let sessions = nd_get(mut vm,state,"sessions")
+    if val_is_obj(sessions) { bi_core_array_push(mut vm,val_as_id(sessions),session) }
+}
+
+priv fn nip_enabled(mut vm: Vm, session: Slot, domain: str) -> bool needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    let domains = nd_get(mut vm,session,"_inspectorDomains")
+    ops_truthy(vm,nd_get(mut vm,domains,domain))
+}
+
+priv fn nip_notification(mut vm: Vm, method: str, params: Slot) -> Slot {
+    let message = nd_obj(mut vm)
+    nd_set(mut vm,message,"method",nd_str(mut vm,method))
+    if !val_is_undef(params) { nd_set(mut vm,message,"params",params) }
+    message
+}
+
+priv fn nip_broadcast(mut vm: Vm, method: str, params: Slot) -> Slot
+    needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    if !val_is_obj(params) { vm_throw_type(mut vm,"Inspector notification params must be an object"); return SLOT_UNDEF }
+    let domain = if method.starts_with("Network.") { "Network" } else { "DOMStorage" }
+    let state = nip_state(mut vm)
+    let sessions = nd_get(mut vm,state,"sessions")
+    if !val_is_obj(sessions) { return SLOT_UNDEF }
+    let message = nip_notification(mut vm,method,params)
+    let count = bi_core_array_len(vm,val_as_id(sessions))
+    for i in 0u64..count {
+        let session = bi_core_array_get(vm,val_as_id(sessions),i)
+        if nd_get(mut vm,session,"_connected").raw != SLOT_TRUE.raw || !nip_enabled(mut vm,session,domain) { continue }
+        let _direct = nd_invoke(mut vm,session,"emit",[nd_str(mut vm,method),message])
+        let _all = nd_invoke(mut vm,session,"emit",[nd_str(mut vm,"inspectorNotification"),message])
+    }
+    SLOT_UNDEF
+}
+
+priv fn nip_resource_put(mut vm: Vm, url: Slot, data: Slot) -> Slot
+    needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    if !val_is_str(url) { vm_throw_type(mut vm,"The url argument must be a string"); return SLOT_UNDEF }
+    if !val_is_str(data) { vm_throw_type(mut vm,"The data argument must be a string"); return SLOT_UNDEF }
+    let resources = nd_get(mut vm,nip_state(mut vm),"resources")
+    nd_set(mut vm,resources,nd_text(mut vm,url),data)
+    SLOT_UNDEF
+}
+
+priv fn nip_body(mut vm: Vm, params: Slot) needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    if !val_is_obj(params) { return }
+    let request = nd_get(mut vm,params,"requestId")
+    let data = nd_get(mut vm,params,"data")
+    if val_is_str(request) && !val_is_undef(data) { nd_set(mut vm,nd_get(mut vm,nip_state(mut vm),"bodies"),nd_text(mut vm,request),data) }
+}
+
+priv fn nip_storage(mut vm: Vm, params: Slot) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    if !val_is_obj(params) { return SLOT_UNDEF }
+    let id = nd_get(mut vm,params,"storageId")
+    if !val_is_obj(id) { return SLOT_UNDEF }
+    let name = nd_text(mut vm,nd_invoke(mut vm,nd_global(mut vm,"JSON"),"stringify",[id]))
+    let stores = nd_get(mut vm,nip_state(mut vm),"storages")
+    let map = nd_get(mut vm,stores,name)
+    if !val_is_obj(map) {
+        map = nd_new(mut vm,nd_global(mut vm,"Map"),[])
+        nd_set(mut vm,stores,name,map)
+    }
+    map
+}
+
+priv fn ninspect_protocol_call(mut vm: Vm, op: u64, receiver: Slot, args: Vec<Slot>) -> Slot
+    needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    let first = bi_core_arg(args,0)
+    if op >= 9810u64 && op <= 9818u64 {
+        let names = ["Network.requestWillBeSent","Network.responseReceived","Network.loadingFinished",
+            "Network.loadingFailed","Network.dataSent","Network.dataReceived","Network.webSocketCreated",
+            "Network.webSocketClosed","Network.webSocketHandshakeResponseReceived"]
+        if op == 9815u64 { nip_body(mut vm,first) }
+        return nip_broadcast(mut vm,names[op-9810u64],first)
+    }
+    if op == 9820u64 { return nip_resource_put(mut vm,first,bi_core_arg(args,1)) }
+    if op >= 9830u64 && op <= 9834u64 {
+        let names = ["DOMStorage.domStorageItemAdded","DOMStorage.domStorageItemRemoved",
+            "DOMStorage.domStorageItemUpdated","DOMStorage.domStorageItemsCleared","DOMStorage.registerStorage"]
+        let map = nip_storage(mut vm,first)
+        if val_is_obj(map) {
+            if op == 9833 { let _ = nd_invoke(mut vm,map,"clear",[]) }
+            else if op == 9831 { let _ = nd_invoke(mut vm,map,"delete",[nd_get(mut vm,first,"key")]) }
+            else if op == 9830 || op == 9832 { let _ = nd_invoke(mut vm,map,"set",[nd_get(mut vm,first,"key"),nd_get(mut vm,first,"newValue")]) }
+        }
+        return nip_broadcast(mut vm,names[op-9830u64],first)
+    }
+    vm_throw_type(mut vm,"Unknown inspector operation")
+    SLOT_UNDEF
+}
+
+priv fn nip_install(mut vm: Vm, api: Slot) {
+    let network = nd_obj(mut vm)
+    for item in [("requestWillBeSent",9810u64),("responseReceived",9811u64),("loadingFinished",9812u64),
+        ("loadingFailed",9813u64),("dataSent",9814u64),("dataReceived",9815u64),("webSocketCreated",9816u64),
+        ("webSocketClosed",9817u64),("webSocketHandshakeResponseReceived",9818u64)] {
+        nd_method(mut vm,network,item.0,item.1,1u8)
+    }
+    let resources = nd_obj(mut vm)
+    nd_method(mut vm,resources,"put",9820u64,2u8)
+    let storage = nd_obj(mut vm)
+    for item in [("domStorageItemAdded",9830u64),("domStorageItemRemoved",9831u64),
+        ("domStorageItemUpdated",9832u64),("domStorageItemsCleared",9833u64),("registerStorage",9834u64)] {
+        nd_method(mut vm,storage,item.0,item.1,1u8)
+    }
+    nd_set(mut vm,api,"Network",network)
+    nd_set(mut vm,api,"NetworkResources",resources)
+    nd_set(mut vm,api,"DOMStorage",storage)
+    let _ = nip_state(mut vm)
+}
+
+priv fn nip_command(mut vm: Vm, session: Slot, name: str, params: Slot) -> Slot
+    needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    let domains = nd_get(mut vm,session,"_inspectorDomains")
+    if name == "Network.enable" { nd_hide(mut vm,domains,"Network",SLOT_TRUE); return nd_obj(mut vm) }
+    if name == "Network.disable" { nd_hide(mut vm,domains,"Network",SLOT_FALSE); return nd_obj(mut vm) }
+    if name == "DOMStorage.enable" { nd_hide(mut vm,domains,"DOMStorage",SLOT_TRUE); return nd_obj(mut vm) }
+    if name == "DOMStorage.disable" { nd_hide(mut vm,domains,"DOMStorage",SLOT_FALSE); return nd_obj(mut vm) }
+    if name == "Network.getResponseBody" {
+        let id = if val_is_obj(params) { nd_get(mut vm,params,"requestId") } else { SLOT_UNDEF }
+        let body = if val_is_str(id) { nd_get(mut vm,nd_get(mut vm,nip_state(mut vm),"bodies"),nd_text(mut vm,id)) } else { SLOT_UNDEF }
+        if val_is_undef(body) { return nl_error(mut vm,"ERR_INSPECTOR_COMMAND","Request not found") }
+        let out = nd_obj(mut vm)
+        nd_set(mut vm,out,"body",body)
+        nd_set(mut vm,out,"base64Encoded",SLOT_FALSE)
+        return out
+    }
+    if name == "Network.loadNetworkResource" {
+        let url = if val_is_obj(params) { nd_get(mut vm,params,"url") } else { SLOT_UNDEF }
+        let data = if val_is_str(url) { nd_get(mut vm,nd_get(mut vm,nip_state(mut vm),"resources"),nd_text(mut vm,url)) } else { SLOT_UNDEF }
+        let out = nd_obj(mut vm)
+        let resource = nd_obj(mut vm)
+        nd_set(mut vm,resource,"success",val_bool(!val_is_undef(data)))
+        if !val_is_undef(data) { nd_set(mut vm,resource,"stream",data) }
+        nd_set(mut vm,out,"resource",resource)
+        return out
+    }
+    if name == "DOMStorage.getDOMStorageItems" {
+        let out = nd_obj(mut vm)
+        let map = nip_storage(mut vm,params)
+        if !val_is_obj(map) { return nl_error(mut vm,"ERR_INSPECTOR_COMMAND","Expected storageId") }
+        nd_set(mut vm,out,"entries",nd_invoke(mut vm,nd_global(mut vm,"Array"),"from",[map]))
+        return out
+    }
+    nl_error(mut vm,"ERR_INSPECTOR_COMMAND","Unsupported inspector method")
+}

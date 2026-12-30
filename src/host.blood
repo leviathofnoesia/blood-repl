@@ -1,0 +1,59 @@
+namespace blood_repl
+
+// Requests that the session's built-in modules send, shared by the main session and its workers.
+
+// A layer that reaches `@indirect` calls may only be provided at the entry, so the calls sit behind
+// a plain service that the session and its workers can hold.
+priv service blood_repl.Library {
+    fn clear_sqlite()
+    fn library(name: str, args: Vec<ps.Value>, grants: Grants) -> Option<ps.Return>
+}
+priv layer SystemLibrary(): Library needs { std.Unsafe, Win, Own, SqliteStore } {
+    fn clear_sqlite() { SqliteStore.reset() }
+    fn library(name: str, args: Vec<ps.Value>, grants: Grants) -> Option<ps.Return> { library_call(name,args,grants) }
+}
+
+/// Answers a library request, or nothing when the name belongs to another group.
+priv fn library_call(name: str, args: Vec<ps.Value>, grants: Grants) -> Option<ps.Return> needs { std.Unsafe, Win, Own, SqliteStore } {
+    if name == "sqlite" { return .Some(sqlite_host(args,grants)) }
+    if name == "fs.retry" {
+        if !grants.write { return .Some(fault("Changing files requires --allow-write")) }
+        let ms = number_arg(args,0)
+        if ms > 0.0 { Win.sleep(if ms > 1000.0 { 1000u32 } else { ms.to_u32() }) }
+        return .Some(number_return(0.0))
+    }
+    if name == "compression" { return .Some(compression(args)) }
+    if name == "fs" { return .Some(host_fs(args,grants)) }
+    if name == "errno" { return .Some(status_fault(number_arg(args,0).to_i32())) }
+    if name.starts_with("loop.") { return .Some(host_loop(name,args,grants)) }
+    if name == "esm" { return .Some(lower_module(args)) }
+    if name == "errors" { return .Some(error_list()) }
+    if name.starts_with("os.") { return .Some(host_os(name,args,grants)) }
+    .None
+}
+
+/// Turns module syntax into CommonJS. Returns the code, or the error text in a list.
+priv fn lower_module(args: Vec<ps.Value>) -> ps.Return {
+    let out = ps.ps_lower_esm_to_cjs(arg_text(args,0),number_arg(args,1) != 0.0,8388608u64)
+    if !out.ok { let items: Vec<ps.Value> = [string_value(out.error)]
+    return array_return(move items) }
+    let items: Vec<ps.Value> = [string_value(out.code),.Bool { value: out.is_esm }]
+    array_return(move items)
+}
+/// Number, name and text of every libuv error.
+priv fn error_list() -> ps.Return {
+    let items: Vec<ps.Value> = []
+    for line in uv_errors().split("\n") {
+        let parts: Vec<str> = []
+        for part in line.split("|") { parts.push(part.clone()) }
+        if parts.len() < 3 { continue }
+        let code = std.num.parse_i64(parts[1u64]) catch {
+            std.Malformed { .. } => return fault("Malformed libuv error code"),
+            std.Overflow { .. } => return fault("Invalid libuv error code")
+        }
+        items.push(num(code.to_f64()))
+        items.push(string_value(parts[0u64]))
+        items.push(string_value(parts[2u64]))
+    }
+    array_return(move items)
+}

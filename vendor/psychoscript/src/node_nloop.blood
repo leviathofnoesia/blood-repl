@@ -1,0 +1,169 @@
+namespace ps
+
+// The idle callback roots the loop, including its owner and request tables, for this VM.
+priv fn nloop_module(mut vm: Vm, _name: str) -> Slot
+    needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    let api = nd_obj(mut vm)
+    for m in [("run",2000u64,0u8),("resources",2001u64,0u8),("open",2002u64,3u8),
+              ("adopt",2003u64,3u8),("call",2004u64,2u8),("request",2005u64,4u8),
+              ("close",2006u64,1u8),("wake",2007u64,1u8),("block",2008u64,3u8),("tag",2009u64,0u8)] {
+        nd_method(mut vm,api,m.0,m.1,m.2)
+    }
+    let state = nd_func(mut vm,"pump",2010u64,0u8)
+    vm.hooks[2u64] = state
+    nd_hide(mut vm,state,"api",api)
+    for key in ["owners","waits"] {
+        let map = bi_col_map_construct(mut vm,[],true)
+        nd_hide(mut vm,state,key,map)
+    }
+    let ready = val_obj(bi_arr_new(mut vm))
+    nd_hide(mut vm,state,"ready",ready)
+    nd_hide(mut vm,state,"last",val_num(0.0))
+    nd_hide(mut vm,state,"timer",SLOT_UNDEF)
+    nd_hide(mut vm,state,"soon",SLOT_FALSE)
+    nd_hide(mut vm,state,"pumping",SLOT_FALSE)
+    api
+}
+
+priv fn nloop_table(mut vm: Vm, key: str) -> u32
+    needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    let state = vm.hooks[2u64]
+    let table = nd_get(mut vm,state,key)
+    bi_col_map_payload(table,vm) ?? 0xffffffffu32
+}
+
+priv fn nloop_capture(mut vm: Vm, table: u32, id: Slot, handler: Slot, kind: Slot) {
+    let record = nd_obj(mut vm)
+    let context = vm.async_ctx
+    nd_set(mut vm,record,"handler",handler)
+    nd_set(mut vm,record,"ctx",context)
+    nd_set(mut vm,record,"kind",kind)
+    bi_col_omap_set_fast(mut vm,table,id,record)
+}
+
+// Expose identifiers and operation kinds without handing internal callbacks to guest code.
+priv fn nloop_snapshot(mut vm: Vm, key: str) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    let items: Vec<Slot> = []
+    let at = nloop_table(mut vm,key).to_u64()
+    if at >= vm.heap.maps.len() { return SLOT_UNDEF }
+    for i in 0u64..vm.heap.maps[at].entries.len() {
+        if !vm.heap.maps[at].entries[i].alive { continue }
+        let id = vm.heap.maps[at].entries[i].key
+        let record = vm.heap.maps[at].entries[i].val
+        let kind = nd_get(mut vm,record,"kind")
+        let item = nd_obj(mut vm)
+        nd_set(mut vm,item,"id",id)
+        nd_set(mut vm,item,"kind",kind)
+        items.push(item)
+    }
+    bi_arr_static_of(mut vm,items)
+}
+
+priv fn nloop_resources(mut vm: Vm) -> Slot
+    needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    let kinds: Vec<Slot> = []
+    for key in ["owners","waits"] {
+        let at = nloop_table(mut vm,key).to_u64()
+        if at >= vm.heap.maps.len() { return SLOT_UNDEF }
+        for i in 0u64..vm.heap.maps[at].entries.len() {
+            if !vm.heap.maps[at].entries[i].alive { continue }
+            let record = vm.heap.maps[at].entries[i].val
+            kinds.push(nd_get(mut vm,record,"kind"))
+        }
+    }
+    bi_arr_static_of(mut vm,kinds)
+}
+
+priv fn nloop_wake(mut vm: Vm, delay: f64)
+    needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    let state = vm.hooks[2u64]
+    let timer = nd_get(mut vm,state,"timer")
+    if !val_is_undef(timer) {
+        if delay > 0.0 || val_as_bool(nd_get(mut vm,state,"soon")) { return }
+        let _ = timer_api(mut vm,19u64,[timer])
+    }
+    let id = timer_api(mut vm,17u64,[state,val_num(delay)])
+    nd_hide(mut vm,state,"timer",id)
+    nd_hide(mut vm,state,"soon",val_bool(delay == 0.0))
+}
+
+priv fn nloop_request(mut vm: Vm, op: Slot, id: Slot, list: Slot, done: Slot) -> Slot
+    needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    let state = vm.hooks[2u64]
+    let tag = val_num(val_as_num(nd_get(mut vm,state,"last")) + 1.0)
+    nd_hide(mut vm,state,"last",tag)
+    let argv: Vec<Slot> = []
+    if !val_is_undef(id) { argv.push(id) }
+    argv.push(tag)
+    let n = bi_arr_len(mut vm,list)
+    for i in 0u64..n {
+        let value = bi_arr_get(mut vm,list,i)
+        if vm.has_exception || vm.has_fatal { return SLOT_UNDEF }
+        vm.stack.push(value)
+        argv.push(value)
+    }
+    let name = nd_text(mut vm,op)
+    if vm.has_exception || vm.has_fatal { return SLOT_UNDEF }
+    let waits = nloop_table(mut vm,"waits")
+    nloop_capture(mut vm,waits,tag,done,op)
+    let result = nd_host(mut vm,"loop.$name",argv)
+    // A failed request never gets a completion. Drop its callback immediately.
+    if vm.has_exception || vm.has_fatal || val_is_obj(result) {
+        let _ = bi_col_omap_delete_fast(mut vm,waits,tag)
+        return result
+    }
+    nloop_wake(mut vm,0.0)
+    SLOT_UNDEF
+}
+
+priv fn nloop_call(mut vm: Vm, op: u64, _receiver: Slot, args: Vec<Slot>, _ctor: bool) -> Slot
+    needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    let a = bi_core_arg(args,0u64)
+    let b = bi_core_arg(args,1u64)
+    let c = bi_core_arg(args,2u64)
+    let state = vm.hooks[2u64]
+    if op == 2000 { return nd_host(mut vm,"loop.run",[]) }
+    if op == 2001 { return nloop_resources(mut vm) }
+    if op == 2002 {
+        let value = if val_is_nullish(b) { val_num(0.0) } else { b }
+        let id = nd_host(mut vm,"loop.new",[a,value])
+        if vm.has_exception || vm.has_fatal || !val_is_num(id) { return id }
+        let kind = match val_as_num(a).to_u32() {
+            1 => "TCPSocketWrap", 3 => "UDPWrap", 4 => "FSEventWrap",
+            5 => "ProcessWrap", 7 => "SignalWrap", _ => "PipeWrap"
+        }
+        let owners = nloop_table(mut vm,"owners")
+        let label = nd_str(mut vm,kind)
+        nloop_capture(mut vm,owners,id,c,label)
+        return id
+    }
+    if op == 2003 {
+        let owners = nloop_table(mut vm,"owners")
+        let kind = c
+        if val_is_nullish(kind) {
+            if bi_col_omap_get_fast(vm,owners,a) is .Some(old) { kind = nd_get(mut vm,old,"kind") }
+            if val_is_nullish(kind) { kind = nd_str(mut vm,"PipeWrap") }
+        }
+        nloop_capture(mut vm,owners,a,b,kind)
+    }
+    if op == 2004 {
+        let name = nd_text(mut vm,a)
+        let argv: Vec<Slot> = []
+        for i in 1u64..args.len() { argv.push(args[i]) }
+        let result = nd_host(mut vm,"loop.$name",argv)
+        if !vm.has_exception && !vm.has_fatal { nloop_wake(mut vm,0.0) }
+        return result
+    }
+    if op == 2005 { return nloop_request(mut vm,a,b,c,bi_core_arg(args,3u64)) }
+    if op == 2006 { let _ = nd_host(mut vm,"loop.close",[a]) }
+    if op == 2008 { return nloop_block(mut vm,a,b,c) }
+    if op == 2009 { return nd_get(mut vm,state,"last") }
+    if op == 2010 {
+        nloop_pump(mut vm)
+        return SLOT_UNDEF
+    }
+    if !vm.has_exception && !vm.has_fatal {
+        nloop_wake(mut vm,if op == 2007 && val_is_num(a) { val_as_num(a) } else { 0.0 })
+    }
+    SLOT_UNDEF
+}

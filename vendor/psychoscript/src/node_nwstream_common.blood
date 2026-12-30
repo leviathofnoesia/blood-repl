@@ -1,0 +1,202 @@
+namespace ps
+
+priv fn nweb_opt(mut vm: Vm, obj: Slot, key: str) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    if val_is_nullish(obj) { return SLOT_UNDEF }
+    nd_get(mut vm,obj,key)
+}
+
+priv fn nweb_bool(mut vm: Vm, obj: Slot, key: str) -> bool needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    let v = nweb_opt(mut vm,obj,key)
+    ops_truthy(vm,v)
+}
+
+priv fn nweb_text(mut vm: Vm, obj: Slot, key: str) -> str needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    let v = nd_get(mut vm,obj,key)
+    nd_text(mut vm,v)
+}
+
+priv fn nweb_num(mut vm: Vm, obj: Slot, key: str) -> f64 needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    let v = nd_get(mut vm,obj,key)
+    if val_is_num(v) { return val_as_num(v) }
+    0.0
+}
+
+priv fn nweb_add(mut vm: Vm, obj: Slot, key: str, delta: f64) needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    let n = nweb_num(mut vm,obj,key)
+    nd_set(mut vm,obj,key,val_num(n+delta))
+}
+
+priv fn nweb_label(mut vm: Vm, obj: Slot, key: str, value: str) {
+    let v = nd_str(mut vm,value)
+    nd_set(mut vm,obj,key,v)
+}
+
+priv fn nweb_obj(mut vm: Vm, key: str, v: Slot) -> Slot {
+    let obj = nd_obj(mut vm)
+    nd_set(mut vm,obj,key,v)
+    obj
+}
+
+priv fn nweb_array(mut vm: Vm, values: Vec<Slot>) -> Slot {
+    let a = vm_args_array(mut vm,values,0u64)
+    nd_root(mut vm,a)
+}
+
+priv fn nweb_empty(mut vm: Vm, obj: Slot, key: str) {
+    let a = nweb_array(mut vm,[])
+    nd_set(mut vm,obj,key,a)
+}
+
+priv fn nweb_len(vm: Vm, a: Slot) -> u64 {
+    if !val_is_obj(a) { return 0u64 }
+    bi_core_array_len(vm,val_as_id(a))
+}
+
+priv fn nweb_push(mut vm: Vm, a: Slot, v: Slot) needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    let _ = nd_invoke(mut vm,a,"push",[v])
+}
+
+priv fn nweb_shift(mut vm: Vm, a: Slot) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    nd_invoke(mut vm,a,"shift",[])
+}
+
+priv fn nweb_new(mut vm: Vm, name: str, args: Vec<Slot>) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    let cls = nd_global(mut vm,name)
+    nd_new(mut vm,cls,args)
+}
+
+priv fn nweb_is(mut vm: Vm, v: Slot, i: u64) -> bool needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    if !val_is_obj(v) { return false }
+    let cls = nweb_ctor(mut vm,i)
+    ops_instanceof(mut vm,v,cls) ?? false
+}
+
+priv fn nweb_coded(mut vm: Vm, code: str, msg: str) -> Slot {
+    let e = vm_make_error(mut vm,"TypeError",msg)
+    vm.stack.push(e)
+    nweb_label(mut vm,e,"code",code)
+    e
+}
+
+priv fn nweb_throw(mut vm: Vm, e: Slot) -> Slot {
+    if !vm.has_exception { vm_throw(mut vm,e) }
+    SLOT_UNDEF
+}
+
+priv fn nweb_illegal(mut vm: Vm) -> Slot {
+    let e = nweb_coded(mut vm,"ERR_ILLEGAL_CONSTRUCTOR","Illegal constructor")
+    nweb_throw(mut vm,e)
+}
+
+priv fn nweb_invalid(mut vm: Vm, msg: str) -> Slot {
+    nweb_coded(mut vm,"ERR_INVALID_STATE","Invalid state: $msg")
+}
+
+priv fn nweb_wrong(mut vm: Vm, msg: str) -> Slot {
+    let e = nweb_invalid(mut vm,msg)
+    nweb_throw(mut vm,e)
+}
+
+priv fn nweb_badtype(mut vm: Vm, key: str, what: str, v: Slot) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    let f = nd_internal(mut vm,"badType")
+    let k = nd_str(mut vm,key)
+    let t = nd_str(mut vm,what)
+    let e = nd_call(mut vm,f,SLOT_UNDEF,[k,t,v])
+    nweb_throw(mut vm,e)
+}
+
+priv fn nweb_badvalue(mut vm: Vm, key: str, v: Slot) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    let f = nd_internal(mut vm,"badValue")
+    let k = nd_str(mut vm,key)
+    let e = nd_call(mut vm,f,SLOT_UNDEF,[k,v])
+    nweb_throw(mut vm,e)
+}
+
+priv fn nweb_catch(mut vm: Vm) -> Slot {
+    let e = vm.exception
+    vm.has_exception = false
+    vm.exception = SLOT_UNDEF
+    nd_root(mut vm,e)
+}
+
+priv fn nweb_gate(mut vm: Vm) -> Slot {
+    let id = prom_new(mut vm)
+    if id == PROM_BAD { return SLOT_UNDEF }
+    let p = prom_payload(vm,id)
+    vm.heap.promises[p].handled = true
+    nd_root(mut vm,val_obj(id))
+}
+
+priv fn nweb_done(mut vm: Vm, gate: Slot, value: Slot, failed: bool) needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    if !prom_is_promise(vm,gate) { return }
+    if failed { prom_reject(mut vm,val_as_id(gate),value) }
+    else { prom_resolve(mut vm,val_as_id(gate),value) }
+}
+
+priv fn nweb_settle(mut vm: Vm, obj: Slot, key: str, value: Slot, failed: bool) needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    let p = nweb_opt(mut vm,obj,key)
+    nweb_done(mut vm,p,value,failed)
+}
+
+priv fn nweb_reset(mut vm: Vm, obj: Slot, key: str) -> Slot {
+    let p = nweb_gate(mut vm)
+    nd_hide(mut vm,obj,key,p)
+    p
+}
+
+priv fn nweb_async(mut vm: Vm, result: Slot) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    if vm.has_exception {
+        let e = nweb_catch(mut vm)
+        let p = nweb_gate(mut vm)
+        nweb_done(mut vm,p,e,true)
+        return p
+    }
+    if prom_is_promise(vm,result) { return result }
+    let p = nweb_gate(mut vm)
+    nweb_done(mut vm,p,result,false)
+    p
+}
+
+priv fn nweb_fail(mut vm: Vm, e: Slot) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    let p = nweb_gate(mut vm)
+    nweb_done(mut vm,p,e,true)
+    p
+}
+
+priv fn nweb_blocked(mut vm: Vm, msg: str) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    let e = nweb_invalid(mut vm,msg)
+    nweb_fail(mut vm,e)
+}
+
+priv fn nweb_attempt(mut vm: Vm, target: Slot, method: str, args: Vec<Slot>) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    let f = nweb_opt(mut vm,target,method)
+    let out = if val_is_nullish(f) { SLOT_UNDEF } else { nd_call(mut vm,f,target,args) }
+    nweb_async(mut vm,out)
+}
+
+priv fn nweb_then(mut vm: Vm, p: Slot, env: Slot, ok: u64, err: u64) -> Slot {
+    if !prom_is_promise(vm,p) { return SLOT_UNDEF }
+    let yes = if ok == 0 { SLOT_UNDEF } else { nd_closure(mut vm,"",ok,1u8,env) }
+    let no = if err == 0 { SLOT_UNDEF } else { nd_closure(mut vm,"",err,1u8,env) }
+    let id = prom_then(mut vm,val_as_id(p),yes,no)
+    if id == PROM_BAD { return SLOT_UNDEF }
+    nd_root(mut vm,val_obj(id))
+}
+
+priv fn nweb_room(mut vm: Vm, s: Slot) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    let state = nweb_text(mut vm,s,"state")
+    if state == "errored" || state == "erroring" { return SLOT_NULL }
+    if state == "closed" { return val_num(0.0) }
+    let h = nweb_num(mut vm,s,"high")
+    let n = nweb_num(mut vm,s,"size")
+    val_num(h-n)
+}
+
+priv fn nweb_measure(mut vm: Vm, s: Slot, value: Slot) -> f64 needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    let strategy = nd_get(mut vm,s,"measure")
+    if val_is_undef(strategy) { return 1.0 }
+    let n = nd_invoke(mut vm,strategy,"size",[value])
+    let v = ops_to_number(mut vm,n) ?? 0.0
+    if !std.f64.is_finite(v) || v < 0.0 { let _ = nweb_badvalue(mut vm,"size",val_num(v)) }
+    v
+}

@@ -1,0 +1,475 @@
+namespace ps
+
+// The callback and promise surfaces share one session's result order.
+priv fn ndns_module(mut vm: Vm, name: str) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    if name == "internal/socket" { return ndns_socket(mut vm) }
+    let state = nd_obj(mut vm)
+    let order = nd_str(mut vm,"verbatim")
+    nd_set(mut vm,state,"order",order)
+    nd_set(mut vm,state,"servers",ndns_array(mut vm,[]))
+    nd_set(mut vm,state,"local4",nd_str(mut vm,"0.0.0.0"))
+    nd_set(mut vm,state,"local6",nd_str(mut vm,"::0"))
+    nd_set(mut vm,state,"generation",val_num(0.0))
+    nd_set(mut vm,state,"cancelled",SLOT_FALSE)
+    let api = nd_obj(mut vm)
+    let promises = nd_obj(mut vm)
+    let key = nd_str(mut vm,"nodejs.util.promisify.custom")
+    let custom = sym_call(mut vm,1i64,key)
+    let names = ["lookup","lookupService","resolve","resolve4","resolve6","reverse","getDefaultResultOrder","setDefaultResultOrder"]
+    let arities = [3u8,3u8,3u8,3u8,3u8,2u8,0u8,1u8]
+    for i in 0u64..names.len() {
+        let callback = nd_closure(mut vm,names[i],1700u64+i,arities[i],state)
+        let promise = callback
+        if i < 6 {
+            promise = nd_closure(mut vm,names[i],1710u64+i,0u8,state)
+            obj_define_prop(mut vm.heap,val_as_id(callback),val_as_id(custom),true,promise,PROP_DEFAULT)
+        }
+        nd_set(mut vm,api,names[i],callback)
+        nd_set(mut vm,promises,names[i],promise)
+    }
+
+    // The system resolver gives us address and reverse records. Other record methods
+    // use the same asynchronous callback path and report an explicit platform error.
+    for item in [("resolveAny",7200u64,2u8,8u64),("resolveCaa",7201u64,2u8,9u64),
+                 ("resolveCname",7202u64,2u8,10u64),("resolveMx",7203u64,2u8,11u64),
+                 ("resolveNaptr",7204u64,2u8,12u64),("resolveNs",7205u64,2u8,13u64),
+                 ("resolvePtr",7206u64,2u8,14u64),("resolveSoa",7207u64,2u8,15u64),
+                 ("resolveSrv",7208u64,2u8,16u64),("resolveTlsa",7209u64,2u8,17u64),
+                 ("resolveTxt",7210u64,2u8,18u64),("getServers",7211u64,0u8,100u64),
+                 ("setServers",7212u64,1u8,101u64)] {
+        let callback = nd_closure(mut vm,item.0,item.1,item.2,state)
+        let promise = nd_closure(mut vm,item.0,item.1 + 40u64,0u8,state)
+        nd_set(mut vm,api,item.0,callback)
+        nd_set(mut vm,promises,item.0,promise)
+        if item.3 < 100u64 {
+            obj_define_prop(mut vm.heap,val_as_id(callback),val_as_id(custom),true,promise,PROP_DEFAULT)
+        }
+    }
+
+    let resolver = nd_ctor(mut vm,"Resolver",7290u64,0u8)
+    let resolver_proto = nd_obj(mut vm)
+    nd_hide(mut vm,resolver,"prototype",resolver_proto)
+    nd_hide(mut vm,resolver_proto,"constructor",resolver)
+    nd_set(mut vm,state,"resolverProto",resolver_proto)
+    for item in [("resolve",7300u64,3u8),("resolve4",7301u64,3u8),("resolve6",7302u64,3u8),
+                 ("reverse",7303u64,2u8),("resolveAny",7304u64,2u8),("resolveCaa",7305u64,2u8),
+                 ("resolveCname",7306u64,2u8),("resolveMx",7307u64,2u8),("resolveNaptr",7308u64,2u8),
+                 ("resolveNs",7309u64,2u8),("resolvePtr",7310u64,2u8),("resolveSoa",7311u64,2u8),
+                 ("resolveSrv",7312u64,2u8),("resolveTlsa",7313u64,2u8),("resolveTxt",7314u64,2u8),
+                 ("getServers",7315u64,0u8),("setServers",7316u64,1u8),("cancel",7317u64,0u8),
+                 ("setLocalAddress",7318u64,2u8)] { nd_method(mut vm,resolver_proto,item.0,item.1,item.2) }
+    nd_set(mut vm,api,"Resolver",resolver)
+
+    let promise_resolver = nd_ctor(mut vm,"Resolver",7291u64,0u8)
+    let promise_resolver_proto = nd_obj(mut vm)
+    nd_hide(mut vm,promise_resolver,"prototype",promise_resolver_proto)
+    nd_hide(mut vm,promise_resolver_proto,"constructor",promise_resolver)
+    nd_set(mut vm,state,"promiseResolverProto",promise_resolver_proto)
+    for item in [("resolve",7330u64,2u8),("resolve4",7331u64,2u8),("resolve6",7332u64,2u8),
+                 ("reverse",7333u64,1u8),("resolveAny",7334u64,1u8),("resolveCaa",7335u64,1u8),
+                 ("resolveCname",7336u64,1u8),("resolveMx",7337u64,1u8),("resolveNaptr",7338u64,1u8),
+                 ("resolveNs",7339u64,1u8),("resolvePtr",7340u64,1u8),("resolveSoa",7341u64,1u8),
+                 ("resolveSrv",7342u64,1u8),("resolveTlsa",7343u64,1u8),("resolveTxt",7344u64,1u8),
+                 ("getServers",7345u64,0u8),("setServers",7346u64,1u8),("cancel",7347u64,0u8),
+                 ("setLocalAddress",7348u64,2u8)] { nd_method(mut vm,promise_resolver_proto,item.0,item.1,item.2) }
+    nd_set(mut vm,promises,"Resolver",promise_resolver)
+
+    let missing = nd_str(mut vm,"ENOTFOUND")
+    for target in [api,promises] {
+        nd_set(mut vm,target,"ADDRCONFIG",val_num(1024.0))
+        nd_set(mut vm,target,"V4MAPPED",val_num(2048.0))
+        nd_set(mut vm,target,"ALL",val_num(256.0))
+        nd_set(mut vm,target,"NOTFOUND",missing)
+        nd_set(mut vm,target,"ADDRGETNETWORKPARAMS",nd_str(mut vm,"EADDRGETNETWORKPARAMS"))
+        nd_set(mut vm,target,"BADFAMILY",nd_str(mut vm,"EBADFAMILY"))
+        nd_set(mut vm,target,"BADFLAGS",nd_str(mut vm,"EBADFLAGS"))
+        nd_set(mut vm,target,"BADHINTS",nd_str(mut vm,"EBADHINTS"))
+        nd_set(mut vm,target,"BADNAME",nd_str(mut vm,"EBADNAME"))
+        nd_set(mut vm,target,"BADQUERY",nd_str(mut vm,"EBADQUERY"))
+        nd_set(mut vm,target,"BADRESP",nd_str(mut vm,"EBADRESP"))
+        nd_set(mut vm,target,"BADSTR",nd_str(mut vm,"EBADSTR"))
+        nd_set(mut vm,target,"CANCELLED",nd_str(mut vm,"ECANCELLED"))
+        nd_set(mut vm,target,"CONNREFUSED",nd_str(mut vm,"ECONNREFUSED"))
+        nd_set(mut vm,target,"DESTRUCTION",nd_str(mut vm,"EDESTRUCTION"))
+        nd_set(mut vm,target,"EOF",nd_str(mut vm,"EOF"))
+        nd_set(mut vm,target,"FILE",nd_str(mut vm,"EFILE"))
+        nd_set(mut vm,target,"FORMERR",nd_str(mut vm,"EFORMERR"))
+        nd_set(mut vm,target,"LOADIPHLPAPI",nd_str(mut vm,"ELOADIPHLPAPI"))
+        nd_set(mut vm,target,"NODATA",nd_str(mut vm,"ENODATA"))
+        nd_set(mut vm,target,"NOMEM",nd_str(mut vm,"ENOMEM"))
+        nd_set(mut vm,target,"NONAME",nd_str(mut vm,"ENONAME"))
+        nd_set(mut vm,target,"NOTIMP",nd_str(mut vm,"ENOTIMP"))
+        nd_set(mut vm,target,"NOTINITIALIZED",nd_str(mut vm,"ENOTINITIALIZED"))
+        nd_set(mut vm,target,"REFUSED",nd_str(mut vm,"EREFUSED"))
+        nd_set(mut vm,target,"SERVFAIL",nd_str(mut vm,"ESERVFAIL"))
+        nd_set(mut vm,target,"TIMEOUT",nd_str(mut vm,"ETIMEOUT"))
+        let constants = nd_obj(mut vm)
+        nd_set(mut vm,constants,"ADDRCONFIG",val_num(1024.0))
+        nd_set(mut vm,constants,"V4MAPPED",val_num(2048.0))
+        nd_set(mut vm,constants,"ALL",val_num(256.0))
+        nd_set(mut vm,target,"constants",constants)
+    }
+    nd_set(mut vm,api,"promises",promises)
+    api
+}
+
+priv fn ndns_bad(mut vm: Vm, label: str, value: Slot) needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    let bad = nd_internal(mut vm,"badValue")
+    let key = nd_str(mut vm,label)
+    let err = nd_call(mut vm,bad,SLOT_UNDEF,[key,value])
+    vm_throw(mut vm,err)
+}
+
+priv fn ndns_coded(mut vm: Vm, code: str, message: str) -> Slot {
+    let error = vm_make_error(mut vm,"Error",message)
+    vm.stack.push(error)
+    let tag = nd_str(mut vm,code)
+    nd_set(mut vm,error,"code",tag)
+    error
+}
+
+priv fn ndns_string(vm: Vm, value: Slot) -> str {
+    if val_is_str(value) { str_get_utf8(vm.strs,val_as_id(value)) } else { "" }
+}
+
+priv fn ndns_next_generation(mut vm: Vm, state: Slot) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    let old = nd_get(mut vm,state,"generation")
+    let next = if val_is_num(old) { val_as_num(old) + 1.0 } else { 1.0 }
+    nd_set(mut vm,state,"generation",val_num(next))
+    nd_set(mut vm,state,"cancelled",SLOT_FALSE)
+    val_num(next)
+}
+
+priv fn ndns_generation_cancelled(mut vm: Vm, state: Slot, generation: Slot) -> bool needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    let current = nd_get(mut vm,state,"generation")
+    ops_truthy(vm,nd_get(mut vm,state,"cancelled")) ||
+        (val_is_num(current) && val_is_num(generation) && val_as_num(current) != val_as_num(generation))
+}
+
+priv fn ndns_cancel_error(mut vm: Vm, host: Slot) -> Slot {
+    let error = ndns_coded(mut vm,"ECANCELED","DNS query canceled")
+    nd_set(mut vm,error,"hostname",host)
+    nd_set(mut vm,error,"syscall",nd_str(mut vm,"getaddrinfo"))
+    error
+}
+
+priv fn ndns_extended_mode(index: u64) -> u64 {
+    if index == 0u64 { return 8u64 }
+    if index == 1u64 { return 9u64 }
+    if index == 2u64 { return 10u64 }
+    if index == 3u64 { return 11u64 }
+    if index == 4u64 { return 12u64 }
+    if index == 5u64 { return 13u64 }
+    if index == 6u64 { return 14u64 }
+    if index == 7u64 { return 15u64 }
+    if index == 8u64 { return 16u64 }
+    if index == 9u64 { return 17u64 }
+    if index == 10u64 { return 18u64 }
+    if index == 11u64 { return 100u64 }
+    101u64
+}
+
+priv fn ndns_resolver_mode(index: u64) -> u64 {
+    if index == 0u64 { return 2u64 }
+    if index == 1u64 { return 3u64 }
+    if index == 2u64 { return 4u64 }
+    if index == 3u64 { return 5u64 }
+    ndns_extended_mode(index - 4u64)
+}
+
+priv fn ndns_promise_done(mut vm: Vm, args: Vec<Slot>) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    let pid = val_as_id(args[0u64])
+    let kind = val_as_num(args[1u64]).to_u64()
+    let err = bi_core_arg(args,2u64)
+    if ops_truthy(vm,err) { prom_reject(mut vm,pid,err); return SLOT_UNDEF }
+    let value = bi_core_arg(args,3u64)
+    let other = bi_core_arg(args,4u64)
+    let list = val_is_obj(value) && vm_obj_kind(vm,val_as_id(value)) == KIND_ARRAY
+    let result = value
+    if kind == 1 || (kind == 0 && !list) {
+        result = nd_obj(mut vm)
+        nd_set(mut vm,result,if kind == 0 { "address" } else { "hostname" },value)
+        nd_set(mut vm,result,if kind == 0 { "family" } else { "service" },other)
+    }
+    prom_resolve(mut vm,pid,result)
+    SLOT_UNDEF
+}
+
+priv fn ndns_promise(mut vm: Vm, state: Slot, kind: u64, args: Vec<Slot>) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    let pid = prom_new(mut vm)
+    if pid == PROM_BAD { return SLOT_UNDEF }
+    let promise = val_obj(pid)
+    vm.stack.push(promise)
+    let done = ndns_bind(mut vm,"",1727u64,3u8,SLOT_UNDEF,[promise,val_num(kind.to_f64())])
+    let params: Vec<Slot> = []
+    for item in args { params.push(item) }
+    params.push(done)
+    ndns_begin(mut vm,state,kind,params)
+    if vm.has_exception && !vm.has_fatal {
+        let why = vm.exception
+        vm.has_exception = false
+        prom_reject(mut vm,pid,why)
+    }
+    promise
+}
+
+priv fn ndns_call(mut vm: Vm, op: u64, receiver: Slot, args: Vec<Slot>, ctor: bool) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    if op == 1729 { return ndns_service_done(mut vm,args) }
+    if op == 1730 { return ndns_any_done(mut vm,receiver,args) }
+    if op == 1728 { return ndns_lookup_done(mut vm,receiver,args) }
+    if op == 1727 { return ndns_promise_done(mut vm,args) }
+    if op >= 1720 && op < 1800 { return ndns_socket_call(mut vm,op,args) }
+    let state = nd_env(vm)
+    if op >= 1710 && op < 1720 { return ndns_promise(mut vm,state,op-1710u64,args) }
+    if op == 1706 { return nd_get(mut vm,state,"order") }
+    if op == 1707 {
+        let value = bi_core_arg(args,0u64)
+        let order = ndns_string(vm,value)
+        if order == "ipv4first" || order == "ipv6first" || order == "verbatim" {
+            nd_set(mut vm,state,"order",value)
+        } else { ndns_bad(mut vm,"dnsOrder",value) }
+        return SLOT_UNDEF
+    }
+    if op >= 7200u64 && op < 7240u64 {
+        let index = op - 7200u64
+        let mode = ndns_extended_mode(index)
+        if mode == 100u64 || mode == 101u64 {
+            return ndns_settings_call(mut vm,state,mode,args)
+        }
+        ndns_begin(mut vm,state,mode,args)
+        return SLOT_UNDEF
+    }
+    if op >= 7240u64 && op < 7280u64 {
+        let index = op - 7240u64
+        let mode = ndns_extended_mode(index)
+        if mode == 100u64 || mode == 101u64 {
+            return ndns_settings_call(mut vm,state,mode,args)
+        }
+        return ndns_promise(mut vm,state,mode,args)
+    }
+    if op == 7290u64 || op == 7291u64 {
+        if !ctor { vm_throw_type(mut vm,"Resolver requires new"); return SLOT_UNDEF }
+        return ndns_resolver_new(mut vm,state,op == 7291u64,args)
+    }
+    if op >= 7300u64 && op < 7320u64 {
+        return ndns_resolver_call(mut vm,receiver,op - 7300u64,args,false)
+    }
+    if op >= 7330u64 && op < 7350u64 {
+        return ndns_resolver_call(mut vm,receiver,op - 7330u64,args,true)
+    }
+    ndns_begin(mut vm,state,op-1700u64,args)
+    SLOT_UNDEF
+}
+
+priv fn ndns_copy_array(mut vm: Vm, value: Slot) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    let out = ndns_array(mut vm,[])
+    if !bi_arr_is_array(vm,value) { return out }
+    for i in 0u64..bi_arr_len(mut vm,value) {
+        let item = bi_arr_get(mut vm,value,i)
+        let _ = bi_arr_push(mut vm,out,[item])
+    }
+    out
+}
+
+priv fn ndns_server_valid(mut vm: Vm, value: Slot) -> bool needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    if !val_is_str(value) { return false }
+    let text = ndns_string(vm,value)
+    if text.len() == 0u64 { return false }
+    let raw = std.bytes.of_str(text)
+    let host = text.clone()
+    let port = SLOT_UNDEF
+    let colons = 0u64
+    let first_colon = raw.len()
+    for i in 0u64..raw.len() {
+        if raw[i] == 58u8 {
+            colons += 1u64
+            if first_colon == raw.len() { first_colon = i }
+        }
+    }
+    if raw[0u64] == 91u8 {
+        let close = raw.len()
+        for i in 1u64..raw.len() {
+            if raw[i] == 93u8 { close = i; break }
+        }
+        if close == raw.len() || close <= 1u64 { return false }
+        host = text[1u64..close].clone()
+        if close + 1u64 < raw.len() {
+            if raw[close + 1u64] != 58u8 || close + 2u64 >= raw.len() { return false }
+            port = nd_str(mut vm,text[close + 2u64..raw.len()].clone())
+        }
+    } else if colons == 1u64 {
+        if first_colon == 0u64 || first_colon + 1u64 >= raw.len() { return false }
+        host = text[0u64..first_colon].clone()
+        port = nd_str(mut vm,text[first_colon + 1u64..raw.len()].clone())
+    }
+    let host_slot = nd_str(mut vm,host)
+    if !ops_truthy(vm,ndns_ip(mut vm,host_slot)) { return false }
+    if !val_is_undef(port) {
+        let _ = ndns_port(mut vm,port,false)
+        if vm.has_exception { return false }
+    }
+    true
+}
+
+priv fn ndns_set_servers(mut vm: Vm, state: Slot, value: Slot) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    if !bi_arr_is_array(vm,value) {
+        ndns_bad(mut vm,"servers",value)
+        return SLOT_UNDEF
+    }
+    let servers = ndns_array(mut vm,[])
+    for i in 0u64..bi_arr_len(mut vm,value) {
+        let item = bi_arr_get(mut vm,value,i)
+        if !ndns_server_valid(mut vm,item) {
+            if !vm.has_exception { ndns_bad(mut vm,"servers",item) }
+            return SLOT_UNDEF
+        }
+        let _ = bi_arr_push(mut vm,servers,[item])
+    }
+    nd_set(mut vm,state,"servers",servers)
+    SLOT_UNDEF
+}
+
+priv fn ndns_set_local_address(mut vm: Vm, state: Slot, args: Vec<Slot>) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    let ipv4 = bi_core_arg(args,0u64)
+    let ipv6 = bi_core_arg(args,1u64)
+    if !val_is_undef(ipv4) && !val_is_null(ipv4) {
+        if !val_is_str(ipv4) || !ops_truthy(vm,ndns_ip(mut vm,ipv4)) { ndns_bad(mut vm,"ipv4",ipv4); return SLOT_UNDEF }
+        nd_set(mut vm,state,"local4",ipv4)
+    }
+    if !val_is_undef(ipv6) && !val_is_null(ipv6) {
+        if !val_is_str(ipv6) || !ops_truthy(vm,ndns_ip(mut vm,ipv6)) { ndns_bad(mut vm,"ipv6",ipv6); return SLOT_UNDEF }
+        nd_set(mut vm,state,"local6",ipv6)
+    }
+    SLOT_UNDEF
+}
+
+priv fn ndns_settings_call(mut vm: Vm, state: Slot, mode: u64, args: Vec<Slot>) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    if mode == 100u64 { return ndns_copy_array(mut vm,nd_get(mut vm,state,"servers")) }
+    ndns_set_servers(mut vm,state,bi_core_arg(args,0u64))
+}
+
+priv fn ndns_resolver_new(mut vm: Vm, base: Slot, promises: bool, _args: Vec<Slot>) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    let out = nd_obj(mut vm)
+    let proto = nd_get(mut vm,base,if promises { "promiseResolverProto" } else { "resolverProto" })
+    if val_is_obj(proto) { vm.heap.objs[val_as_id(out).to_u64()].proto = val_as_id(proto).to_i32() }
+    nd_hide(mut vm,out,"servers",ndns_copy_array(mut vm,nd_get(mut vm,base,"servers")))
+    nd_hide(mut vm,out,"local4",nd_get(mut vm,base,"local4"))
+    nd_hide(mut vm,out,"local6",nd_get(mut vm,base,"local6"))
+    nd_hide(mut vm,out,"generation",val_num(0.0))
+    nd_hide(mut vm,out,"cancelled",SLOT_FALSE)
+    out
+}
+
+priv fn ndns_resolver_cancel(mut vm: Vm, state: Slot) needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    let old = nd_get(mut vm,state,"generation")
+    let next = if val_is_num(old) { val_as_num(old) + 1.0 } else { 1.0 }
+    nd_set(mut vm,state,"generation",val_num(next))
+    nd_set(mut vm,state,"cancelled",SLOT_TRUE)
+}
+
+priv fn ndns_resolver_call(mut vm: Vm, receiver: Slot, index: u64, args: Vec<Slot>, promises: bool) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    if !val_is_obj(receiver) { vm_throw_type(mut vm,"Invalid Resolver receiver"); return SLOT_UNDEF }
+    if index == 15u64 { return ndns_copy_array(mut vm,nd_get(mut vm,receiver,"servers")) }
+    if index == 16u64 { return ndns_set_servers(mut vm,receiver,bi_core_arg(args,0u64)) }
+    if index == 17u64 { ndns_resolver_cancel(mut vm,receiver); return SLOT_UNDEF }
+    if index == 18u64 { return ndns_set_local_address(mut vm,receiver,args) }
+    let mode = ndns_resolver_mode(index)
+    if promises { return ndns_promise(mut vm,receiver,mode,args) }
+    ndns_begin(mut vm,receiver,mode,args)
+    SLOT_UNDEF
+}
+
+priv fn ndns_begin(mut vm: Vm, state: Slot, mode: u64, args: Vec<Slot>) needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    let host = bi_core_arg(args,0u64)
+    let options = bi_core_arg(args,1u64)
+    let cb = bi_core_arg(args,2u64)
+    let kind = mode
+    let generation = ndns_next_generation(mut vm,state)
+    if kind == 5 || (kind != 1 && ops_is_callable(vm,options)) {
+        cb = options
+        options = if kind == 2 { nd_str(mut vm,"A") } else { SLOT_UNDEF }
+    }
+    if kind == 2 {
+        let record = ndns_string(vm,options)
+        if record == "A" { kind = 3 }
+        else if record == "AAAA" { kind = 4 }
+        else if record == "PTR" { kind = 5 }
+        else if record == "ANY" { kind = 8 }
+        else {
+            let what = nd_text(mut vm,options)
+            let err = ndns_coded(mut vm,"ERR_FEATURE_UNAVAILABLE","Unsupported DNS record type $what")
+            vm_throw(mut vm,err)
+            return
+        }
+        options = SLOT_UNDEF
+    }
+    if kind == 14u64 { kind = 5u64 }
+    let need = nd_internal(mut vm,"need")
+    let label = nd_str(mut vm,"callback")
+    let _ = nd_invoke(mut vm,need,"fn",[cb,label])
+    if vm.has_exception { return }
+    if kind >= 9u64 && kind <= 18u64 {
+        let err = ndns_coded(mut vm,"ERR_FEATURE_UNAVAILABLE","DNS record type is unavailable on this resolver")
+        ndns_delay(mut vm,[cb,err])
+        return
+    }
+    if kind == 1 || kind == 5 {
+        let ip = ndns_ip(mut vm,host)
+        if !ops_truthy(vm,ip) { ndns_bad(mut vm,"address",host); return }
+        let port = if kind == 1 { ndns_port(mut vm,options,true) } else { val_num(0.0) }
+        if vm.has_exception { return }
+        let done = ndns_bind(mut vm,"",1729u64,2u8,state,[cb,val_bool(kind == 5),state,generation])
+        let params = ndns_array(mut vm,[host,port])
+        let op = nd_str(mut vm,"reverse")
+        ndns_request(mut vm,op,SLOT_UNDEF,params,done)
+        return
+    }
+    if kind == 3 || kind == 4 {
+        if !val_is_nullish(options) {
+            let ttl = nd_get(mut vm,options,"ttl")
+            if ops_truthy(vm,ttl) {
+                let err = ndns_coded(mut vm,"ERR_FEATURE_UNAVAILABLE","Address lookup does not expose TTL")
+                vm_throw(mut vm,err)
+                return
+            }
+        }
+        options = nd_obj(mut vm)
+        nd_set(mut vm,options,"all",SLOT_TRUE)
+        nd_set(mut vm,options,"family",val_num(if kind == 3 { 4.0 } else { 6.0 }))
+        ndns_lookup(mut vm,state,host,options,cb,true,1728u64,generation)
+        return
+    } else if kind == 8u64 {
+        options = nd_obj(mut vm)
+        nd_set(mut vm,options,"all",SLOT_TRUE)
+        nd_set(mut vm,options,"family",val_num(0.0))
+        ndns_lookup(mut vm,state,host,options,cb,true,1730u64,generation)
+        return
+    } else if val_is_num(options) {
+        let family = options
+        options = nd_obj(mut vm)
+        nd_set(mut vm,options,"family",family)
+    } else if val_is_nullish(options) { options = nd_obj(mut vm) }
+    ndns_lookup(mut vm,state,host,options,cb,kind != 0,1728u64,generation)
+}
+
+priv fn ndns_service_done(mut vm: Vm, args: Vec<Slot>) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    let cb = args[0u64]
+    let state = args[2u64]
+    let generation = args[3u64]
+    if ndns_generation_cancelled(mut vm,state,generation) {
+        let host = nd_str(mut vm,"")
+        let error = ndns_cancel_error(mut vm,host)
+        return nd_call(mut vm,cb,SLOT_UNDEF,[error])
+    }
+    let err = bi_core_arg(args,4u64)
+    if ops_truthy(vm,err) { return nd_call(mut vm,cb,SLOT_UNDEF,[err]) }
+    let text = ndns_string(vm,bi_core_arg(args,5u64))
+    let parts: Vec<Slot> = []
+    for line in text.split("\n") { parts.push(nd_str(mut vm,line)) }
+    let name = bi_core_arg(parts,0u64)
+    if val_as_bool(args[1u64]) {
+        let list = ndns_array(mut vm,[name])
+        return nd_call(mut vm,cb,SLOT_UNDEF,[SLOT_NULL,list])
+    }
+    nd_call(mut vm,cb,SLOT_UNDEF,[SLOT_NULL,name,bi_core_arg(parts,1u64)])
+}

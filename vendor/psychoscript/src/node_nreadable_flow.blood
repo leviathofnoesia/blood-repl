@@ -1,0 +1,156 @@
+namespace ps
+
+priv fn nr_signal(mut vm: Vm, stream: Slot, s: Slot) needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    nd_set(mut vm,s,"needReadable",SLOT_FALSE)
+    if !nr_flag(mut vm,s,"emittedReadable") {
+        nd_set(mut vm,s,"emittedReadable",SLOT_TRUE)
+        nr_tick(mut vm,stream,4932u64)
+    }
+}
+
+priv fn nr_ended(mut vm: Vm, stream: Slot, s: Slot) needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    if nr_flag(mut vm,s,"ended") { return }
+    let decoder = nd_get(mut vm,s,"decoder")
+    if ops_truthy(vm,decoder) {
+        let c = nd_invoke(mut vm,decoder,"end",[])
+        if ops_truthy(vm,c) && nr_num(mut vm,c,"length") > 0.0 {
+            let buf = nd_get(mut vm,s,"buffer")
+            let _ = nd_invoke(mut vm,buf,"push",[c])
+            let n = if nr_flag(mut vm,s,"objectMode") { 1.0f64 } else { nr_num(mut vm,c,"length") }
+            let size = nr_num(mut vm,s,"length")
+            nd_set(mut vm,s,"length",val_num(size+n))
+        }
+    }
+    nd_set(mut vm,s,"ended",SLOT_TRUE)
+    if nr_flag(mut vm,s,"sync") { nr_signal(mut vm,stream,s) }
+    else {
+        nd_set(mut vm,s,"needReadable",SLOT_FALSE)
+        nd_set(mut vm,s,"emittedReadable",SLOT_TRUE)
+        let _ = nr_turn(mut vm,4932u64,stream)
+    }
+}
+
+priv fn nr_maybe(mut vm: Vm, stream: Slot, s: Slot) needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    if !nr_flag(mut vm,s,"readingMore") && nr_flag(mut vm,s,"constructed") {
+        nd_set(mut vm,s,"readingMore",SLOT_TRUE)
+        nr_tick(mut vm,stream,4933u64)
+    }
+}
+
+priv fn nr_end(mut vm: Vm, stream: Slot, s: Slot) needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    if !nr_flag(mut vm,s,"endEmitted") {
+        nd_set(mut vm,s,"ended",SLOT_TRUE)
+        nr_tick(mut vm,stream,4937u64)
+    }
+}
+
+priv fn nr_flow(mut vm: Vm, stream: Slot, s: Slot) needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    let mark = vm.stack.len()
+    while !vm.has_exception && !vm.has_fatal && nr_flag(mut vm,s,"flowing") {
+        let chunk = nd_invoke(mut vm,stream,"read",[])
+        if val_is_null(chunk) { break }
+        vm.stack.truncate(mark)
+    }
+}
+
+priv fn nr_listen(mut vm: Vm, op: u64, stream: Slot, s: Slot, args: Vec<Slot>) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    if op == 4923 {
+        if nd_get(mut vm,s,"flowing").raw != SLOT_FALSE.raw {
+            nd_set(mut vm,s,"flowing",SLOT_FALSE)
+            let _ = nr_event(mut vm,stream,"emit","pause",[])
+        }
+        nd_set(mut vm,s,"paused",SLOT_TRUE)
+        return stream
+    }
+    if op == 4922 {
+        if !nr_flag(mut vm,s,"flowing") {
+            let flowing = !nr_flag(mut vm,s,"readableListening")
+            nd_set(mut vm,s,"flowing",val_bool(flowing))
+            if !nr_flag(mut vm,s,"resumeScheduled") {
+                nd_set(mut vm,s,"resumeScheduled",SLOT_TRUE)
+                nr_tick(mut vm,stream,4936u64)
+            }
+        }
+        nd_set(mut vm,s,"paused",SLOT_FALSE)
+        return stream
+    }
+    let name = if op == 4919 { "on" } else if op == 4920 { "removeListener" } else { "removeAllListeners" }
+    let base = nr_class(mut vm,"Stream")
+    let proto = nd_get(mut vm,base,"prototype")
+    let f = nd_get(mut vm,proto,name)
+    let ev = bi_core_arg(args,0u64)
+    let result = nd_call(mut vm,f,stream,args)
+    if vm.has_exception { return SLOT_UNDEF }
+    let event = if val_is_str(ev) { nd_text(mut vm,ev) } else { "" }
+    if op != 4919 {
+        if event == "readable" || (op == 4921 && val_is_undef(ev)) { nr_tick(mut vm,stream,4934u64) }
+    } else if event == "data" {
+        let listening = nr_count(mut vm,stream,"readable")
+        nd_set(mut vm,s,"readableListening",val_bool(listening))
+        if nd_get(mut vm,s,"flowing").raw != SLOT_FALSE.raw { let _ = nd_invoke(mut vm,stream,"resume",[]) }
+    } else if event == "readable" && !nr_flag(mut vm,s,"endEmitted") && !nr_flag(mut vm,s,"readableListening") {
+        nd_set(mut vm,s,"readableListening",SLOT_TRUE)
+        nd_set(mut vm,s,"needReadable",SLOT_TRUE)
+        nd_set(mut vm,s,"flowing",SLOT_FALSE)
+        nd_set(mut vm,s,"emittedReadable",SLOT_FALSE)
+        if nr_flag(mut vm,s,"length") { nr_signal(mut vm,stream,s) }
+        else if !nr_flag(mut vm,s,"reading") { nr_tick(mut vm,stream,4935u64) }
+    }
+    result
+}
+
+// One native callback for each nextTick boundary in the stream lifecycle.
+priv fn nr_turn(mut vm: Vm, op: u64, stream: Slot) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    let s = nd_get(mut vm,stream,"_readableState")
+    if op == 4905 {
+        if nr_flag(mut vm,s,"needReadable") { nr_maybe(mut vm,stream,s) }
+    } else if op == 4932 {
+        if !nr_flag(mut vm,s,"destroyed") && !nr_flag(mut vm,s,"errored") && (nr_flag(mut vm,s,"length") || nr_flag(mut vm,s,"ended")) {
+            let _ = nr_event(mut vm,stream,"emit","readable",[])
+            nd_set(mut vm,s,"emittedReadable",SLOT_FALSE)
+        }
+        let need = !nr_flag(mut vm,s,"flowing") && !nr_flag(mut vm,s,"ended") && nr_num(mut vm,s,"length") <= nr_num(mut vm,s,"highWaterMark")
+        nd_set(mut vm,s,"needReadable",val_bool(need))
+        nr_flow(mut vm,stream,s)
+    } else if op == 4933 {
+        let mark = vm.stack.len()
+        while !vm.has_exception && !vm.has_fatal && !nr_flag(mut vm,s,"reading") && !nr_flag(mut vm,s,"ended") {
+            let n = nr_num(mut vm,s,"length")
+            if n >= nr_num(mut vm,s,"highWaterMark") && !(n == 0.0 && nr_flag(mut vm,s,"flowing")) { break }
+            let _ = nd_invoke(mut vm,stream,"read",[val_num(0.0)])
+            if n == nr_num(mut vm,s,"length") { break }
+            vm.stack.truncate(mark)
+        }
+        nd_set(mut vm,s,"readingMore",SLOT_FALSE)
+    } else if op == 4934 {
+        let listening = nr_count(mut vm,stream,"readable")
+        nd_set(mut vm,s,"readableListening",val_bool(listening))
+        if nr_flag(mut vm,s,"resumeScheduled") && nd_get(mut vm,s,"paused").raw == SLOT_FALSE.raw { nd_set(mut vm,s,"flowing",SLOT_TRUE) }
+        else if nr_count(mut vm,stream,"data") { let _ = nd_invoke(mut vm,stream,"resume",[]) }
+        else if !listening { nd_set(mut vm,s,"flowing",SLOT_NULL) }
+    } else if op == 4935 {
+        let _ = nd_invoke(mut vm,stream,"read",[val_num(0.0)])
+    } else if op == 4936 {
+        if !nr_flag(mut vm,s,"reading") { let _ = nd_invoke(mut vm,stream,"read",[val_num(0.0)]) }
+        nd_set(mut vm,s,"resumeScheduled",SLOT_FALSE)
+        let _ = nr_event(mut vm,stream,"emit","resume",[])
+        nr_flow(mut vm,stream,s)
+        if nr_flag(mut vm,s,"flowing") && !nr_flag(mut vm,s,"reading") { let _ = nd_invoke(mut vm,stream,"read",[val_num(0.0)]) }
+    } else if op == 4937 {
+        if nr_flag(mut vm,s,"errored") || nr_flag(mut vm,s,"closeEmitted") || nr_flag(mut vm,s,"endEmitted") || nr_flag(mut vm,s,"length") { return SLOT_UNDEF }
+        nd_set(mut vm,s,"endEmitted",SLOT_TRUE)
+        let _ = nr_event(mut vm,stream,"emit","end",[])
+        if nr_flag(mut vm,stream,"writable") && nd_get(mut vm,stream,"allowHalfOpen").raw == SLOT_FALSE.raw {
+            nr_tick(mut vm,stream,4938u64)
+        } else if nr_flag(mut vm,s,"autoDestroy") {
+            let w = nd_get(mut vm,stream,"_writableState")
+            if !ops_truthy(vm,w) || (nr_flag(mut vm,w,"autoDestroy") && (nr_flag(mut vm,w,"finished") || nd_get(mut vm,w,"writable").raw == SLOT_FALSE.raw)) {
+                let _ = nd_invoke(mut vm,stream,"destroy",[])
+            }
+        }
+    } else if op == 4938 && nr_flag(mut vm,stream,"writable") && !nr_flag(mut vm,stream,"writableEnded") && !nr_flag(mut vm,stream,"destroyed") {
+        let _ = nd_invoke(mut vm,stream,"end",[])
+    }
+    SLOT_UNDEF
+}
+

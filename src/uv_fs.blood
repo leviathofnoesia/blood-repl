@@ -1,0 +1,540 @@
+namespace blood_repl
+
+// libuv filesystem requests. Each request stores its arguments in the private area and then runs
+// at once or on the pool. Files are C runtime descriptors, as in Node.
+
+priv const R_KIND: u64 = 112u64
+priv const R_LOOP: u64 = 120u64
+priv const R_CALL: u64 = 128u64
+priv const R_RESULT: u64 = 136u64
+priv const R_PTR: u64 = 144u64
+priv const R_PATH: u64 = 152u64
+priv const R_STAT: u64 = 160u64
+priv const R_OWNS: u64 = 328u64
+priv const R_ERRNO: u64 = 332u64
+priv const R_FD: u64 = 336u64
+priv const R_WIDE: u64 = 344u64
+priv const R_OTHER: u64 = 352u64
+priv const R_A: u64 = 360u64
+priv const R_B: u64 = 368u64
+priv const R_BUFS: u64 = 376u64
+
+/// Fills a request. `path` and `other` may be 0.
+priv fn new_fs(l: u64, req: u64, kind: i32, path: u64, other: u64, fd: i32, a: u64, b: u64, callback: u64) needs { std.Unsafe, Win } {
+    setup_req(req,6u32)
+    for i in 14u64..57u64 { store64(req + i * 8u64,0u64) }
+    storei(req + R_KIND,kind)
+    store64(req + R_LOOP,l)
+    store64(req + R_CALL,callback)
+    storei(req + R_FD,fd)
+    store64(req + R_A,a)
+    store64(req + R_B,b)
+    if path != 0 {
+        store64(req + R_WIDE,to_wide(path,c_len(path)).0)
+        store64(req + R_PATH,c_copy(std.bytes.of_str(c_text(path))))
+        store32(req + R_OWNS,2u32)
+    }
+    if other != 0 { store64(req + R_OTHER,to_wide(other,c_len(other)).0) }
+}
+/// Runs a filled request now, or on the pool when it has a callback.
+priv fn go_fs(req: u64) -> i32 needs { std.Unsafe, Win } {
+    if load64(req + R_CALL) != 0 { return submit(load64(req + R_LOOP),req,WORK_FS) }
+    run_fs(req)
+    loadl(req + R_RESULT).to_i32()
+}
+@export("uv_fs_get_type") pub fn uv_fs_get_type(req: u64) -> i32 { provide { std.Unsafe } { provide { Win, Uv, Sock } {
+loadi(req + R_KIND)
+} } }
+@export("uv_fs_get_result") pub fn uv_fs_get_result(req: u64) -> i64 { provide { std.Unsafe } { provide { Win, Uv, Sock } {
+loadl(req + R_RESULT)
+} } }
+@export("uv_fs_get_system_error") pub fn uv_fs_get_system_error(req: u64) -> i32 { provide { std.Unsafe } { provide { Win, Uv, Sock } {
+loadi(req + R_ERRNO)
+} } }
+@export("uv_fs_get_ptr") pub fn uv_fs_get_ptr(req: u64) -> u64 { provide { std.Unsafe } { provide { Win, Uv, Sock } {
+load64(req + R_PTR)
+} } }
+@export("uv_fs_get_path") pub fn uv_fs_get_path(req: u64) -> u64 { provide { std.Unsafe } { provide { Win, Uv, Sock } {
+load64(req + R_PATH)
+} } }
+@export("uv_fs_get_statbuf") pub fn uv_fs_get_statbuf(req: u64) -> u64 { provide { std.Unsafe } { provide { Win, Uv, Sock } {
+req + R_STAT
+} } }
+@export("uv_fs_req_cleanup") pub fn uv_fs_req_cleanup(req: u64) { provide { std.Unsafe } { provide { Win, Uv, Sock } {
+if req == 0 || load32(req + 8u64) != 6 { return }
+for at in [R_WIDE,R_OTHER,R_PATH,R_BUFS] { free_mem(load64(req + at))
+store64(req + at,0u64) }
+if (load32(req + R_OWNS) & 1u32) != 0 { free_mem(load64(req + R_PTR)) }
+if loadi(req + R_KIND) == 32 && load64(req + R_PTR) != 0 { free_names(load64(req + R_PTR)) }
+store64(req + R_PTR,0u64)
+store32(req + R_OWNS,0u32)
+} } }
+
+@export("uv_fs_open") pub fn uv_fs_open(l: u64, req: u64, path: u64, flags: i32, mode: i32, cb: u64) -> i32 { provide { std.Unsafe } { provide { Win, Uv, Sock } {
+new_fs(l,req,1i32,path,0u64,0i32,flag_bits(flags),mode.to_u64(),cb)
+go_fs(req)
+} } }
+@export("uv_fs_close") pub fn uv_fs_close(l: u64, req: u64, fd: i32, cb: u64) -> i32 { provide { std.Unsafe } { provide { Win, Uv, Sock } {
+new_fs(l,req,2i32,0u64,0u64,fd,0u64,0u64,cb)
+go_fs(req)
+} } }
+/// Ends a request that has invalid arguments.
+priv fn bad_fs(req: u64) -> i32 needs { std.Unsafe } {
+    storel(req + R_RESULT,-4071i64)
+    store32(req + R_ERRNO,87u32)
+    -4071
+}
+priv fn transfer(l: u64, req: u64, kind: i32, fd: i32, buffers: u64, count: u32, offset: i64, cb: u64) -> i32 needs { std.Unsafe, Win } {
+    new_fs(l,req,kind,0u64,0u64,fd,count.to_u64(),0u64,cb)
+    if buffers == 0 || count == 0 { return bad_fs(req) }
+    storel(req + R_B,offset)
+    let copy = alloc(count.to_u64() * 16u64)
+    let _ = Win.copy(copy,buffers,count.to_u64() * 16u64)
+    store64(req + R_BUFS,copy)
+    go_fs(req)
+}
+@export("uv_fs_read") pub fn uv_fs_read(l: u64, req: u64, fd: i32, buffers: u64, count: u32, offset: i64, cb: u64) -> i32 { provide { std.Unsafe } { provide { Win, Uv, Sock } {
+transfer(l,req,3i32,fd,buffers,count,offset,cb)
+} } }
+@export("uv_fs_write") pub fn uv_fs_write(l: u64, req: u64, fd: i32, buffers: u64, count: u32, offset: i64, cb: u64) -> i32 { provide { std.Unsafe } { provide { Win, Uv, Sock } {
+transfer(l,req,4i32,fd,buffers,count,offset,cb)
+} } }
+@export("uv_fs_sendfile") pub fn uv_fs_sendfile(l: u64, req: u64, out: i32, input: i32, offset: i64, size: u64, cb: u64) -> i32 { provide { std.Unsafe } { provide { Win, Uv, Sock } {
+new_fs(l,req,5i32,0u64,0u64,out,size,0u64,cb)
+storel(req + R_B,offset)
+store64(req + R_BUFS + 8u64,(input + 1i32).to_u64())
+go_fs(req)
+} } }
+@export("uv_fs_stat") pub fn uv_fs_stat(l: u64, req: u64, path: u64, cb: u64) -> i32 { provide { std.Unsafe } { provide { Win, Uv, Sock } {
+new_fs(l,req,6i32,path,0u64,0i32,0u64,0u64,cb)
+go_fs(req)
+} } }
+@export("uv_fs_lstat") pub fn uv_fs_lstat(l: u64, req: u64, path: u64, cb: u64) -> i32 { provide { std.Unsafe } { provide { Win, Uv, Sock } {
+new_fs(l,req,7i32,path,0u64,0i32,0u64,0u64,cb)
+go_fs(req)
+} } }
+@export("uv_fs_fstat") pub fn uv_fs_fstat(l: u64, req: u64, fd: i32, cb: u64) -> i32 { provide { std.Unsafe } { provide { Win, Uv, Sock } {
+new_fs(l,req,8i32,0u64,0u64,fd,0u64,0u64,cb)
+go_fs(req)
+} } }
+@export("uv_fs_ftruncate") pub fn uv_fs_ftruncate(l: u64, req: u64, fd: i32, size: u64, cb: u64) -> i32 { provide { std.Unsafe } { provide { Win, Uv, Sock } {
+new_fs(l,req,9i32,0u64,0u64,fd,size,0u64,cb)
+go_fs(req)
+} } }
+@export("uv_fs_utime") pub fn uv_fs_utime(l: u64, req: u64, path: u64, atime: f64, mtime: f64, cb: u64) -> i32 { provide { std.Unsafe } { provide { Win, Uv, Sock } {
+new_fs(l,req,10i32,path,0u64,0i32,atime.to_bits(),mtime.to_bits(),cb)
+go_fs(req)
+} } }
+@export("uv_fs_futime") pub fn uv_fs_futime(l: u64, req: u64, fd: i32, atime: f64, mtime: f64, cb: u64) -> i32 { provide { std.Unsafe } { provide { Win, Uv, Sock } {
+new_fs(l,req,11i32,0u64,0u64,fd,atime.to_bits(),mtime.to_bits(),cb)
+go_fs(req)
+} } }
+@export("uv_fs_lutime") pub fn uv_fs_lutime(l: u64, req: u64, path: u64, atime: f64, mtime: f64, cb: u64) -> i32 { provide { std.Unsafe } { provide { Win, Uv, Sock } {
+new_fs(l,req,36i32,path,0u64,0i32,atime.to_bits(),mtime.to_bits(),cb)
+go_fs(req)
+} } }
+@export("uv_fs_access") pub fn uv_fs_access(l: u64, req: u64, path: u64, mode: i32, cb: u64) -> i32 { provide { std.Unsafe } { provide { Win, Uv, Sock } {
+new_fs(l,req,12i32,path,0u64,0i32,mode.to_u64(),0u64,cb)
+go_fs(req)
+} } }
+@export("uv_fs_chmod") pub fn uv_fs_chmod(l: u64, req: u64, path: u64, mode: i32, cb: u64) -> i32 { provide { std.Unsafe } { provide { Win, Uv, Sock } {
+new_fs(l,req,13i32,path,0u64,0i32,mode.to_u64(),0u64,cb)
+go_fs(req)
+} } }
+@export("uv_fs_fchmod") pub fn uv_fs_fchmod(l: u64, req: u64, fd: i32, mode: i32, cb: u64) -> i32 { provide { std.Unsafe } { provide { Win, Uv, Sock } {
+new_fs(l,req,14i32,0u64,0u64,fd,mode.to_u64(),0u64,cb)
+go_fs(req)
+} } }
+@export("uv_fs_fsync") pub fn uv_fs_fsync(l: u64, req: u64, fd: i32, cb: u64) -> i32 { provide { std.Unsafe } { provide { Win, Uv, Sock } {
+new_fs(l,req,15i32,0u64,0u64,fd,0u64,0u64,cb)
+go_fs(req)
+} } }
+@export("uv_fs_fdatasync") pub fn uv_fs_fdatasync(l: u64, req: u64, fd: i32, cb: u64) -> i32 { provide { std.Unsafe } { provide { Win, Uv, Sock } {
+new_fs(l,req,16i32,0u64,0u64,fd,0u64,0u64,cb)
+go_fs(req)
+} } }
+@export("uv_fs_unlink") pub fn uv_fs_unlink(l: u64, req: u64, path: u64, cb: u64) -> i32 { provide { std.Unsafe } { provide { Win, Uv, Sock } {
+new_fs(l,req,17i32,path,0u64,0i32,0u64,0u64,cb)
+go_fs(req)
+} } }
+@export("uv_fs_rmdir") pub fn uv_fs_rmdir(l: u64, req: u64, path: u64, cb: u64) -> i32 { provide { std.Unsafe } { provide { Win, Uv, Sock } {
+new_fs(l,req,18i32,path,0u64,0i32,0u64,0u64,cb)
+go_fs(req)
+} } }
+@export("uv_fs_mkdir") pub fn uv_fs_mkdir(l: u64, req: u64, path: u64, mode: i32, cb: u64) -> i32 { provide { std.Unsafe } { provide { Win, Uv, Sock } {
+new_fs(l,req,19i32,path,0u64,0i32,mode.to_u64(),0u64,cb)
+go_fs(req)
+} } }
+@export("uv_fs_mkdtemp") pub fn uv_fs_mkdtemp(l: u64, req: u64, path: u64, cb: u64) -> i32 { provide { std.Unsafe } { provide { Win, Uv, Sock } {
+if path == 0 { return -4071 }
+new_fs(l,req,20i32,path,0u64,0i32,0u64,0u64,cb)
+go_fs(req)
+} } }
+@export("uv_fs_mkstemp") pub fn uv_fs_mkstemp(l: u64, req: u64, path: u64, cb: u64) -> i32 { provide { std.Unsafe } { provide { Win, Uv, Sock } {
+if path == 0 { return -4071 }
+new_fs(l,req,35i32,path,0u64,0i32,0u64,0u64,cb)
+go_fs(req)
+} } }
+@export("uv_fs_rename") pub fn uv_fs_rename(l: u64, req: u64, path: u64, other: u64, cb: u64) -> i32 { provide { std.Unsafe } { provide { Win, Uv, Sock } {
+new_fs(l,req,21i32,path,other,0i32,0u64,0u64,cb)
+go_fs(req)
+} } }
+@export("uv_fs_scandir") pub fn uv_fs_scandir(l: u64, req: u64, path: u64, _flags: i32, cb: u64) -> i32 { provide { std.Unsafe } { provide { Win, Uv, Sock } {
+new_fs(l,req,22i32,path,0u64,0i32,0u64,0u64,cb)
+go_fs(req)
+} } }
+@export("uv_fs_link") pub fn uv_fs_link(l: u64, req: u64, path: u64, other: u64, cb: u64) -> i32 { provide { std.Unsafe } { provide { Win, Uv, Sock } {
+new_fs(l,req,23i32,path,other,0i32,0u64,0u64,cb)
+go_fs(req)
+} } }
+@export("uv_fs_symlink") pub fn uv_fs_symlink(l: u64, req: u64, path: u64, other: u64, flags: i32, cb: u64) -> i32 { provide { std.Unsafe } { provide { Win, Uv, Sock } {
+new_fs(l,req,24i32,path,other,0i32,flags.to_u64(),0u64,cb)
+go_fs(req)
+} } }
+@export("uv_fs_readlink") pub fn uv_fs_readlink(l: u64, req: u64, path: u64, cb: u64) -> i32 { provide { std.Unsafe } { provide { Win, Uv, Sock } {
+new_fs(l,req,25i32,path,0u64,0i32,0u64,0u64,cb)
+go_fs(req)
+} } }
+@export("uv_fs_chown") pub fn uv_fs_chown(l: u64, req: u64, path: u64, _uid: u8, _gid: u8, cb: u64) -> i32 { provide { std.Unsafe } { provide { Win, Uv, Sock } {
+new_fs(l,req,26i32,path,0u64,0i32,0u64,0u64,cb)
+go_fs(req)
+} } }
+@export("uv_fs_fchown") pub fn uv_fs_fchown(l: u64, req: u64, fd: i32, _uid: u8, _gid: u8, cb: u64) -> i32 { provide { std.Unsafe } { provide { Win, Uv, Sock } {
+new_fs(l,req,27i32,0u64,0u64,fd,0u64,0u64,cb)
+go_fs(req)
+} } }
+@export("uv_fs_lchown") pub fn uv_fs_lchown(l: u64, req: u64, path: u64, _uid: u8, _gid: u8, cb: u64) -> i32 { provide { std.Unsafe } { provide { Win, Uv, Sock } {
+new_fs(l,req,30i32,path,0u64,0i32,0u64,0u64,cb)
+go_fs(req)
+} } }
+@export("uv_fs_realpath") pub fn uv_fs_realpath(l: u64, req: u64, path: u64, cb: u64) -> i32 { provide { std.Unsafe } { provide { Win, Uv, Sock } {
+if path == 0 { return -4071 }
+new_fs(l,req,28i32,path,0u64,0i32,0u64,0u64,cb)
+go_fs(req)
+} } }
+@export("uv_fs_copyfile") pub fn uv_fs_copyfile(l: u64, req: u64, path: u64, other: u64, flags: i32, cb: u64) -> i32 { provide { std.Unsafe } { provide { Win, Uv, Sock } {
+new_fs(l,req,29i32,path,other,0i32,(flags & 7i32).to_u64(),0u64,cb)
+if (flags & -8i32) != 0 { return bad_fs(req) }
+go_fs(req)
+} } }
+@export("uv_fs_statfs") pub fn uv_fs_statfs(l: u64, req: u64, path: u64, cb: u64) -> i32 { provide { std.Unsafe } { provide { Win, Uv, Sock } {
+new_fs(l,req,34i32,path,0u64,0i32,0u64,0u64,cb)
+go_fs(req)
+} } }
+@export("uv_fs_opendir") pub fn uv_fs_opendir(l: u64, req: u64, path: u64, cb: u64) -> i32 { provide { std.Unsafe } { provide { Win, Uv, Sock } {
+new_fs(l,req,31i32,path,0u64,0i32,0u64,0u64,cb)
+go_fs(req)
+} } }
+@export("uv_fs_readdir") pub fn uv_fs_readdir(l: u64, req: u64, dir: u64, cb: u64) -> i32 { provide { std.Unsafe } { provide { Win, Uv, Sock } {
+if dir == 0 || load64(dir) == 0 || load64(dir + 16u64) == 0 { return -4071 }
+new_fs(l,req,32i32,0u64,0u64,0i32,dir,0u64,cb)
+go_fs(req)
+} } }
+@export("uv_fs_closedir") pub fn uv_fs_closedir(l: u64, req: u64, dir: u64, cb: u64) -> i32 { provide { std.Unsafe } { provide { Win, Uv, Sock } {
+if dir == 0 { return -4071 }
+new_fs(l,req,33i32,0u64,0u64,0i32,dir,0u64,cb)
+go_fs(req)
+} } }
+@export("uv_fs_scandir_next") pub fn uv_fs_scandir_next(req: u64, out: u64) -> i32 { provide { std.Unsafe } { provide { Win, Uv, Sock } {
+let n = loadl(req + R_RESULT)
+if n < 0 { return n.to_i32() }
+let list = load64(req + R_PTR)
+let at = load64(req + R_A)
+if list == 0 || at >= n.to_u64() { return -4095 }
+store64(req + R_A,at + 1u64)
+store64(out,list + load64(list + at * 16u64))
+storei(out + 8u64,loadi(list + at * 16u64 + 8u64))
+0i32
+} } }
+/// Frees the names that one readdir request handed out.
+priv fn free_names(dir: u64) needs { std.Unsafe, Win } {
+    let n = load64(dir + 24u64)
+    for i in 0u64..n { free_mem(load64(load64(dir) + i * 16u64))
+store64(load64(dir) + i * 16u64,0u64) }
+    store64(dir + 24u64,0u64)
+}
+
+/// Runs a request on the current thread and stores its result.
+priv fn run_fs(req: u64) needs { std.Unsafe, Win } {
+    let kind = loadi(req + R_KIND)
+    let path = load64(req + R_WIDE)
+    let other = load64(req + R_OTHER)
+    let a = load64(req + R_A)
+    let result = 0i64
+    Win.set_error(0u32)
+    if kind == 1 { result = open_path(path,a,load64(req + R_B)) }
+    else if kind == 6 || kind == 7 {
+        result = stat_path(path,req + R_STAT,kind == 6).to_i64()
+        if result == 0 { store64(req + R_PTR,req + R_STAT) }
+    }
+    else if kind == 12 { result = access_path(path,a).to_i64() }
+    else if kind == 13 { result = chmod_path(path,a).to_i64() }
+    else if kind == 10 || kind == 36 { result = touch_path(path,load64(req + R_A),load64(req + R_B),kind == 36).to_i64() }
+    else if kind == 17 { result = unlink_path(path).to_i64() }
+    else if kind == 18 { result = rmdir_path(path).to_i64() }
+    else if kind == 19 { result = made(Win.make_dir(path,0u64) != 0)
+if result != 0 && Win.last_error() == 123 { result = -4071 } }
+    else if kind == 20 || kind == 35 { result = make_temp(req,kind == 35) }
+    else if kind == 21 { result = made(Win.move_file(path,other,1u32) != 0) }
+    else if kind == 22 { result = scan_dir(req,path) }
+    else if kind == 23 { result = made(Win.hard_link(other,path,0u64) != 0) }
+    else if kind == 24 { result = make_link(path,other,a).to_i64() }
+    else if kind == 25 { result = read_link(req,path).to_i64() }
+    else if kind == 28 { result = real_path(req,path).to_i64() }
+    else if kind == 29 { result = copy_path(req,path,other,a).to_i64() }
+    else if kind == 34 { result = disk_info(req,path).to_i64() }
+    else if kind == 31 { result = open_dir(req,path).to_i64() }
+    else if kind == 32 { result = next_entries(a)
+store64(req + R_PTR,a) }
+    else if kind == 33 { if load64(a + 16u64) != 0 && load64(a + 32u64) == 0 { let _ = Win.find_close(load64(a + 16u64)) }
+free_mem(load64(a + 40u64))
+free_mem(a) }
+    else if kind != 26 && kind != 30 { result = run_fd(req,kind,loadi(req + R_FD),a) }
+    storel(req + R_RESULT,result)
+    if result < 0 { store32(req + R_ERRNO,Win.last_error()) }
+}
+/// Fails with a libuv status and the Windows error that callers can read back.
+priv fn refuse(code: u32, status: i32) -> i32 needs { Win } {
+    Win.set_error(code)
+    status
+}
+priv fn made(ok: bool) -> i64 needs { Win } { if ok { 0i64 } else { last_status().to_i64() } }
+
+/// Requests on open descriptors.
+priv fn run_fd(req: u64, kind: i32, fd: i32, a: u64) -> i64 needs { std.Unsafe, Win } {
+    let file = file_of(fd)
+    if file == 0 { return refuse(6u32,-4083i32).to_i64() }
+    if kind == 2 { return if fd > 2 && Win.close_fd(fd) != 0 { -4083i64 } else { 0i64 } }
+    if kind == 3 || kind == 4 { return move_bytes(file,load64(req + R_BUFS),a,loadl(req + R_B),kind == 4) }
+    if kind == 5 { return send_file(file,file_of(load64(req + R_BUFS + 8u64).to_i32() - 1i32),loadl(req + R_B),a) }
+    if kind == 8 {
+        let status = stat_file(file,req + R_STAT,false)
+        if status == 0 { store64(req + R_PTR,req + R_STAT) }
+        return status.to_i64()
+    }
+    if kind == 9 {
+        let p = alloc(8u64)
+        store64(p,a)
+        let ok = Win.set_file_info(file,6i32,p,8u32) != 0
+        free_mem(p)
+        return made(ok)
+    }
+    if kind == 11 { return touch_file(file,a,load64(req + R_B)).to_i64() }
+    if kind == 14 {
+        // Basic info: four times that stay unchanged when zero, then the attributes.
+        let p = alloc(40u64)
+        let ok = Win.file_info(file,0i32,p,40u32) != 0
+        for i in 0u64..4u64 { store64(p + i * 8u64,0u64) }
+        store32(p + 32u64,read_only(load32(p + 32u64),a))
+        ok = ok && Win.set_file_info(file,0i32,p,40u32) != 0
+        free_mem(p)
+        return made(ok)
+    }
+    if kind == 15 || kind == 16 { return made(Win.flush(file) != 0) }
+    if kind == 27 { return 0 }
+    -4054
+}
+/// Reads or writes a buffer list. A negative offset uses and moves the file position.
+priv fn move_bytes(file: u64, buffers: u64, count: u64, offset: i64, write: bool) -> i64 needs { std.Unsafe, Win } {
+    let total = 0i64
+    let old: i64 = 0i64
+    let restore = offset >= 0 && Win.seek(file,0i64,mut old,1u32) != 0
+    let o = alloc(32u64)
+    for i in 0u64..count {
+        let b = buffers + i * 16u64
+        let done: u32 = 0u32
+        if offset >= 0 { storel(o + 16u64,offset + total) }
+        let at = if offset >= 0 { o } else { 0u64 }
+        let ok = if write { Win.write_file(file,load64(b + 8u64),load32(b),mut done,at) } else { Win.read_file_now(file,load64(b + 8u64),load32(b),mut done,at) }
+        if ok == 0 {
+            let code = Win.last_error()
+            if total == 0 && !(!write && (code == 38 || code == 109)) { total = if code == 5 { refuse(1004u32,-4083i32).to_i64() } else { refuse(code,sys_error(code)).to_i64() } }
+            break
+        }
+        total += done.to_i64()
+        if done < load32(b) { break }
+    }
+    free_mem(o)
+    if restore { let back: i64 = 0i64
+let _ = Win.seek(file,old,mut back,0u32) }
+    total
+}
+priv fn send_file(out: u64, input: u64, offset: i64, size: u64) -> i64 needs { std.Unsafe, Win } {
+    if input == 0 { return -4083 }
+    let b = alloc(16u64)
+    let room = if size < 65536 { size } else { 65536u64 }
+    store64(b + 8u64,alloc(room + 1u64))
+    let total = 0i64
+    while total.to_u64() < size {
+        let left = size - total.to_u64()
+        store32(b,(if left < room { left } else { room }).to_u32())
+        let n = move_bytes(input,b,1u64,if offset < 0 { -1i64 } else { offset + total },false)
+        if n <= 0 { if n < 0 && total == 0 { total = n }
+break }
+        store32(b,n.to_u32())
+        let sent = move_bytes(out,b,1u64,-1i64,true)
+        if sent < 0 { total = sent
+break }
+        total += sent
+    }
+    free_mem(load64(b + 8u64))
+    free_mem(b)
+    total
+}
+
+priv fn open_path(path: u64, wanted: u64, mode: u64) -> i64 needs { std.Unsafe, Win } {
+    let flags = (wanted & 0xffffffffu64).to_u32()
+    quiet_crt()
+    let kind = flags & 3u32
+    if kind == 3 { return -4071 }
+    let access = if kind == 0 { 0x120089u32 } else if kind == 1 { 0x120116u32 } else { 0x12019fu32 }
+    // Appending replaces plain write access, which makes every write go to the end.
+    if (flags & 8u32) != 0 { access = (access & 0xfffffffdu32) | 4u32 }
+    let make = flags & 0x700u32
+    let how = if make == 0x100 { 4u32 } else if make == 0x500 || make == 0x700 { 1u32 } else if make == 0x200 || make == 0x600 { 5u32 } else if make == 0x300 { 2u32 } else { 3u32 }
+    let share = if (flags & 0x10000000u32) != 0 { 0u32 } else { 7u32 }
+    let attributes = if (flags & 0x100u32) != 0 && (mode & 128u64) == 0 { 1u32 } else { 128u32 }
+    if (flags & 64u32) != 0 { attributes = attributes | 0x04000000u32
+access = access | 0x10000u32 }
+    if (flags & 0x1000u32) != 0 { attributes = attributes | 256u32 }
+    if (flags & 0x20u32) != 0 { attributes = attributes | 0x08000000u32 } else if (flags & 0x10u32) != 0 { attributes = attributes | 0x10000000u32 }
+    if (flags & 0x02000000u32) != 0 { if (access & 4u32) != 0 && (access & 2u32) != 0 { access = access & 0xfffffffbu32 }
+attributes = attributes | 0x20000000u32 }
+    if (flags & 0x0c000000u32) != 0 { attributes = attributes | 0x80000000u32 }
+    let file = Win.open_file(path,access,share,0u64,how,attributes | 0x02000000u32,0u64)
+    if file == 0xffffffffffffffffu64 {
+        let code = Win.last_error()
+        if code == 80 && (flags & 0x100u32) != 0 && (flags & 0x400u32) == 0 { return -4068 }
+        return sys_error(code).to_i64()
+    }
+    let fd = Win.open_fd(file,(flags & 0xffu32).to_i32())
+    if fd < 0 { let _ = Win.close_handle(file)
+return -4066 }
+    fd.to_i64()
+}
+
+// Windows times count 100 ns from 1601.
+priv const EPOCH: i64 = 116444736000000000i64
+priv fn store_time(at: u64, ticks: i64) needs { std.Unsafe } {
+    let t = ticks - EPOCH
+    let seconds = t / 10000000i64
+    let rest = t % 10000000i64
+    if rest < 0 { rest += 10000000i64
+seconds -= 1i64 }
+    storei(at,seconds.to_i32())
+    storei(at + 4u64,(rest * 100i64).to_i32())
+}
+/// Fills a uv_stat_t from an open file.
+priv fn stat_file(file: u64, out: u64, link: bool) -> i32 needs { std.Unsafe, Win } {
+    let kind = Win.file_type(file)
+    for i in 0u64..16u64 { store64(out + i * 8u64,0u64) }
+    if kind == 2 || kind == 3 {
+        store64(out + 8u64,if kind == 2 { 0x2000u64 } else { 0x1000u64 })
+        store64(out + 16u64,1u64)
+        store64(out + 40u64,if kind == 2 { 0x20u64 << 16u64 } else { 0u64 })
+        return 0
+    }
+    let p = alloc(160u64)
+    let wide = p + 56u64
+    let sizes = p + 96u64
+    if Win.file_basics(file,p) == 0 || Win.file_info(file,0i32,wide,40u32) == 0 || Win.file_info(file,1i32,sizes,24u32) == 0 { let status = last_status()
+free_mem(p)
+return status }
+    let attributes = load32(p)
+    let mode = 0x8000u64
+    let size = load64(sizes + 8u64)
+    if (attributes & 16u32) != 0 { mode = 0x4000u64
+size = 0 }
+    if link && (attributes & 1024u32) != 0 {
+        let target = link_target(file)
+        if target.len() > 0 { mode = 0xa000u64
+size = target.len() }
+    }
+    store64(out,load32(p + 28u64).to_u64())
+    store64(out + 8u64,mode | (if (attributes & 1u32) != 0 { 292u64 } else { 438u64 }))
+    store64(out + 16u64,load32(p + 40u64).to_u64())
+    store64(out + 48u64,(load32(p + 44u64).to_u64() << 32u64) | load32(p + 48u64).to_u64())
+    store64(out + 56u64,size)
+    store64(out + 64u64,4096u64)
+    store64(out + 72u64,load64(sizes) >> 9u64)
+    store_time(out + 96u64,loadl(wide + 8u64))
+    store_time(out + 104u64,loadl(wide + 16u64))
+    store_time(out + 112u64,loadl(wide + 24u64))
+    store_time(out + 120u64,loadl(wide))
+    free_mem(p)
+    0
+}
+priv fn stat_path(path: u64, out: u64, follow: bool) -> i32 needs { std.Unsafe, Win } {
+    let file = Win.open_file(path,128u32,7u32,0u64,3u32,if follow { 0x02000000u32 } else { 0x02200000u32 },0u64)
+    if file != 0xffffffffffffffffu64 {
+        let status = stat_file(file,out,!follow)
+        // Only the NUL device opens as a character device here.
+        if status == 0 && load64(out + 8u64) == 0x2000 { store64(out + 8u64,0x21b6u64)
+store64(out + 40u64,0x150000u64)
+store64(out + 64u64,4096u64) }
+        let _ = Win.close_handle(file)
+        return status
+    }
+    let code = Win.last_error()
+    if code != 5 && code != 32 { return sys_error(code) }
+    // Locked files such as pagefile.sys still show up in their directory listing.
+    let found = alloc(600u64)
+    let search = Win.find_first(path,1i32,found,0i32,0u64,0u32)
+    if search == 0xffffffffffffffffu64 { free_mem(found)
+return sys_error(code) }
+    let _ = Win.find_close(search)
+    let attributes = load32(found)
+    for i in 0u64..16u64 { store64(out + i * 8u64,0u64) }
+    let dir = (attributes & 16u32) != 0
+    store64(out + 8u64,(if dir { 0x4000u64 } else { 0x8000u64 }) | (if (attributes & 1u32) != 0 { 292u64 } else { 438u64 }))
+    store64(out + 16u64,1u64)
+    let size = (load32(found + 28u64).to_u64() << 32u64) | load32(found + 32u64).to_u64()
+    store64(out + 56u64,if dir { 0u64 } else { size })
+    store64(out + 64u64,4096u64)
+    store64(out + 72u64,(size + 4095u64) / 4096u64 * 8u64)
+    for i in 0u64..3u64 {
+        let ticks = (load32(found + 8u64 + i * 8u64).to_u64() << 32u64) | load32(found + 4u64 + i * 8u64).to_u64()
+        store_time(out + (if i == 0 { 120u64 } else if i == 1 { 96u64 } else { 104u64 }),ticks.to_i64())
+    }
+    store64(out + 112u64,load64(out + 104u64))
+    free_mem(found)
+    0
+}
+priv fn access_path(path: u64, mode: u64) -> i32 needs { std.Unsafe, Win } {
+    let a = Win.attributes(path)
+    if a == 0xffffffffu32 { return last_status() }
+    if (mode & 2u64) != 0 && (a & 1u32) != 0 && (a & 16u32) == 0 { refuse(4294963248u32,-4048i32) } else { 0i32 }
+}
+/// The attributes with the read-only bit set from a Unix mode.
+priv fn read_only(attributes: u32, mode: u64) -> u32 {
+    let a = if (mode & 128u64) != 0 { attributes & 0xfffffffeu32 } else { attributes | 1u32 }
+    if a == 0 { 128u32 } else { a }
+}
+priv fn chmod_path(path: u64, mode: u64) -> i32 needs { std.Unsafe, Win } {
+    let a = Win.attributes(path)
+    if a == 0xffffffffu32 || Win.set_attributes(path,read_only(a,mode)) == 0 { last_status() } else { 0i32 }
+}
+/// Converts Unix seconds. NaN keeps the time and infinity means now, as libuv defines them.
+priv fn time_ticks(bits: u64) -> i64 needs { std.Unsafe, Win } {
+    let n = std.f64.from_bits(bits)
+    if n != n { return 0 }
+    if !(n - n == 0.0) { let now: i64 = 0i64
+Win.system_time(mut now)
+return now }
+    (n * 10000000.0).to_i64() + EPOCH
+}
+priv fn touch_file(file: u64, atime: u64, mtime: u64) -> i32 needs { std.Unsafe, Win } {
+    let p = alloc(16u64)
+    storel(p,time_ticks(atime))
+    storel(p + 8u64,time_ticks(mtime))
+    let ok = Win.set_times(file,0u64,p,p + 8u64) != 0
+    free_mem(p)
+    if ok { 0i32 } else { last_status() }
+}
+priv fn touch_path(path: u64, atime: u64, mtime: u64, link: bool) -> i32 needs { std.Unsafe, Win } {
+    let file = Win.open_file(path,256u32,7u32,0u64,3u32,if link { 0x02200000u32 } else { 0x02000000u32 },0u64)
+    if file == 0xffffffffffffffffu64 { return last_status() }
+    let status = touch_file(file,atime,mtime)
+    let _ = Win.close_handle(file)
+    status
+}

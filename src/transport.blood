@@ -1,0 +1,240 @@
+namespace blood_repl
+
+// WinHTTP can complete on any thread, including during a call. The SRW lock at
+// offset zero guards the reference count and completion fields. The VM thread
+// owns the handles, packet queue and message assembly. Never call WinHTTP locked.
+priv const WS_REFS: u64 = 8u64
+priv const WS_ERROR: u64 = 12u64
+priv const WS_PHASE: u64 = 16u64
+priv const WS_WRITTEN: u64 = 20u64
+priv const WS_READ: u64 = 24u64
+priv const WS_RECEIVED: u64 = 28u64
+priv const WS_KIND: u64 = 32u64
+priv const WS_REQUEST: u64 = 40u64
+priv const WS_SOCKET: u64 = 48u64
+priv const WS_READING: u64 = 56u64
+priv const WS_WRITING: u64 = 60u64
+priv const WS_MESSAGE: u64 = 64u64
+priv const WS_LENGTH: u64 = 72u64
+priv const WS_CAPACITY: u64 = 80u64
+priv const WS_QUEUED: u64 = 88u64
+priv const WS_FIRST: u64 = 96u64
+priv const WS_LAST: u64 = 104u64
+priv const WS_REASON: u64 = 112u64
+priv const WS_INPUT: u64 = 240u64
+priv const WS_BLOCK: u64 = 16384u64
+priv const WS_LIMIT: u64 = 16777216u64
+
+/// Each observed handle owns a reference until its last HANDLE_CLOSING notification.
+priv fn ws_release(t: u64) needs { Win, std.Unsafe } {
+    Win.lock(t)
+    let refs = load32(t + WS_REFS) - 1u32
+    store32(t + WS_REFS,refs)
+    Win.unlock(t)
+    if refs != 0 { return }
+    let p = load64(t + WS_FIRST)
+    while p != 0 {
+        let next = load64(p)
+        free_mem(p)
+        p = next
+    }
+    free_mem(load64(t + WS_MESSAGE))
+    free_mem(t)
+}
+
+@export("br_ws_completed")
+pub fn br_ws_completed(_handle: u64, t: u64, status: u32, data: u64, size: u32) {
+    provide { std.Unsafe } { provide { Win } {
+        if t == 0 { return }
+        if status == 0x800u32 { ws_release(t); return }
+        Win.lock(t)
+        if status == 0x200000u32 { store32(t + WS_ERROR,1u32) }
+        else if status == 0x400000u32 { store32(t + WS_PHASE,1u32) }
+        else if status == 0x20000u32 { store32(t + WS_PHASE,2u32) }
+        else if status == 0x100000u32 { store32(t + WS_WRITTEN,1u32) }
+        else if status == 0x80000u32 {
+            // WINHTTP_WEB_SOCKET_STATUS holds a DWORD length and buffer type.
+            if data == 0 || size < 8 { store32(t + WS_ERROR,1u32) }
+            else {
+                store32(t + WS_RECEIVED,load32(data))
+                store32(t + WS_KIND,load32(data + 4u64))
+                store32(t + WS_READ,1u32)
+            }
+        }
+        Win.unlock(t)
+    } }
+}
+
+priv fn ws_observe(t: u64, h: u64) -> bool needs { Win, std.Unsafe } {
+    let callback = own_proc(c"br_ws_completed")
+    let context = t
+    if callback == 0 || Win.ws_set_context(h,45u32,mut context,8u32) == 0 { return false }
+    // Register before starting I/O. Only listen for handles and request completions.
+    if Win.ws_observe(h,callback,0x007e0c00u32,0u64) == 0xffffffffffffffffu64 { return false }
+    Win.lock(t)
+    store32(t + WS_REFS,load32(t + WS_REFS) + 1u32)
+    Win.unlock(t)
+    true
+}
+
+priv fn ws_drop(t: u64) needs { std.Unsafe, Win, Http } {
+    if t == 0 { return }
+    let socket = load64(t + WS_SOCKET)
+    let req = load64(t + WS_REQUEST)
+    if socket != 0 { finish(socket) }
+    if req != 0 { finish(req) }
+    ws_release(t)
+}
+
+priv fn ws_connect(conn: u64, path: str, headers: str, secure: bool) -> u64 needs { std.Unsafe, Win, Http } {
+    let t = alloc(WS_INPUT + WS_BLOCK)
+    if t == 0 { return 0 }
+    store32(t + WS_REFS,1u32)
+    let flags = if secure { 0x00800000u32 } else { 0u32 }
+    let req = Http.begin(conn,std.sys.utf8_to_utf16_nul("GET"),std.sys.utf8_to_utf16_nul(path),0,0,0,flags)
+    store64(t + WS_REQUEST,req)
+    let disabled = 7u32
+    if req == 0 || Http.option(req,63u32,mut disabled,4u32) == 0 ||
+        Win.ws_option(req,114u32,0u64,0u32) == 0 ||
+        (headers.len() != 0 && Win.ws_headers(req,std.sys.utf8_to_utf16_nul(headers),0xffffffffu32,0x20000000u32) == 0) ||
+        !ws_observe(t,req) || Win.ws_start(req,0,0,0,0,0,t) == 0 {
+        ws_drop(t)
+        return 0
+    }
+    t
+}
+
+/// Consume one completion. A callback may publish the next while this one is handled.
+priv fn ws_completion(t: u64, offset: u64) -> i32 needs { std.Unsafe, Win } {
+    Win.lock(t)
+    let result = if load32(t + WS_ERROR) != 0 { -1i32 } else { load32(t + offset).to_i32() }
+    store32(t + offset,0u32)
+    Win.unlock(t)
+    result
+}
+
+priv fn ws_ready(t: u64, mut protocol: [u16]) -> i32 needs { std.Unsafe, Win, Http } {
+    let req = load64(t + WS_REQUEST)
+    let phase = ws_completion(t,WS_PHASE)
+    if phase == 1 {
+        if Http.receive(req,0u64) == 0 { return -1 }
+        phase = ws_completion(t,WS_PHASE)
+    }
+    if phase != 2 { return phase }
+    let status = 0u32
+    let size = 4u32
+    if Win.ws_status(req,0x20000013u32,0,mut status,mut size,0) == 0 || status != 101 { return -1 }
+    let key = std.sys.utf8_to_utf16_nul("Sec-WebSocket-Protocol")
+    size = protocol.len().to_u32() * 2u32
+    if Win.ws_protocol(req,65535u32,key,mut protocol,mut size,0) == 0 {
+        if Win.last_error() != 12150 { return -1 }
+        size = 0u32
+    }
+    let socket = Win.ws_upgrade(req,0u64)
+    store64(t + WS_SOCKET,socket)
+    if socket == 0 || !ws_observe(t,socket) { return -1 }
+    finish(req)
+    store64(t + WS_REQUEST,0u64)
+    1i32 + (size / 2u32).to_i32()
+}
+
+// Packets have a next pointer, byte count, type, then payload. A send keeps
+// its packet pinned through WRITE_COMPLETE, including across session reset.
+priv fn ws_pump(t: u64) -> i32 needs { std.Unsafe, Win } {
+    let socket = load64(t + WS_SOCKET)
+    let done = ws_completion(t,WS_WRITTEN)
+    if done < 0 || socket == 0 { return -1 }
+    let p = load64(t + WS_FIRST)
+    if done != 0 && load32(t + WS_WRITING) != 0 {
+        let next = load64(p)
+        store64(t + WS_FIRST,next)
+        if next == 0 { store64(t + WS_LAST,0u64) }
+        store64(t + WS_QUEUED,load64(t + WS_QUEUED) - 16u64 - load32(p + 8u64).to_u64())
+        free_mem(p)
+        p = next
+        store32(t + WS_WRITING,0u32)
+    }
+    if p != 0 && load32(t + WS_WRITING) == 0 {
+        store32(t + WS_WRITING,1u32)
+        if Win.ws_send(socket,load32(p + 12u64),p + 16u64,load32(p + 8u64)) != 0 { return -1 }
+    }
+    0
+}
+
+priv fn ws_send(t: u64, kind: u32, data: [u8]) -> i32 needs { std.Unsafe, Win } {
+    let queued = load64(t + WS_QUEUED)
+    if data.len() > WS_LIMIT || queued + data.len() + 16u64 > WS_LIMIT || load64(t + WS_SOCKET) == 0 { return -1 }
+    let p = alloc(data.len() + 16u64)
+    if p == 0 { return -1 }
+    store32(p + 8u64,data.len().to_u32())
+    store32(p + 12u64,kind)
+    if data.len() != 0 { let _ = Win.copy_in(p + 16u64,data,data.len()) }
+    let last = load64(t + WS_LAST)
+    store64(if last == 0 { t + WS_FIRST } else { last },p)
+    store64(t + WS_LAST,p)
+    store64(t + WS_QUEUED,queued + 16u64 + data.len())
+    ws_pump(t)
+}
+
+priv fn ws_queued(t: u64) -> i32 needs { std.Unsafe, Win } {
+    if ws_pump(t) != 0 { return -1 }
+    load64(t + WS_QUEUED).to_i32()
+}
+
+priv fn ws_read(t: u64, mut size: u32) -> i32 needs { std.Unsafe, Win } {
+    if ws_pump(t) != 0 { return -1 }
+    if load32(t + WS_READING) == 0 {
+        store32(t + WS_READING,1u32)
+        if Win.ws_receive(load64(t + WS_SOCKET),t + WS_INPUT,WS_BLOCK.to_u32(),0,0) != 0 { return -1 }
+    }
+    let ready = ws_completion(t,WS_READ)
+    if ready <= 0 { return ready }
+    // Only one receive is outstanding. No subsequent completion can reuse the
+    // input buffer or its size and kind until the next call to ws_read.
+    store32(t + WS_READING,0u32)
+    let kind = load32(t + WS_KIND)
+    if kind == 4 { return 3 }
+    let got = load32(t + WS_RECEIVED).to_u64()
+    let length = load64(t + WS_LENGTH)
+    let n = length + got
+    if kind > 3 || n > WS_LIMIT || got > WS_BLOCK { return -1 }
+    let data = load64(t + WS_MESSAGE)
+    if n > load64(t + WS_CAPACITY) {
+        let cap = if n < 8192 { WS_BLOCK } else if n > WS_LIMIT / 2u64 { WS_LIMIT } else { n * 2u64 }
+        let next = alloc(cap)
+        if next == 0 { return -1 }
+        if length != 0 { let _ = Win.copy(next,data,length) }
+        free_mem(data)
+        data = next
+        store64(t + WS_MESSAGE,data)
+        store64(t + WS_CAPACITY,cap)
+    }
+    if got != 0 { let _ = Win.copy(data + length,t + WS_INPUT,got) }
+    store64(t + WS_LENGTH,n)
+    if kind == 1 || kind == 3 { return 0 }
+    size = n.to_u32()
+    if kind == 0 { 1i32 } else { 2i32 }
+}
+
+priv fn ws_take(t: u64, mut out: [u8]) needs { std.Unsafe, Win } {
+    let n = out.len()
+    if n > 0 && load64(t + WS_LENGTH) == n {
+        let _ = Win.copy_out(mut out,load64(t + WS_MESSAGE),n)
+    }
+    store64(t + WS_LENGTH,0u64)
+}
+
+priv fn ws_close_info(t: u64, mut reason: [u8], mut n: u32) -> i32 needs { std.Unsafe, Win } {
+    let socket = load64(t + WS_SOCKET)
+    let code = 0u16
+    let cap = reason.len().to_u32()
+    if socket == 0 || Win.ws_close_code(socket,mut code,mut reason,cap,mut n) != 0 || n > cap { return -1 }
+    if code == 0 { 1005i32 } else { code.to_i32() }
+}
+
+priv fn ws_shutdown(t: u64, code: u16, reason: [u8]) needs { std.Unsafe, Win } {
+    let socket = load64(t + WS_SOCKET)
+    if socket == 0 || reason.len() > 123 { return }
+    if reason.len() != 0 { let _ = Win.copy_in(t + WS_REASON,reason,reason.len()) }
+    let _ = Win.ws_shutdown(socket,code,t + WS_REASON,reason.len().to_u32())
+}

@@ -1,0 +1,28 @@
+namespace blood_repl
+
+// The Windows AES provider defaults to CBC. Each update supplies its own IV.
+priv fn aes_cbc(args: Vec<ps.Value>) -> ps.Return needs { Win } {
+    let .Bytes { data: secret } = args[0] else { return fault("Expected key bytes") }
+    let .Bytes { data: vector } = args[1] else { return fault("Expected IV bytes") }
+    let .Bytes { data } = args[2] else { return fault("Expected data bytes") }
+    if vector.len() != 16 || (secret.len() != 16 && secret.len() != 24 && secret.len() != 32) || data.len() > 67108864 { return fault("Invalid AES input") }
+    let provider = 0u64
+    if Win.open_hash(mut provider,std.sys.utf8_to_utf16_nul("AES"),0u64,0u32) < 0 { return fault("Cannot open AES provider") }
+    defer { let _ = Win.close_hash(provider,0u32) }
+    let key = 0u64
+    if Win.aes_key(provider,mut key,0,0,secret,secret.len().to_u32(),0) < 0 { return fault("Cannot create AES key") }
+    defer { let _ = Win.aes_close(key) }
+    let iv = vector.clone()
+    let cap = data.len() + 16u64
+    let output = Vec.filled<u8>(cap,0u8)
+    let flags = if number_arg(args,4) == 1.0 { 1u32 } else { 0u32 }
+    let n = 0u32
+    let status = if number_arg(args,3) == 1.0 {
+        Win.aes_decrypt(key,data,data.len().to_u32(),0,mut iv,16,mut output,cap.to_u32(),mut n,flags)
+    } else {
+        Win.aes_encrypt(key,data,data.len().to_u32(),0,mut iv,16,mut output,cap.to_u32(),mut n,flags)
+    }
+    if status < 0 || n.to_u64() > cap { return fault("AES operation failed") }
+    output.truncate(n.to_u64())
+    .Value { value: .Bytes { data: move output } }
+}

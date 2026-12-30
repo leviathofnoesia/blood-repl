@@ -1,0 +1,82 @@
+namespace ps
+
+// Keep the public names and their operation numbers in the same order.
+priv const NOS_TYPES: [str; 43] = [
+    "isExternal", "isDate", "isArgumentsObject", "isBigIntObject", "isBooleanObject",
+    "isNumberObject", "isStringObject", "isSymbolObject", "isBoxedPrimitive", "isNativeError",
+    "isRegExp", "isAsyncFunction", "isGeneratorFunction", "isGeneratorObject", "isPromise",
+    "isMap", "isSet", "isMapIterator", "isSetIterator", "isWeakMap", "isWeakSet",
+    "isArrayBuffer", "isDataView", "isSharedArrayBuffer", "isAnyArrayBuffer", "isProxy",
+    "isModuleNamespaceObject", "isArrayBufferView", "isTypedArray",
+    "isUint8Array", "isUint8ClampedArray", "isUint16Array", "isUint32Array",
+    "isInt8Array", "isInt16Array", "isInt32Array", "isFloat16Array", "isFloat32Array",
+    "isFloat64Array", "isBigInt64Array", "isBigUint64Array", "isKeyObject", "isCryptoKey"
+]
+
+priv fn nos_types(mut vm: Vm) -> Slot {
+    let out = nd_obj(mut vm)
+    for i in 0u64..NOS_TYPES.len() { nd_method(mut vm,out,NOS_TYPES[i],1240u64 + i,1u8) }
+    out
+}
+
+// Use the actual heap type, even if JavaScript replaces its prototype or toStringTag.
+priv fn nos_test(mut vm: Vm, op: u64, value: Slot) -> bool
+    needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    if !val_is_obj(value) { return false }
+    let id = val_as_id(value)
+    let kind = vm_obj_kind(vm,id)
+    let p = vm.heap.objs[id.to_u64()].payload.to_u64()
+    if op == 1240 || op == 1265 {
+        let registry = nd_internal(mut vm,if op == 1240 { "externals" } else { "proxyInfo" })
+        if !val_is_obj(registry) { return false }
+        let has = nd_invoke(mut vm,registry,"has",[value])
+        return val_is_bool(has) && val_as_bool(has)
+    }
+    if op >= 1243 && op <= 1248 {
+        if kind != KIND_BOXED_PRIM { return false }
+        let boxed = ops_boxed_inner(vm,id)
+        return match op {
+            1243 => val_is_big(boxed),
+            1244 => val_is_bool(boxed),
+            1245 => val_is_num(boxed),
+            1246 => val_is_str(boxed),
+            1247 => val_is_sym(boxed),
+            _ => true,
+        }
+    }
+    if op == 1251 || op == 1252 {
+        if kind != KIND_CLOSURE { return false }
+        let proto = vm.heap.closures[p].proto_id.to_u64()
+        return if op == 1251 { vm.program.protos[proto].is_async } else { vm.program.protos[proto].is_generator }
+    }
+    if op == 1262 || (op >= 1267 && op <= 1280) {
+        if kind != KIND_TYPED_VIEW { return false }
+        let elem = vm.heap.typed_views[p].elem_kind
+        if op == 1262 { return elem == ELEM_DATA_VIEW }
+        if op == 1267 { return elem != ELEM_ARRAY_BUFFER }
+        if op == 1268 { return elem != ELEM_DATA_VIEW && elem != ELEM_ARRAY_BUFFER }
+        let name = NOS_TYPES[op - 1240u64].clone()
+        return ops_typed_tag(elem) == name[2u64..name.len()]
+    }
+    match op {
+        1241 => kind == KIND_DATE,
+        1242 => kind == KIND_ARGUMENTS,
+        1249 => kind == KIND_ERROR,
+        1250 => kind == KIND_REGEXP,
+        1253 => kind == KIND_GENERATOR || kind == KIND_ASYNC_GENERATOR,
+        1254 => kind == KIND_PROMISE || kind == KIND_COMBINATOR,
+        1255 => kind == KIND_MAP,
+        1256 => kind == KIND_SET,
+        1257 => kind == KIND_ITER && vm.heap.iters[p].kind == ITER_MAP,
+        1258 => kind == KIND_ITER && vm.heap.iters[p].kind == ITER_SET,
+        1259 => kind == KIND_WEAKMAP,
+        1260 => kind == KIND_WEAKSET,
+        1261 => kind == KIND_STORAGE && bi_core_class_tag(mut vm,value) != "SharedArrayBuffer",
+        1263 => bi_core_class_tag(mut vm,value) == "SharedArrayBuffer",
+        1264 => kind == KIND_STORAGE || bi_core_class_tag(mut vm,value) == "SharedArrayBuffer",
+        1266 => kind == KIND_NAMESPACE || bi_core_class_tag(mut vm,value) == "Module",
+        1281 => bi_core_class_tag(mut vm,value) == "KeyObject",
+        1282 => bi_core_class_tag(mut vm,value) == "CryptoKey",
+        _ => false,
+    }
+}

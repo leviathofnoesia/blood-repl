@@ -1,0 +1,213 @@
+namespace ps
+
+priv fn nh_diag_module(mut vm: Vm) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    let out = nd_obj(mut vm)
+    let channels = nh_map(mut vm)
+    nh_reg(mut vm,"channels",channels)
+    let _ = nh_class(mut vm,out,"Channel",1940,[
+        ("subscribe",1941,1),("unsubscribe",1942,1),("bindStore",1943,2),
+        ("unbindStore",1944,1),("publish",1945,1),("runStores",1946,2),("withStoreScope",1947,1)
+    ])
+    let _ = nh_class(mut vm,SLOT_UNDEF,"TracingChannel",1970,[
+        ("subscribe",1972,1),("unsubscribe",1973,1),("traceSync",1974,1),
+        ("tracePromise",1975,1),("traceCallback",1976,1)
+    ])
+    let _ = nh_class(mut vm,out,"BoundedChannel",1971,[
+        ("subscribe",1972,1),("unsubscribe",1973,1),("run",1977,2),("withScope",1978,1)
+    ])
+    for name in ["Channel","TracingChannel","BoundedChannel"] {
+        let proto = nh_lookup(mut vm,name)
+        let op = if name == "Channel" { 1948i64 } else { 1979i64 }
+        bi_core_getter(mut vm,val_as_id(proto),"hasSubscribers",BI_GLOBAL_FN,op,0u32,0i64)
+    }
+    nd_method(mut vm,out,"channel",1950,1)
+    nd_method(mut vm,out,"hasSubscribers",1951,1)
+    nd_method(mut vm,out,"subscribe",1952,2)
+    nd_method(mut vm,out,"unsubscribe",1953,2)
+    nd_method(mut vm,out,"tracingChannel",1980,1)
+    nd_method(mut vm,out,"boundedChannel",1981,1)
+    out
+}
+
+priv fn nh_channel(mut vm: Vm, name: Slot, cache: bool) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    let channels = nh_lookup(mut vm,"channels")
+    if cache {
+        if !val_is_str(name) && !val_is_sym(name) {
+            let bad = nd_internal(mut vm,"badType")
+            let key = nd_str(mut vm,"channel")
+            let what = nd_str(mut vm,"of type string or symbol")
+            let e = nd_call(mut vm,bad,SLOT_UNDEF,[key,what,name])
+            vm_throw(mut vm,e)
+            return SLOT_UNDEF
+        }
+        let found = nh_find(mut vm,channels,name,BI_MP_GET)
+        if !val_is_undef(found) { return found }
+    }
+    let channel = nh_instance(mut vm,"Channel")
+    nd_set(mut vm,channel,"_subscribers",SLOT_UNDEF)
+    nd_set(mut vm,channel,"_stores",SLOT_UNDEF)
+    nd_set(mut vm,channel,"name",name)
+    if cache { nh_put(mut vm,channels,name,channel) }
+    channel
+}
+
+priv fn nh_later(mut vm: Vm, err: Slot) needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    let tick = nd_internal(mut vm,"nextTick")
+    let raise = nd_func(mut vm,"",1954,1)
+    let _ = nd_call(mut vm,tick,SLOT_UNDEF,[raise,err])
+}
+
+priv fn nh_subscribers(mut vm: Vm, channel: Slot) -> Vec<Slot> needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    let subs = nd_get(mut vm,channel,"_subscribers")
+    if val_is_nullish(subs) { return [] }
+    bi_core_array_like(mut vm,subs) ?? []
+}
+
+priv fn nh_publish(mut vm: Vm, channel: Slot, data: Slot) needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    let name = nd_get(mut vm,channel,"name")
+    // Copy-on-write subscriptions let callbacks remove themselves during publication.
+    for f in nh_subscribers(mut vm,channel) {
+        let r = nd_call(mut vm,f,SLOT_UNDEF,[data,name])
+        if !vm.has_exception && val_is_obj(r) {
+            if prom_is_promise(vm,r) {
+                let reject = nd_func(mut vm,"",1955,1)
+                let _ = prom_then_call(mut vm,r,[reject],true)
+            } else {
+                let then_fn = nd_get(mut vm,r,"then")
+                if !val_is_nullish(then_fn) {
+                    let reject = nd_func(mut vm,"",1955,1)
+                    let _ = nd_call(mut vm,then_fn,r,[SLOT_UNDEF,reject])
+                }
+            }
+        }
+        if vm.has_exception {
+            let err = nh_catch(mut vm)
+            nh_later(mut vm,err)
+        }
+        if vm.has_fatal { break }
+    }
+}
+
+priv fn nh_stores(mut vm: Vm, channel: Slot, data: Slot, f: Slot, receiver: Slot, args: Vec<Slot>) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    let stores = nd_get(mut vm,channel,"_stores")
+    let pairs = nh_pairs(mut vm,stores)
+    if pairs.len() == 0 {
+        nh_publish(mut vm,channel,data)
+        return nd_call(mut vm,f,receiver,args)
+    }
+    let call = nd_obj(mut vm)
+    nd_set(mut vm,call,"channel",channel)
+    nd_set(mut vm,call,"data",data)
+    nd_set(mut vm,call,"fn",f)
+    nd_set(mut vm,call,"receiver",receiver)
+    let tail = vm_args_array(mut vm,args,0)
+    nd_set(mut vm,call,"args",tail)
+    let run = nd_closure(mut vm,"",1956,0,call)
+    for pair in pairs {
+        let step = nd_obj(mut vm)
+        nd_set(mut vm,step,"data",data)
+        nd_set(mut vm,step,"next",run)
+        nd_set(mut vm,step,"store",pair.0)
+        nd_set(mut vm,step,"map",pair.1)
+        run = nd_closure(mut vm,"",1957,0,step)
+    }
+    nd_call(mut vm,run,SLOT_UNDEF,[])
+}
+
+priv fn nh_channel_call(mut vm: Vm, op: u64, owner: Slot, args: Vec<Slot>, ctor: bool) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    let a = bi_core_arg(args,0)
+    let b = bi_core_arg(args,1)
+    if op == 1940 {
+        if !ctor { vm_throw_type(mut vm,"Channel requires new"); return SLOT_UNDEF }
+        return nh_channel(mut vm,a,false)
+    }
+    if op == 1951 {
+        let channels = nh_lookup(mut vm,"channels")
+        let ch = nh_find(mut vm,channels,a,BI_MP_GET)
+        if val_is_undef(ch) { return SLOT_FALSE }
+        return nd_get(mut vm,ch,"hasSubscribers")
+    }
+    if op >= 1950 && op <= 1953 {
+        let ch = nh_channel(mut vm,a,true)
+        if op == 1950 { return ch }
+        return nd_invoke(mut vm,ch,if op == 1952 { "subscribe" } else { "unsubscribe" },[b])
+    }
+    if op == 1954 { vm_throw(mut vm,a); return SLOT_UNDEF }
+    if op == 1955 { nh_later(mut vm,a); return SLOT_UNDEF }
+    if op == 1956 || op == 1957 {
+        let env = nd_env(vm)
+        let data = nd_get(mut vm,env,"data")
+        if op == 1956 {
+            let ch = nd_get(mut vm,env,"channel")
+            let f = nd_get(mut vm,env,"fn")
+            let receiver = nd_get(mut vm,env,"receiver")
+            let values = nd_get(mut vm,env,"args")
+            let tail = bi_core_array_like(mut vm,values) ?? []
+            nh_publish(mut vm,ch,data)
+            return nd_call(mut vm,f,receiver,tail)
+        }
+        let store = nd_get(mut vm,env,"store")
+        let map_fn = nd_get(mut vm,env,"map")
+        let next = nd_get(mut vm,env,"next")
+        let v = if ops_truthy(vm,map_fn) { nd_call(mut vm,map_fn,SLOT_UNDEF,[data]) } else { data }
+        if vm.has_exception {
+            let err = nh_catch(mut vm)
+            nh_later(mut vm,err)
+            return nd_call(mut vm,next,SLOT_UNDEF,[])
+        }
+        return nd_invoke(mut vm,store,"run",[v,next])
+    }
+    if op == 1958 {
+        let undo = nd_env(vm)
+        let pairs = nh_pairs(mut vm,undo)
+        for i in 0u64..pairs.len() {
+            let pair = pairs[pairs.len()-1u64-i]
+            let _ = nd_invoke(mut vm,pair.0,"enterWith",[pair.1])
+        }
+        return SLOT_UNDEF
+    }
+    if op == 1941 || op == 1942 {
+        if op == 1941 && !nh_check(mut vm,a,"subscription") { return SLOT_UNDEF }
+        let subs = nh_subscribers(mut vm,owner)
+        let id = bi_core_new_array(mut vm)
+        let removed = false
+        for f in subs {
+            if op == 1942 && !removed && f.raw == a.raw { removed = true }
+            else { bi_core_array_push(mut vm,id,f) }
+        }
+        if op == 1941 { bi_core_array_push(mut vm,id,a) }
+        if removed || op == 1941 { nd_set(mut vm,owner,"_subscribers",val_obj(id)) }
+        return if op == 1941 { SLOT_UNDEF } else { val_bool(removed) }
+    }
+    if op == 1945 { nh_publish(mut vm,owner,a); return SLOT_UNDEF }
+    if op == 1946 { return nh_stores(mut vm,owner,a,b,bi_core_arg(args,2),nh_tail(args,3)) }
+    let stores = nd_get(mut vm,owner,"_stores")
+    if op == 1943 {
+        if val_is_nullish(stores) {
+            stores = nh_map(mut vm)
+            nd_set(mut vm,owner,"_stores",stores)
+        }
+        nh_put(mut vm,stores,a,b)
+        return SLOT_UNDEF
+    }
+    if op == 1944 {
+        if val_is_nullish(stores) { return SLOT_FALSE }
+        return nh_find(mut vm,stores,a,BI_MP_DELETE)
+    }
+    if op == 1948 {
+        let subs = nh_subscribers(mut vm,owner)
+        if subs.len() != 0 { return SLOT_TRUE }
+        if val_is_nullish(stores) { return SLOT_FALSE }
+        let size = bi_col_map_size(mut vm,stores)
+        return val_bool(ops_truthy(vm,size))
+    }
+    let undo = nh_map(mut vm)
+    for pair in nh_pairs(mut vm,stores) {
+        let previous = nd_invoke(mut vm,pair.0,"getStore",[])
+        nh_put(mut vm,undo,pair.0,previous)
+        let v = if ops_truthy(vm,pair.1) { nd_call(mut vm,pair.1,SLOT_UNDEF,[a]) } else { a }
+        let _ = nd_invoke(mut vm,pair.0,"enterWith",[v])
+    }
+    nh_publish(mut vm,owner,a)
+    nh_scope(mut vm,1958,undo)
+}

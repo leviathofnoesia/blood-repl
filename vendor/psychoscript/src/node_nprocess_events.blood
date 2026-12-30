@@ -1,0 +1,160 @@
+namespace ps
+
+priv fn nps_events(mut vm: Vm, p: Slot, ctx: Slot, allowed: bool) needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    let finalization = nd_obj(mut vm)
+    nps_member(mut vm,finalization,"register",3261,2,ctx)
+    nps_member(mut vm,finalization,"registerBeforeExit",3262,2,ctx)
+    nps_member(mut vm,finalization,"unregister",3263,1,ctx)
+    nd_set(mut vm,p,"finalization",finalization)
+    let uncaught = nd_closure(mut vm,"uncaught",3255,1,ctx)
+    let internals = vm.hooks[4u64]
+    nd_set(mut vm,internals,"uncaught",uncaught)
+    if allowed {
+        let watched = nd_obj(mut vm)
+        nd_set(mut vm,ctx,"watched",watched)
+        for pair in [("newListener",3265u64),("removeListener",3266u64)] {
+            let name = nd_str(mut vm,pair.0)
+            let callback = nd_closure(mut vm,pair.0,pair.1,1u8,ctx)
+            let _ = nd_invoke(mut vm,p,"on",[name,callback])
+        }
+    }
+}
+
+priv fn nps_exit(mut vm: Vm, p: Slot, code: Slot) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    if !val_is_undef(code) { nd_set(mut vm,p,"exitCode",code) }
+    let current = nd_get(mut vm,p,"_exiting")
+    if !ops_truthy(vm,current) {
+        nd_set(mut vm,p,"_exiting",SLOT_TRUE)
+        let event = nd_str(mut vm,"exit")
+        let status = nd_get(mut vm,p,"exitCode")
+        let _ = nd_invoke(mut vm,p,"emit",[event,if ops_truthy(vm,status) { status } else { val_u32(0) }])
+        nd_set(mut vm,p,"_exiting",SLOT_FALSE)
+        if vm.has_exception || vm.has_fatal { return SLOT_UNDEF }
+    }
+    let status = nd_get(mut vm,p,"exitCode")
+    let text = if val_is_nullish(status) { "0" } else { nd_text(mut vm,status) }
+    nps_fail(mut vm,"Error","ERR_PROCESS_EXIT","process.exit($text) ended this submission")
+}
+
+priv fn nps_capture(mut vm: Vm, ctx: Slot, op: u64, a: Slot) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    let capture = nd_get(mut vm,ctx,"capture")
+    if op == 3258 { return val_bool(!val_is_null(capture)) }
+    if op == 3255 {
+        if ops_is_callable(vm,capture) {
+            let _ = nd_call(mut vm,capture,SLOT_UNDEF,[a])
+            return SLOT_TRUE
+        }
+        let p = nd_get(mut vm,ctx,"p")
+        let event = nd_str(mut vm,"uncaughtException")
+        let monitor = nd_str(mut vm,"uncaughtExceptionMonitor")
+        let _ = nd_invoke(mut vm,p,"emit",[monitor,a,event])
+        return nd_invoke(mut vm,p,"emit",[event,a,event])
+    }
+    if op == 3256 {
+        if !val_is_null(a) && !ops_is_callable(vm,a) { return nps_bad_type(mut vm,"fn","of type function or null",a) }
+        if !val_is_null(a) && !val_is_null(capture) {
+            return nps_fail(mut vm,"Error","ERR_UNCAUGHT_EXCEPTION_CAPTURE_ALREADY_SET","`process.setupUncaughtExceptionCapture()` was called while a capture callback was already active")
+        }
+        nd_set(mut vm,ctx,"capture",a)
+    } else if op == 3257 {
+        if !nps_validate(mut vm,"fn",a,"fn") { return SLOT_UNDEF }
+        let pair = nd_obj(mut vm)
+        nd_set(mut vm,pair,"capture",capture)
+        nd_set(mut vm,pair,"callback",a)
+        let invoke = nd_closure(mut vm,"capture",3259,1,pair)
+        nd_set(mut vm,ctx,"capture",invoke)
+    } else {
+        let f = nd_get(mut vm,ctx,"callback")
+        let handled = nd_call(mut vm,f,SLOT_UNDEF,[a])
+        if handled.raw == SLOT_TRUE.raw { return SLOT_TRUE }
+        if ops_is_callable(vm,capture) { return nd_call(mut vm,capture,SLOT_UNDEF,[a]) }
+    }
+    SLOT_UNDEF
+}
+
+priv fn nps_finalization(mut vm: Vm, ctx: Slot, op: u64, a: Slot, b: Slot) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    if op == 3264 {
+        let f = nd_get(mut vm,ctx,"fn")
+        let target = nd_get(mut vm,ctx,"target")
+        let event = nd_get(mut vm,ctx,"event")
+        return nd_call(mut vm,f,SLOT_UNDEF,[target,event])
+    }
+    let p = nd_get(mut vm,ctx,"p")
+    let event = nd_str(mut vm,if op == 3262 { "beforeExit" } else { "exit" })
+    let handles = nd_get(mut vm,ctx,"registrations")
+    if op == 3263 {
+        if !val_is_undef(handles) {
+            let callback = nd_invoke(mut vm,handles,"get",[a])
+            if ops_is_callable(vm,callback) {
+                let _ = nd_invoke(mut vm,p,"off",[event,callback])
+                let _ = nd_invoke(mut vm,handles,"delete",[a])
+            }
+        }
+        return SLOT_UNDEF
+    }
+    if !nps_validate(mut vm,"fn",b,"fn") { return SLOT_UNDEF }
+    let entry = nd_obj(mut vm)
+    nd_set(mut vm,entry,"fn",b)
+    nd_set(mut vm,entry,"event",event)
+    nd_set(mut vm,entry,"target",a)
+    let callback = nd_closure(mut vm,"run",3264,0,entry)
+    if op == 3261 {
+        if val_is_undef(handles) {
+            let map = nd_global(mut vm,"WeakMap")
+            handles = nd_new(mut vm,map,[])
+            nd_set(mut vm,ctx,"registrations",handles)
+        }
+        let _ = nd_invoke(mut vm,handles,"set",[a,callback])
+    }
+    let _ = nd_invoke(mut vm,p,"on",[event,callback])
+    SLOT_UNDEF
+}
+
+priv fn nps_watch(mut vm: Vm, ctx: Slot, op: u64, a: Slot, b: Slot) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    let p = nd_get(mut vm,ctx,"p")
+    if op == 3267 {
+        if val_is_num(a) && val_as_num(a) == 13.0 {
+            let signal = nd_get(mut vm,ctx,"signal")
+            let _ = nd_invoke(mut vm,p,"emit",[signal,signal,b])
+        }
+        return SLOT_UNDEF
+    }
+    if !val_is_str(a) { return SLOT_UNDEF }
+    let name = nd_text(mut vm,a)
+    if name != "SIGINT" && name != "SIGBREAK" && name != "SIGHUP" { return SLOT_UNDEF }
+    let watched = nd_get(mut vm,ctx,"watched")
+    let old = nd_get(mut vm,watched,name)
+    if op == 3265 && val_is_undef(old) {
+        let state = nd_obj(mut vm)
+        nd_set(mut vm,state,"signal",a)
+        nd_set(mut vm,state,"p",p)
+        let handler = nd_closure(mut vm,"signal",3267,2,state)
+        let events = nd_load(mut vm,"internal/loop")
+        let number = nps_signal(mut vm,a)
+        let result = nd_invoke(mut vm,events,"open",[val_u32(7),number,handler])
+        let id = nps_ok(mut vm,result,"uv_signal_start",SLOT_UNDEF,SLOT_UNDEF)
+        if !vm.has_exception && !vm.has_fatal { nd_set(mut vm,watched,name,id) }
+    } else if op == 3266 && !val_is_undef(old) {
+        let count = nd_invoke(mut vm,p,"listenerCount",[a])
+        if !ops_truthy(vm,count) {
+            let events = nd_load(mut vm,"internal/loop")
+            let _ = nd_invoke(mut vm,events,"close",[old])
+            nd_set(mut vm,watched,name,SLOT_UNDEF)
+        }
+    }
+    SLOT_UNDEF
+}
+
+priv fn nps_event_call(mut vm: Vm, ctx: Slot, op: u64, args: Vec<Slot>) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    let a = bi_core_arg(args,0)
+    let b = bi_core_arg(args,1)
+    if op >= 3265 { return nps_watch(mut vm,ctx,op,a,b) }
+    if op >= 3261 { return nps_finalization(mut vm,ctx,op,a,b) }
+    if op >= 3255 { return nps_capture(mut vm,ctx,op,a) }
+    let p = nd_get(mut vm,ctx,"p")
+    if op == 3254 { return nps_fail(mut vm,"Error","ERR_PROCESS_EXIT","process.abort() ended this submission") }
+    if op == 3253 { return nd_invoke(mut vm,p,"exit",[a]) }
+    if op == 3252 { return nps_exit(mut vm,p,a) }
+    if op == 3251 { return nps_deliver_warning(mut vm,p,a) }
+    nps_warning(mut vm,p,ctx,a,b,bi_core_arg(args,2))
+}

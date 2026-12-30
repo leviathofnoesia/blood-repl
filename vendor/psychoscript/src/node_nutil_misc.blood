@@ -1,0 +1,184 @@
+namespace ps
+
+// Error rows arrive from the Blood host as triples (number, name, message).
+priv fn nutil_errors(mut vm: Vm, state: Slot) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    let cached = nd_get(mut vm,state,"errors")
+    if val_is_obj(cached) { return cached }
+    let rows = nd_host(mut vm,"errors",[])
+    let ctor = nd_global(mut vm,"Map")
+    let table = nd_new(mut vm,ctor,[])
+    let i = 0u64
+    while i + 2u64 < nutil_len(vm,rows) {
+        let code = nutil_item(vm,rows,i)
+        let name = nutil_item(vm,rows,i+1u64)
+        let message = nutil_item(vm,rows,i+2u64)
+        let entry = nutil_list(mut vm,[name,message])
+        let _ = nd_invoke(mut vm,table,"set",[code,entry])
+        i += 3u64
+    }
+    nd_set(mut vm,state,"errors",table)
+    table
+}
+
+priv fn nutil_errno(mut vm: Vm, op: u64, args: Vec<Slot>, state: Slot) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    let table = nutil_errors(mut vm,state)
+    if op == 2909 {
+        let ctor = nd_global(mut vm,"Map")
+        return nd_new(mut vm,ctor,[table])
+    }
+    let err = bi_core_arg(args,0u64)
+    if !val_is_num(err) { return nutil_bad(mut vm,"badType","err",err,"of type number") }
+    let x = val_as_num(err)
+    if !std.f64.is_finite(x) || x >= 0.0 || x < -9007199254740991.0 || x.trunc() != x {
+        return nutil_bad(mut vm,"badRange","err",err,"a negative integer")
+    }
+    let entry = nd_invoke(mut vm,table,"get",[err])
+    let found = nutil_item(vm,entry,if op == 2911 { 1u64 } else { 0u64 })
+    if op >= 2910 { return found }
+    let code = if val_is_undef(found) { "Unknown system error " } else { nd_text(mut vm,found) }
+    if val_is_undef(found) { code.push(nd_text(mut vm,err)) }
+    let syscall = bi_core_arg(args,1u64)
+    let address = bi_core_arg(args,2u64)
+    let port = bi_core_arg(args,3u64)
+    let extra = bi_core_arg(args,4u64)
+    let sys = nd_text(mut vm,syscall)
+    let msg = "$sys $code"
+    let show_port = op == 2901 && ops_truthy(vm,port) && (ops_to_number(mut vm,port) ?? 0.0) > 0.0
+    if ops_truthy(vm,address) || show_port {
+        msg.push(" ")
+        msg.push(nd_text(mut vm,address))
+    }
+    if show_port { msg.push(":"); msg.push(nd_text(mut vm,port)) }
+    if op == 2901 && ops_truthy(vm,extra) { msg.push(" - Local ("); msg.push(nd_text(mut vm,extra)); msg.push(")") }
+    let error = vm_make_error(mut vm,"Error",msg)
+    vm.stack.push(error)
+    nd_set(mut vm,error,"errno",err)
+    nutil_put(mut vm,error,"code",code)
+    nd_set(mut vm,error,"syscall",syscall)
+    if op == 2901 {
+        nd_set(mut vm,error,"address",address)
+        if ops_truthy(vm,port) { nd_set(mut vm,error,"port",port) }
+    }
+    error
+}
+
+priv fn nutil_deprecate(mut vm: Vm, f: Slot, message: Slot, code: Slot, state: Slot) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    let env = nd_obj(mut vm)
+    nd_set(mut vm,env,"fn",f)
+    nd_set(mut vm,env,"message",message)
+    nd_set(mut vm,env,"code",code)
+    nd_set(mut vm,env,"state",state)
+    let packed = ((val_as_id(env).to_u64()+1u64) << 16u64) | 2936u64
+    let out = nd_ctor(mut vm,"out",packed,0u8)
+    let object = nd_global(mut vm,"Object")
+    let _ = nd_invoke(mut vm,object,"setPrototypeOf",[out,f])
+    let proto = nd_get(mut vm,f,"prototype")
+    if ops_truthy(vm,proto) { nd_set(mut vm,out,"prototype",proto) }
+    out
+}
+
+priv fn nutil_warn(mut vm: Vm, env: Slot, receiver: Slot, args: Vec<Slot>, ctor: bool) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    let f = nd_get(mut vm,env,"fn")
+    let done = nd_get(mut vm,env,"done")
+    if !ops_truthy(vm,done) {
+        let process = nd_load(mut vm,"process")
+        let silent = nd_get(mut vm,process,"noDeprecation")
+        if !ops_truthy(vm,silent) {
+            nd_set(mut vm,env,"done",SLOT_TRUE)
+            let code = nd_get(mut vm,env,"code")
+            let warned = false
+            if ops_truthy(vm,code) {
+                let state = nd_get(mut vm,env,"state")
+                let seen = nd_get(mut vm,state,"warned")
+                if val_is_undef(seen) {
+                    let set = nd_global(mut vm,"Set")
+                    seen = nd_new(mut vm,set,[])
+                    nd_set(mut vm,state,"warned",seen)
+                }
+                let prior = nd_invoke(mut vm,seen,"has",[code])
+                warned = ops_truthy(vm,prior)
+                let _ = nd_invoke(mut vm,seen,"add",[code])
+            }
+            if !warned {
+                let msg = nd_get(mut vm,env,"message")
+                let kind = nd_str(mut vm,"DeprecationWarning")
+                let _ = nd_invoke(mut vm,process,"emitWarning",[msg,kind,code])
+            }
+        }
+    }
+    if ctor { nd_new(mut vm,f,args) } else { nd_call(mut vm,f,receiver,args) }
+}
+
+priv fn nutil_debug(mut vm: Vm, name: Slot, cb: Slot, state: Slot) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    let section = nd_invoke(mut vm,name,"toUpperCase",[])
+    let env = nd_obj(mut vm)
+    nd_set(mut vm,env,"section",section)
+    nd_set(mut vm,env,"state",state)
+    let log = nd_closure(mut vm,"log",2937u64,0u8,env)
+    if !val_is_nullish(cb) { let _ = nd_call(mut vm,cb,SLOT_UNDEF,[log]) }
+    let getter = nd_closure(mut vm,"get",2938u64,0u8,env)
+    let key = str_intern(mut vm.strs,"enabled")
+    let index = heap_alloc_accessor(mut vm.heap,getter,SLOT_UNDEF)
+    obj_define_prop(mut vm.heap,val_as_id(log),key,false,Slot { raw: index.to_u64() },PROP_DEFAULT | PROP_ACCESSOR)
+    log
+}
+
+// NODE_DEBUG accepts comma-separated, case-insensitive section globs.
+priv fn nutil_debug_match(pattern: str, section: str) -> bool {
+    let i = 0u64
+    let j = 0u64
+    let star = pattern.len()
+    let retry = 0u64
+    while j < section.len() {
+        if i < pattern.len() && pattern.byte(i) == 42 {
+            star = i
+            retry = j
+            i += 1u64
+        } else if i < pattern.len() && pattern.byte(i) == section.byte(j) {
+            i += 1u64
+            j += 1u64
+        } else if star < pattern.len() {
+            i = star+1u64
+            retry += 1u64
+            j = retry
+        } else { return false }
+    }
+    while i < pattern.len() && pattern.byte(i) == 42 { i += 1u64 }
+    i == pattern.len()
+}
+
+priv fn nutil_log(mut vm: Vm, op: u64, env: Slot, args: Vec<Slot>) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    let state = nd_get(mut vm,env,"state")
+    let label = nd_get(mut vm,env,"section")
+    let name = nd_text(mut vm,label)
+    let cache = "debug:$name"
+    let active = nd_get(mut vm,state,cache)
+    if val_is_undef(active) {
+        let allowed = nd_internal(mut vm,"canProcess")
+        active = SLOT_FALSE
+        if ops_truthy(vm,allowed) {
+            let process = nd_load(mut vm,"process")
+            let vars = nd_get(mut vm,process,"env")
+            let debug = nd_get(mut vm,vars,"NODE_DEBUG")
+            if val_is_str(debug) {
+                let upper = nd_invoke(mut vm,debug,"toUpperCase",[])
+                let patterns = nd_text(mut vm,upper)
+                for p in patterns.split(",") {
+                    if p.len() > 0 && nutil_debug_match(std.text.trim(p),name) { active = SLOT_TRUE; break }
+                }
+            }
+        }
+        nd_set(mut vm,state,cache,active)
+    }
+    if op == 2938 { return active }
+    if ops_truthy(vm,active) {
+        let console = nd_global(mut vm,"console")
+        let process = nd_load(mut vm,"process")
+        let pid = nd_get(mut vm,process,"pid")
+        let inspect = nd_load(mut vm,"internal/inspect")
+        let msg = nd_invoke(mut vm,inspect,"format",args)
+        let fmt = nd_str(mut vm,"%s %d: %s")
+        let _ = nd_invoke(mut vm,console,"error",[fmt,label,pid,msg])
+    }
+    SLOT_UNDEF
+}

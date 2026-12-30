@@ -1,0 +1,211 @@
+namespace ps
+
+priv fn nerr_setup(mut vm: Vm) {
+    let internals = vm.hooks[4u64]
+    nd_method(mut vm, internals, "received", 6800u64, 1u8)
+    nd_method(mut vm, internals, "coded", 6801u64, 4u8)
+    nd_method(mut vm, internals, "badType", 6802u64, 3u8)
+    nd_method(mut vm, internals, "badValue", 6803u64, 2u8)
+    nd_method(mut vm, internals, "badRange", 6804u64, 3u8)
+    nd_method(mut vm, internals, "failed", 6805u64, 1u8)
+    nd_method(mut vm, internals, "systemError", 6806u64, 4u8)
+    nd_method(mut vm, internals, "abortError", 6807u64, 1u8)
+    let need = nd_obj(mut vm)
+    nd_method(mut vm, need, "fn", 6810u64, 2u8)
+    nd_method(mut vm, need, "string", 6811u64, 2u8)
+    nd_method(mut vm, need, "object", 6812u64, 2u8)
+    nd_method(mut vm, need, "bool", 6813u64, 2u8)
+    nd_method(mut vm, need, "number", 6814u64, 4u8)
+    nd_method(mut vm, need, "int", 6815u64, 2u8)
+    nd_method(mut vm, need, "signal", 6816u64, 1u8)
+    nd_set(mut vm, internals, "need", need)
+}
+
+priv fn nerr_inspect(mut vm: Vm, value: Slot, shallow: bool) -> str needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    let util = nd_load(mut vm,"util")
+    let args: Vec<Slot> = [value]
+    if shallow {
+        let options = nd_obj(mut vm)
+        nd_set(mut vm,options,"depth",val_num(-1.0))
+        args.push(options)
+    }
+    let desc = nd_invoke(mut vm,util,"inspect",args)
+    nd_text(mut vm,desc)
+}
+
+priv fn nerr_string(mut vm: Vm, value: Slot) -> str needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    if val_is_sym(value) {
+        let convert = nd_global(mut vm,"String")
+        let repr = nd_call(mut vm,convert,SLOT_UNDEF,[value])
+        return nd_text(mut vm,repr)
+    }
+    let repr = nd_text(mut vm,value)
+    if val_is_big(value) { "${repr}n" } else { repr }
+}
+
+priv fn nerr_received(mut vm: Vm, value: Slot) -> str needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    if val_is_nullish(value) { let desc = nd_text(mut vm,value); return " Received ${desc}" }
+    if ops_is_callable(vm,value) {
+        let name = nd_get(mut vm,value,"name")
+        let desc = nd_text(mut vm,name); return " Received function ${desc}"
+    }
+    if val_is_obj(value) {
+        let cls = nd_get(mut vm,value,"constructor")
+        if !val_is_nullish(cls) {
+            let name = nd_get(mut vm,cls,"name")
+            if ops_truthy(vm,name) { let desc = nd_text(mut vm,name); return " Received an instance of ${desc}" }
+        }
+        let desc = nerr_inspect(mut vm,value,true); return " Received ${desc}"
+    }
+    let ty = val_str(ops_typeof(mut vm,value))
+    let kind = nd_text(mut vm,ty)
+    let repr = if val_is_str(value) {
+        let n = nd_get(mut vm,value,"length")
+        if val_as_num(n) > 28.0 {
+            let part = nd_invoke(mut vm,value,"slice",[val_num(0.0),val_num(25.0)])
+            let desc = nd_text(mut vm,part); "'${desc}...'"
+        } else { let desc = nd_text(mut vm,value); "'${desc}'" }
+    } else { nerr_string(mut vm,value) }
+    " Received type ${kind} (${repr})"
+}
+
+priv fn nerr_make(mut vm: Vm, kind: str, code: str, message: str) -> Slot {
+    let err = vm_make_error(mut vm,kind,message)
+    vm.stack.push(err)
+    let tag = nd_str(mut vm,code)
+    nd_set(mut vm,err,"code",tag)
+    err
+}
+
+priv fn nerr_type(mut vm: Vm, name: str, kind: str, value: Slot) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    let label = if name.ends_with(" argument") || name.ends_with(" property") { name.clone() } else { "\"${name}\" argument" }
+    let received = nerr_received(mut vm,value)
+    nerr_make(mut vm,"TypeError","ERR_INVALID_ARG_TYPE","The ${label} must be ${kind}.${received}")
+}
+
+priv fn nerr_range(mut vm: Vm, name: str, range: str, value: Slot) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    let received = nerr_string(mut vm,value)
+    nerr_make(mut vm,"RangeError","ERR_OUT_OF_RANGE","The value of \"${name}\" is out of range. It must be ${range}. Received ${received}")
+}
+
+priv fn nerr_system(mut vm: Vm, record: Slot, syscall: Slot, path: Slot, dest: Slot) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    let code = nd_get(mut vm,record,"code")
+    let desc = nd_get(mut vm,record,"text")
+    let prefix = nd_text(mut vm,code)
+    let detail = nd_text(mut vm,desc)
+    let src = if val_is_undef(path) { "" } else { let p = nd_text(mut vm,path); " '${p}'" }
+    let dst = if val_is_undef(dest) { "" } else { let p = nd_text(mut vm,dest); " -> '${p}'" }
+    let action = nd_text(mut vm,syscall); let msg = "${prefix}: ${detail}, ${action}${src}${dst}"
+    let err = vm_make_error(mut vm,"Error",msg)
+    vm.stack.push(err)
+    let errno = nd_get(mut vm,record,"errno")
+    nd_set(mut vm,err,"errno",errno)
+    nd_set(mut vm,err,"code",code)
+    nd_set(mut vm,err,"syscall",syscall)
+    if !val_is_undef(path) { nd_set(mut vm,err,"path",path) }
+    if !val_is_undef(dest) { nd_set(mut vm,err,"dest",dest) }
+    err
+}
+
+priv fn nerr_call(mut vm: Vm, op: u64, _receiver: Slot, args: Vec<Slot>, _ctor: bool) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    let a = bi_core_arg(args,0u64)
+    let b = bi_core_arg(args,1u64)
+    let c = bi_core_arg(args,2u64)
+    let d = bi_core_arg(args,3u64)
+    if op >= 6810u64 { return nerr_validate(mut vm,op,a,b,c,d) }
+    if op == 6800u64 {
+        let received = nerr_received(mut vm,a)
+        return nd_str(mut vm,received)
+    }
+    if op == 6801u64 {
+        let err = nd_new(mut vm,a,[c])
+        if vm.has_exception || vm.has_fatal { return SLOT_UNDEF }
+        nd_set(mut vm,err,"code",b)
+        if ops_truthy(vm,d) {
+            let object = nd_global(mut vm,"Object")
+            return nd_invoke(mut vm,object,"assign",[err,d])
+        }
+        return err
+    }
+    if op == 6805u64 {
+        if !val_is_obj(a) || ops_is_callable(vm,a) { return val_bool(false) }
+        let errno = nd_get(mut vm,a,"errno")
+        if (ops_to_number(mut vm,errno) ?? 0.0) < 0.0 {
+            let code = nd_get(mut vm,a,"code")
+            return val_bool(val_is_str(code))
+        }
+        return val_bool(false)
+    }
+    if op == 6806u64 { return nerr_system(mut vm,a,b,c,d) }
+    if op == 6807u64 {
+        let err = nerr_make(mut vm,"Error","ABORT_ERR","The operation was aborted")
+        let tag = nd_str(mut vm,"AbortError")
+        nd_set(mut vm,err,"name",tag)
+        if ops_truthy(vm,a) {
+            let reason = nd_get(mut vm,a,"reason")
+            if !val_is_undef(reason) { nd_set(mut vm,err,"cause",reason) }
+        }
+        return err
+    }
+    let name = nd_text(mut vm,a)
+    if op == 6803u64 {
+        let kind = if name.contains(".") { "property" } else { "argument" }
+        let why = if val_is_undef(c) { "is invalid" } else { nd_text(mut vm,c) }
+        let desc = nerr_inspect(mut vm,b,false)
+        return nerr_make(mut vm,"TypeError","ERR_INVALID_ARG_VALUE","The ${kind} '${name}' ${why}. Received ${desc}")
+    }
+    let expected = nd_text(mut vm,b)
+    if op == 6802u64 { return nerr_type(mut vm,name,expected,c) }
+    nerr_range(mut vm,name,expected,c)
+}
+
+priv fn nerr_validate(mut vm: Vm, op: u64, value: Slot, key: Slot, lower: Slot, upper: Slot) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    if op == 6816u64 {
+        if val_is_undef(value) { return SLOT_UNDEF }
+        let aborted = str_intern(mut vm.strs,"aborted")
+        if val_is_obj(value) && ops_has_key(vm,val_as_id(value),aborted,false) { return SLOT_UNDEF }
+        let name = if val_is_undef(key) { "options.signal" } else { nd_text(mut vm,key) }
+        let err = nerr_type(mut vm,"\"${name}\" property","an instance of AbortSignal",value)
+        vm_throw(mut vm,err)
+        return SLOT_UNDEF
+    }
+    let ok = if op == 6810u64 { ops_is_callable(vm,value) }
+        else if op == 6811u64 { val_is_str(value) }
+        else if op == 6812u64 { val_is_obj(value) && !ops_is_callable(vm,value) }
+        else if op == 6813u64 { val_is_bool(value) }
+        else { val_is_num(value) }
+    if !ok {
+        let kind = if op == 6810u64 { "function" }
+            else if op == 6811u64 { "string" }
+            else if op == 6812u64 { "object" }
+            else if op == 6813u64 { "boolean" }
+            else { "number" }
+        let name = nd_text(mut vm,key)
+        let err = nerr_type(mut vm,name,"of type ${kind}",value)
+        vm_throw(mut vm,err)
+        return SLOT_UNDEF
+    }
+    if op < 6814u64 { return SLOT_UNDEF }
+    let integer = op == 6815u64
+    let n = val_as_num(value)
+    if integer && (!std.f64.is_finite(n) || n.floor() != n) {
+        let name = nd_text(mut vm,key)
+        let err = nerr_range(mut vm,name,"an integer",value)
+        vm_throw(mut vm,err)
+        return SLOT_UNDEF
+    }
+    let lo = if integer && val_is_undef(lower) { val_num(-9007199254740991.0) } else { lower }
+    let hi = if integer && val_is_undef(upper) { val_num(9007199254740991.0) } else { upper }
+    let has_lo = integer || !val_is_nullish(lo)
+    let has_hi = integer || !val_is_nullish(hi)
+    if (has_lo && n < (ops_to_number(mut vm,lo) ?? n)) ||
+        (has_hi && n > (ops_to_number(mut vm,hi) ?? n)) || ((has_lo || has_hi) && n != n) {
+        let name = nd_text(mut vm,key)
+        let left = if has_lo { let desc = nd_text(mut vm,lo); ">= ${desc}" } else { "" }
+        let right = if has_hi { let desc = nd_text(mut vm,hi); "<= ${desc}" } else { "" }
+        let both = if has_lo && has_hi { " && " } else { "" }
+        let err = nerr_range(mut vm,name,"${left}${both}${right}",value)
+        vm_throw(mut vm,err)
+    }
+    SLOT_UNDEF
+}

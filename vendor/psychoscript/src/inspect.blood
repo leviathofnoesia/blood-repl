@@ -1,0 +1,140 @@
+namespace ps
+
+priv fn identifier_key(key: str) -> bool {
+    if key.len() == 0 { return false }
+    for i in 0..key.len() {
+        let b = key.byte(i)
+        if b != 36 && b != 95 && !(b >= 65 && b <= 90) && !(b >= 97 && b <= 122) && !(i > 0 && b >= 48 && b <= 57) { return false }
+    }
+    true
+}
+
+priv fn quoted(value: str) -> str {
+    let s = std.json.encode(value)
+    if std.text.contains(value, "'") { return s }
+    let middle = s[1u64..(s.len()-1u64)].clone()
+    let escaped = std.text.replace(middle, "\\\"", "\"")
+    "'$escaped'"
+}
+
+priv struct Inspection {
+    stack: Vec<u32>
+    cycles: Map<u32,u32>
+    remaining: u64
+}
+
+priv fn inspect_value(mut vm: Vm, v: Slot, mut ctx: Inspection) -> str
+    needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    if ctx.remaining == 0 { return "..." }
+    ctx.remaining -= 1u64
+    if val_is_str(v) {
+        let text = str_get_utf8(vm.strs, val_as_id(v))
+        if ctx.stack.len() == 0 { return text }
+        return quoted(text)
+    }
+    if val_is_num(v) && val_is_neg_zero(val_as_num(v)) { return "-0" }
+    if !val_is_obj(v) { return bi_core_format_arg(mut vm, v) }
+    let id = val_as_id(v)
+    let kind = vm.heap.objs[id].kind
+    if kind == KIND_REGEXP {
+        let rendered = bi_re_proto_string(mut vm, v)
+        if val_is_str(rendered) { return str_get_utf8(vm.strs, val_as_id(rendered)) }
+    }
+    let typed = kind == KIND_TYPED_VIEW && vm.heap.objs[id].proto != vm.protos.buffer_proto.to_i32()
+    let collection = kind == KIND_MAP || kind == KIND_SET
+    if !typed && !collection && kind != KIND_ARRAY && kind != KIND_ORDINARY { return bi_core_format_arg(mut vm, v) }
+    if bi_core_seen_has(ctx.stack, id) {
+        if ctx.cycles.lookup(id) is .Some(num) { return "[Circular *$num]" }
+        let refnum = ctx.cycles.len().to_u32() + 1u32
+        ctx.cycles.insert(id, refnum)
+        return "[Circular *$refnum]"
+    }
+    let array = kind == KIND_ARRAY || typed
+    if ctx.stack.len() >= 3 { return if array { "[Array]" } else { "[Object]" } }
+    ctx.stack.push(id)
+    let text = if array { "[" } else { "{" }
+    let count: u64 = 0
+    let payload = vm.heap.objs[id].payload
+    if collection {
+        let label = if kind == KIND_MAP { "Map" } else { "Set" }
+        let n = vm.heap.maps[payload].live_count
+        text = "$label($n) {"
+        for i in 0..vm.heap.maps[payload].entries.len() {
+            if !vm.heap.maps[payload].entries[i].alive { continue }
+            if ctx.remaining == 0 || text.len() >= 1048576 { text.push(", ..."); break }
+            text.push(if count == 0 { " " } else { ", " })
+            let key = vm.heap.maps[payload].entries[i].key
+            text.push(inspect_value(mut vm, key, mut ctx))
+            if kind == KIND_MAP {
+                text.push(" => ")
+                let item = vm.heap.maps[payload].entries[i].val
+                text.push(inspect_value(mut vm, item, mut ctx))
+            }
+            count += 1u64
+        }
+    } else if array {
+        let n = if typed { vm.heap.typed_views[payload].elem_len } else { ops_arr_len(vm, id) }
+        if typed {
+            let label = ops_kind_tag(vm, kind, id)
+            text = "$label($n) ["
+        }
+        let p = bi_arr_payload(vm, v)
+        while count < n && count < 100 && ctx.remaining > 0 && text.len() < 1048576 {
+            text.push(if count == 0 { " " } else { ", " })
+            if typed {
+                if ops_index_read(mut vm, id, count) is .Some(el) { text.push(inspect_value(mut vm, el, mut ctx)) }
+            } else if ops_arr_sparse(vm, id) {
+                let key = str_intern(mut vm.strs, "$count")
+                let at = obj_find_prop(vm.heap, id, key, false)
+                if at < 0 { text.push("<1 empty item>") }
+                else {
+                    let prop = vm.heap.objs[id].props[at.to_u64()]
+                    if (prop.flags & PROP_ACCESSOR) != 0 { text.push("[Getter]") }
+                    else { text.push(inspect_value(mut vm, prop.val, mut ctx)) }
+                }
+            } else {
+                let el = bi_arr_dense_at(vm, p, count)
+                if val_is_uninit(el) { text.push("<1 empty item>") }
+                else { text.push(inspect_value(mut vm, el, mut ctx)) }
+            }
+            count += 1u64
+        }
+        if count < n { text.push(", ... ${n-count} more items") }
+    } else {
+        for i in 0..vm.heap.objs[id].props.len() {
+            let prop = vm.heap.objs[id].props[i]
+            if prop.is_sym || (prop.flags & PROP_ENUM) == 0 { continue }
+            if ctx.remaining == 0 || text.len() >= 1048576 { text.push(", ..."); break }
+            text.push(if count == 0 { " " } else { ", " })
+            let key = str_get_utf8(vm.strs, prop.key)
+            text.push(if identifier_key(key) { key } else { quoted(key) })
+            text.push(": ")
+            if (prop.flags & PROP_ACCESSOR) != 0 { text.push("[Getter]") }
+            else { text.push(inspect_value(mut vm, prop.val, mut ctx)) }
+            count += 1u64
+        }
+    }
+    ctx.stack.truncate(ctx.stack.len()-1u64)
+    if count > 0 { text.push(" ") }
+    text.push(if array { "]" } else { "}" })
+    if ctx.cycles.lookup(id) is .Some(num) { return "<ref *$num> $text" }
+    text
+}
+
+priv fn repl_format(mut vm: Vm, value: Slot) -> str needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    if val_is_str(value) { return str_get_utf8(vm.strs, val_as_id(value)) }
+    if val_is_num(value) && !val_is_neg_zero(val_as_num(value)) { return val_f64_to_str(val_as_num(value)) }
+    let ctx = Inspection { stack: [], cycles: Map.new<u32,u32>(), remaining: 4096 }
+    inspect_value(mut vm, value, mut ctx)
+}
+
+priv fn repl_write(mut vm: Vm, value: Slot) needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    let text = repl_format(mut vm, value)
+    if text.len() == 0 { return }
+    if vm.limits.has_max_output_bytes && vm.log_bytes + text.len() > vm.limits.max_output_bytes {
+        vm.dropped_logs += 1u64
+        return
+    }
+    vm_push_log(mut vm, text)
+    vm.write_tail = true
+}

@@ -1,0 +1,233 @@
+namespace ps
+
+priv fn nl_kind(mut vm: Vm, file: Slot, strict: bool) -> i32 needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    if vm.has_exception || val_is_nullish(file) { return 0i32 }
+    let opt = nd_obj(mut vm)
+    nd_set(mut vm,opt,"throwIfNoEntry",SLOT_FALSE)
+    let stat = nl_fs(mut vm,"statSync",[file,opt])
+    if vm.has_exception && !strict { let _ = nl_take(mut vm) }
+    if !ops_truthy(vm,stat) { return 0i32 }
+    let dir = nd_invoke(mut vm,stat,"isDirectory",[])
+    if ops_truthy(vm,dir) { 2i32 } else { 1i32 }
+}
+priv fn nl_read(mut vm: Vm, file: Slot) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    let enc = nd_str(mut vm,"utf8")
+    nl_fs(mut vm,"readFileSync",[file,enc])
+}
+priv fn nl_bom(s: str) -> str {
+    let bytes = std.bytes.of_str(s)
+    if bytes.len() >= 3 && bytes[0u64] == 239 && bytes[1u64] == 187 && bytes[2u64] == 191 {
+        return s[3u64..s.len()].clone()
+    }
+    s.clone()
+}
+priv fn nl_parse(mut vm: Vm, text: Slot) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    let json = nd_global(mut vm,"JSON")
+    nd_invoke(mut vm,json,"parse",[text])
+}
+priv fn nl_json(mut vm: Vm, file: Slot, manifest: bool) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    let code = nl_read(mut vm,file)
+    let s = nl_bom(nd_text(mut vm,code))
+    let text = nd_str(mut vm,s)
+    let value = nl_parse(mut vm,text)
+    if vm.has_exception {
+        let err = nl_take(mut vm)
+        let name = nd_text(mut vm,file)
+        let message = nl_text(mut vm,err,"message")
+        if manifest {
+            nd_set(mut vm,err,"path",file)
+            nl_kv(mut vm,err,"message","Error parsing ${name}: ${message}")
+        } else { nl_kv(mut vm,err,"message","${name}: ${message}") }
+        vm_throw(mut vm,err)
+    }
+    value
+}
+priv fn nl_manifest(mut vm: Vm, dir: Slot) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    let packages = nl_field(mut vm,"packages")
+    let key = nd_text(mut vm,dir)
+    let old = nd_get(mut vm,packages,key)
+    if !val_is_undef(old) { return old }
+    let file = nl_join(mut vm,dir,"package.json")
+    let value = if nl_kind(mut vm,file,false) == 1 { nl_json(mut vm,file,true) } else { SLOT_NULL }
+    if !vm.has_exception { nd_set(mut vm,packages,key,value) }
+    value
+}
+priv fn nl_scope(mut vm: Vm, file: Slot) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    let dir = nl_path(mut vm,"dirname",[file])
+    while !vm.has_exception && !vm.has_fatal {
+        let key = nl_path(mut vm,"basename",[dir])
+        if nd_text(mut vm,key) == "node_modules" { break }
+        let data = nl_manifest(mut vm,dir)
+        if ops_truthy(vm,data) {
+            let out = nd_obj(mut vm)
+            nd_set(mut vm,out,"dir",dir)
+            nd_set(mut vm,out,"data",data)
+            return out
+        }
+        let up = nl_path(mut vm,"dirname",[dir])
+        if up.raw == dir.raw { break }
+        dir = up
+    }
+    SLOT_NULL
+}
+priv fn nl_lookup(mut vm: Vm, from: Slot) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    let dir = from
+    let values: Vec<Slot> = []
+    while !vm.has_exception && !vm.has_fatal {
+        let base = nl_path(mut vm,"basename",[dir])
+        if nd_text(mut vm,base) != "node_modules" { values.push(nl_join(mut vm,dir,"node_modules")) }
+        let up = nl_path(mut vm,"dirname",[dir])
+        if up.raw == dir.raw { break }
+        dir = up
+    }
+    nl_list(mut vm,move values)
+}
+priv fn nl_file(mut vm: Vm, path: Slot, index: bool) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    if !index && nl_kind(mut vm,path,false) == 1 { return path }
+    let s = nd_text(mut vm,path)
+    for ext in [".js",".json",".node",".mjs",".cjs"] {
+        let file = if index { nl_join(mut vm,path,"index${ext}") } else { nd_str(mut vm,"${s}${ext}") }
+        if nl_kind(mut vm,file,false) == 1 { return file }
+    }
+    SLOT_UNDEF
+}
+priv fn nl_locate(mut vm: Vm, path: Slot, skip: bool) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    if !skip {
+        let file = nl_file(mut vm,path,false)
+        if !val_is_undef(file) { return file }
+    }
+    if nl_kind(mut vm,path,false) != 2 { return SLOT_UNDEF }
+    let data = nl_manifest(mut vm,path)
+    let main = nl_opt(mut vm,data,"main")
+    if val_is_str(main) && ops_truthy(vm,main) {
+        let p = nl_path(mut vm,"resolve",[path,main])
+        let file = nl_file(mut vm,p,false)
+        if !val_is_undef(file) { return file }
+        let index = nl_file(mut vm,p,true)
+        if !val_is_undef(index) { return index }
+    }
+    nl_file(mut vm,path,true)
+}
+priv fn nl_relative(n: str) -> bool {
+    n == "." || n == ".." || n.starts_with("./") || n.starts_with("../") || n.starts_with(".\\") || n.starts_with("..\\")
+}
+priv fn nl_absolute(mut vm: Vm, item: Slot) -> bool needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    let result = nl_path(mut vm,"isAbsolute",[item])
+    ops_truthy(vm,result)
+}
+priv fn nl_file_url(s: str) -> bool {
+    if s.len() < 5 { return false }
+    let b = std.bytes.of_str(s)
+    (b[0u64] | 32u8) == 102 && (b[1u64] | 32u8) == 105 && (b[2u64] | 32u8) == 108 && (b[3u64] | 32u8) == 101 && b[4u64] == 58
+}
+priv fn nl_from_url(mut vm: Vm, url: Slot) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    let api = nd_load(mut vm,"url")
+    nd_invoke(mut vm,api,"fileURLToPath",[url])
+}
+priv fn nl_url(mut vm: Vm, file: Slot) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    let api = nd_load(mut vm,"url")
+    let url = nd_invoke(mut vm,api,"pathToFileURL",[file])
+    let s = nd_text(mut vm,url)
+    nd_str(mut vm,s)
+}
+priv fn nl_missing(mut vm: Vm, name: str, from: Slot) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    let extra = nd_obj(mut vm)
+    let suffix = ""
+    let stack: Vec<Slot> = []
+    if ops_truthy(vm,from) {
+        let s = nd_text(mut vm,from)
+        suffix = "\nRequire stack:\n- ${s}"
+        stack.push(from)
+    }
+    let list = nl_list(mut vm,move stack)
+    nd_set(mut vm,extra,"requireStack",list)
+    nl_fail(mut vm,"Error","MODULE_NOT_FOUND","Cannot find module '${name}'${suffix}",extra)
+}
+priv fn nl_resolve(mut vm: Vm, input: Slot, from: Slot, want: Slot, paths: Slot, depth: u64) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    if depth > 64 { return nl_error(mut vm,"ERR_INVALID_PACKAGE_TARGET","Circular package target") }
+    let s = nd_text(mut vm,input)
+    if s.starts_with("node:") { return nl_error(mut vm,"ERR_UNKNOWN_BUILTIN_MODULE","No such built-in module: ${s}") }
+    let spec = if nl_file_url(s) { nl_from_url(mut vm,input) } else { input }
+    let name = nd_text(mut vm,spec)
+    let read = nd_internal(mut vm,"canRead")
+    if !ops_truthy(vm,read) {
+        let extra = nd_obj(mut vm)
+        nl_kv(mut vm,extra,"permission","FileSystemRead")
+        return nl_fail(mut vm,"Error","ERR_ACCESS_DENIED","Loading modules from disk requires --allow-read",extra)
+    }
+    let dir = nl_path(mut vm,"dirname",[from])
+    let hit = SLOT_UNDEF
+    if nl_relative(name) || nl_absolute(mut vm,spec) {
+        let file = nl_path(mut vm,"resolve",[dir,spec])
+        hit = nl_locate(mut vm,file,name.ends_with("/") || name.ends_with("\\"))
+    } else {
+        let own = nl_scope(mut vm,from)
+        let data = nl_opt(mut vm,own,"data")
+        let base = nl_opt(mut vm,own,"dir")
+        if name.starts_with("#") {
+            let imports = nl_opt(mut vm,data,"imports")
+            if ops_truthy(vm,imports) {
+                hit = nl_mapped(mut vm,imports,name,base,want,true,depth)
+                if ops_truthy(vm,hit) { return hit }
+            }
+            let suffix = ""
+            if !val_is_nullish(own) {
+                let file = nl_join(mut vm,base,"package.json")
+                let label = nd_text(mut vm,file)
+                suffix = " in package ${label}"
+            }
+            return nl_fail(mut vm,"TypeError","ERR_PACKAGE_IMPORT_NOT_DEFINED","Package import specifier \"${name}\" is not defined${suffix}",SLOT_UNDEF)
+        }
+        let parts = nl_split(name)
+        let pkg = parts.0
+        let sub = parts.1
+        if pkg == "" { return nl_missing(mut vm,name,from) }
+        let key = if sub == "" { "." } else { "./${sub}" }
+        let own_name = nl_opt(mut vm,data,"name")
+        let exports = nl_opt(mut vm,data,"exports")
+        if val_is_str(own_name) && nd_text(mut vm,own_name) == pkg && !val_is_nullish(exports) {
+            hit = nl_exported(mut vm,base,exports,key,want,depth)
+        } else {
+            let search = if val_is_nullish(paths) { nl_lookup(mut vm,dir) } else { paths }
+            let list: Vec<Slot> = bi_core_array_like(mut vm,search) ?? []
+            if val_is_nullish(paths) {
+                let dirs = nl_field(mut vm,"dirs")
+                let extra = nd_host(mut vm,"module.dirs",[])
+                for arr in [dirs,extra] {
+                    let values: Vec<Slot> = bi_core_array_like(mut vm,arr) ?? []
+                    for value in values { list.push(value) }
+                }
+            }
+            for path in list {
+                if vm.has_exception || vm.has_fatal { break }
+                let folder = nl_join(mut vm,path,pkg)
+                if nl_kind(mut vm,folder,false) != 2 {
+                    if sub == "" { hit = nl_file(mut vm,folder,false) }
+                } else {
+                    let info = nl_manifest(mut vm,folder)
+                    let targets = nl_opt(mut vm,info,"exports")
+                    if !val_is_nullish(targets) {
+                        hit = nl_exported(mut vm,folder,targets,key,want,depth)
+                        if nl_kind(mut vm,hit,false) != 1 {
+                            let obj = nd_obj(mut vm)
+                            let path_field = nl_join(mut vm,folder,"package.json")
+                            nd_set(mut vm,obj,"path",path_field)
+                            let p = nd_text(mut vm,hit)
+                            return nl_fail(mut vm,"Error","MODULE_NOT_FOUND","Cannot find module '${p}'",obj)
+                        }
+                        break
+                    }
+                    let file = if sub == "" { folder } else { nl_join(mut vm,folder,sub) }
+                    hit = nl_locate(mut vm,file,sub == "")
+                }
+                if ops_truthy(vm,hit) { break }
+            }
+        }
+    }
+    if vm.has_exception || vm.has_fatal { return SLOT_UNDEF }
+    if !ops_truthy(vm,hit) { return nl_missing(mut vm,name,from) }
+    let real = nl_fs(mut vm,"realpathSync",[hit])
+    if vm.has_exception { let _ = nl_take(mut vm)
+        return hit }
+    real
+}

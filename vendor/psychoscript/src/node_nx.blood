@@ -1,0 +1,138 @@
+namespace ps
+
+priv fn nx_mask(mut vm: Vm, args: Vec<Slot>, inplace: bool) -> Slot {
+    let source = bi_core_arg(args,0)
+    let mask = bi_core_arg(args,1)
+    let target = if inplace { source } else { bi_core_arg(args,2) }
+    let .Some(data) = bi_typed_input_bytes(vm,source) else { vm_throw_type(mut vm,"Expected source bytes"); return SLOT_UNDEF }
+    let .Some(key) = bi_typed_input_bytes(vm,mask) else { vm_throw_type(mut vm,"Expected mask bytes"); return SLOT_UNDEF }
+    if key.len() != 4 || !val_is_obj(target) { vm_throw_type(mut vm,"Expected four mask bytes and an output view"); return SLOT_UNDEF }
+    let .Some(view) = bi_typed_view_of(vm,val_as_id(target)) else { vm_throw_type(mut vm,"Expected output bytes"); return SLOT_UNDEF }
+    if !bi_typed_view_fits(vm,view) { vm_throw_type(mut vm,"Detached output"); return SLOT_UNDEF }
+    let offset = if inplace { val_u32(0) } else { bi_core_arg(args,3) }
+    let length = if inplace { val_num(data.len().to_f64()) } else { bi_core_arg(args,4) }
+    if !val_is_num(offset) || !val_is_num(length) { vm_throw_type(mut vm,"Expected offset and length"); return SLOT_UNDEF }
+    let start = val_as_num(offset)
+    let count = val_as_num(length)
+    if !(start >= 0.0 && start.floor() == start && count >= 0.0 && count.floor() == count && count <= data.len().to_f64() && start + count <= view.byte_len.to_f64()) {
+        vm_throw_range(mut vm,"Mask range exceeds buffer")
+        return SLOT_UNDEF
+    }
+    let base = view.byte_offset + start.to_u64()
+    for i in 0u64..count.to_u64() { vm.heap.storages[view.store_id.to_u64()].data[base+i] = data[i] ^ key[i % 4] }
+    SLOT_UNDEF
+}
+
+priv fn nx_key(mut vm: Vm, kind: Slot, options: Slot) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    let name = nd_text(mut vm,kind)
+    let bits = nd_get(mut vm,options,"length")
+    if name != "aes" && name != "hmac" { vm_throw_type(mut vm,"Expected aes or hmac"); return SLOT_UNDEF }
+    if !val_is_num(bits) { vm_throw_type(mut vm,"Expected a numeric key length"); return SLOT_UNDEF }
+    let n = val_as_num(bits)
+    if name == "aes" && n != 128.0 && n != 192.0 && n != 256.0 {
+        return nl_fail(mut vm,"TypeError","ERR_INVALID_ARG_VALUE","Invalid AES key length",SLOT_UNDEF)
+    }
+    if !(n >= 8.0 && n <= 134217728.0 && n.floor() == n) {
+        return nl_fail(mut vm,"RangeError","ERR_OUT_OF_RANGE","Invalid HMAC key length",SLOT_UNDEF)
+    }
+    let raw = ncrypto_random_bytes(mut vm,val_num((n / 8.0).floor()),SLOT_UNDEF)
+    if vm.has_exception || vm.has_fatal { return SLOT_UNDEF }
+    ncrypto_key_input(mut vm,raw,SLOT_UNDEF,"secret")
+}
+
+priv fn nx_normalize(mut vm: Vm, input: Slot) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    let items = bi_core_array_like(mut vm,input) ?? []
+    let a = bi_core_arg(items,0)
+    let b = bi_core_arg(items,1)
+    let options = if val_is_obj(a) { a } else { nd_obj(mut vm) }
+    if !val_is_obj(a) && !val_is_undef(a) {
+        let port = if val_is_str(a) { nd_call(mut vm,nd_global(mut vm,"Number"),SLOT_UNDEF,[a]) } else { a }
+        if val_is_str(a) && !(val_is_num(port) && val_as_num(port) >= 0.0) { nd_set(mut vm,options,"path",a) }
+        else {
+            nd_set(mut vm,options,"port",a)
+            if val_is_str(b) { nd_set(mut vm,options,"host",b) }
+        }
+    }
+    let last = if items.len() == 0 { SLOT_NULL } else { items[items.len()-1] }
+    nl_list(mut vm,[options,if ops_is_callable(vm,last) { last } else { SLOT_NULL }])
+}
+
+priv fn nx_alpn(mut vm: Vm, input: Slot, options: Slot) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    if val_is_obj(input) && bi_typed_view_of(vm,val_as_id(input)) is .Some(_) {
+        nd_set(mut vm,options,"ALPNProtocols",bi_typed_buf_from(mut vm,[input]))
+        return SLOT_UNDEF
+    }
+    let .Some(items) = bi_core_array_like(mut vm,input) else { return SLOT_UNDEF }
+    let result: Vec<Slot> = []
+    for item in items {
+        if !val_is_str(item) { vm_throw_type(mut vm,"Expected protocol name"); return SLOT_UNDEF }
+        let name = nd_text(mut vm,item)
+        if name.len() > 255 { vm_throw_range(mut vm,"Protocol name exceeds 255 bytes"); return SLOT_UNDEF }
+        result.push(val_num(name.len().to_f64()))
+        for i in 0u64..name.len() { result.push(val_num(name.byte(i).to_f64())) }
+    }
+    let list = nl_list(mut vm,move result)
+    nd_set(mut vm,options,"ALPNProtocols",bi_typed_buf_from(mut vm,[list]))
+    SLOT_UNDEF
+}
+
+priv fn nx_call(mut vm: Vm, op: u64, receiver: Slot, args: Vec<Slot>) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    let a = bi_core_arg(args,0)
+    let b = bi_core_arg(args,1)
+    let c = bi_core_arg(args,2)
+    if op == 9501 { return nx_key(mut vm,a,b) }
+    if op == 9502 {
+        if !ops_is_callable(vm,c) { vm_throw_type(mut vm,"Expected a callback"); return SLOT_UNDEF }
+        let key = nx_key(mut vm,a,b)
+        if !vm.has_exception && !vm.has_fatal { ns_tick(mut vm,c,[SLOT_NULL,key]) }
+        return SLOT_UNDEF
+    }
+    if op == 9503 { return nl_strings(mut vm,"hmac") }
+    if op == 9504 {
+        if nd_text(mut vm,a) != "hmac" { vm_throw_type(mut vm,"Unsupported MAC"); return SLOT_UNDEF }
+        let digest = nd_get(mut vm,c,"digest")
+        let h = ncrypto_call(mut vm,1305,SLOT_UNDEF,[digest,b],false)
+        if !vm.has_exception && !vm.has_fatal { nd_hide(mut vm,h,"final",nd_get(mut vm,h,"digest")) }
+        return h
+    }
+    if op == 9505 {
+        let info = nd_obj(mut vm)
+        for k in ["total","used"] { nd_set(mut vm,info,k,val_u32(0)) }
+        nd_set(mut vm,info,"min",val_u32(2))
+        nd_set(mut vm,info,"utilization",nd_global(mut vm,"NaN"))
+        return info
+    }
+    if op == 9510 {
+        let err = vm_new_instance(mut vm,nd_get(mut vm,nd_load(mut vm,"repl"),"Recoverable"))
+        nd_set(mut vm,err,"err",a)
+        return err
+    }
+    if op == 9511 { return nx_normalize(mut vm,a) }
+    if op == 9512 || op == 9513 { return nx_mask(mut vm,args,op == 9513) }
+    if op == 9514 {
+        let options = nd_obj(mut vm)
+        if !val_is_undef(a) { nd_set(mut vm,options,"secureProtocol",a) }
+        if !val_is_undef(b) { nd_set(mut vm,options,"secureOptions",b) }
+        return ntls_secure_context(mut vm,options)
+    }
+    if op == 9515 { return nx_alpn(mut vm,a,b) }
+    if op == 9516 {
+        if !val_is_str(a) { vm_throw_type(mut vm,"Expected function body"); return SLOT_UNDEF }
+        if val_is_obj(c) && !val_is_undef(nd_get(mut vm,c,"parsingContext")) { return nl_error(mut vm,"ERR_NOT_SUPPORTED","Only the current context is supported") }
+        let params: Vec<Slot> = []
+        if !val_is_undef(b) {
+            let .Some(items) = bi_core_array_like(mut vm,b) else { vm_throw_type(mut vm,"Expected parameter array"); return SLOT_UNDEF }
+            for item in items {
+                if !val_is_str(item) { vm_throw_type(mut vm,"Expected parameter name"); return SLOT_UNDEF }
+                params.push(item)
+            }
+        }
+        params.push(a)
+        return nd_new(mut vm,nd_global(mut vm,"Function"),params)
+    }
+    if op >= 9550 && op < 9560 { return nh2_call(mut vm,op,a,b) }
+    if op >= 9600 && op < 9640 { return nffi_call(mut vm,op,a,b,c) }
+    if op >= 9650 { return ncipher_call(mut vm,op,receiver,a,b,c) }
+    if op >= 9640 { return nwasi_call(mut vm,op,receiver,a,b) }
+    nx_runtime_call(mut vm,op,receiver,args)
+}

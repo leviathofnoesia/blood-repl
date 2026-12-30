@@ -1,0 +1,114 @@
+namespace ps
+
+priv fn ni_rest(n: u64) -> str {
+    if n == 1 { "... 1 more item" } else { "... $n more items" }
+}
+
+priv fn ni_array(mut vm: Vm, mut ctx: NiContext, v: Slot, n: u64, level: u64, mut out: Vec<str>) needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    let id = val_as_id(v)
+    let sparse = ops_obj_kind(vm,id) == KIND_ARRAY && ops_arr_sparse(vm,id)
+    let i = 0u64
+    while i < n && out.len() < ctx.max_array && !vm.has_exception && !vm.has_fatal {
+        if !vm_budget_point(mut vm,out.len()) { return }
+        let key = str_from_u32(mut vm.strs,i.to_u32())
+        if bi_core_has_own(vm,v,key,false) {
+            let k = PropKey { key: key, is_sym: false }
+            out.push(ni_property(mut vm,mut ctx,v,level,k,1u8))
+            i += 1u64
+            continue
+        }
+        let start = i
+        if sparse {
+            i = n
+            for p in vm.heap.objs[id.to_u64()].props {
+                if p.is_sym { continue }
+                if str_parse_array_index(vm.strs,p.key) is .Some(index) {
+                    if index.to_u64() > start && index.to_u64() < i { i = index.to_u64() }
+                }
+            }
+        } else {
+            i += 1u64
+            while i < n {
+                if !vm_budget_point(mut vm,i) { return }
+                if ops_dense_has(vm,id,i) { break }
+                i += 1u64
+            }
+        }
+        let count = i-start
+        let msg = if count == 1 { "<1 empty item>" } else { "<$count empty items>" }
+        out.push(ni_style(mut vm,ctx,msg,"undefined"))
+    }
+    if i < n { out.push(ni_rest(n-i)) }
+}
+
+priv fn ni_typed(mut vm: Vm, mut ctx: NiContext, v: Slot, n: u64, level: u64, mut out: Vec<str>) needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    let limit = if n < ctx.max_array { n } else { ctx.max_array }
+    for i in 0u64..limit {
+        if !vm_budget_point(mut vm,i) || vm.has_exception { return }
+        let mark = vm.stack.len()
+        let element = ops_index_read(mut vm,val_as_id(v),i) ?? SLOT_UNDEF
+        let _root = nd_root(mut vm,element)
+        out.push(ni_primitive(mut vm,ctx,element,false))
+        vm.stack.truncate(mark)
+    }
+    if limit < n { out.push(ni_rest(n-limit)) }
+    if ctx.hidden {
+        ctx.indent += 2u64
+        for key in ["BYTES_PER_ELEMENT","length","byteLength","byteOffset","buffer"] {
+            let item = nd_get(mut vm,v,key)
+            let text = ni_value(mut vm,mut ctx,item,level,true)
+            out.push("[$key]: $text")
+        }
+        ctx.indent -= 2u64
+    }
+}
+
+priv fn ni_buffer(mut vm: Vm, ctx: NiContext, v: Slot) -> str needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    let uint8 = nd_global(mut vm,"Uint8Array")
+    let bytes = nd_new(mut vm,uint8,[v])
+    if vm.has_exception {
+        let _ = ni_catch(mut vm)
+        return ni_style(mut vm,ctx,"(detached)","special")
+    }
+    if !val_is_obj(bytes) { return "" }
+    let n = ni_limit(mut vm,bytes,"length")
+    let limit = if n < ctx.max_array { n } else { ctx.max_array }
+    let text = ni_style(mut vm,ctx,"[Uint8Contents]","special")
+    text.push(": <")
+    for i in 0u64..limit {
+        if !vm_budget_point(mut vm,i) { return "" }
+        let byte = ops_index_read(mut vm,val_as_id(bytes),i) ?? SLOT_UNDEF
+        if i != 0 { text.push(" ") }
+        if val_is_num(byte) { text.push(ni_hex(val_as_num(byte).to_u64(),false)) }
+    }
+    if n > limit {
+        text.push(" ... ${n-limit} more byte")
+        if n-limit > 1 { text.push("s") }
+    }
+    text.push(">")
+    text
+}
+
+priv fn ni_collection(mut vm: Vm, mut ctx: NiContext, v: Slot, n: u64, level: u64, map: bool, mut out: Vec<str>) needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    let limit = if n < ctx.max_array { n } else { ctx.max_array }
+    let iter = ops_get_prop(mut vm,v,SYM_ITERATOR,true) ?? SLOT_UNDEF
+    let iterator = nd_call(mut vm,iter,v,[])
+    ctx.indent += 2u64
+    for i in 0u64..limit {
+        if !vm_budget_point(mut vm,i) || vm.has_exception { break }
+        let mark = vm.stack.len()
+        let next = nd_invoke(mut vm,iterator,"next",[])
+        if ni_flag(mut vm,next,"done") { vm.stack.truncate(mark); break }
+        let item = nd_get(mut vm,next,"value")
+        if map {
+            let key = nd_get(mut vm,item,"0")
+            let value = nd_get(mut vm,item,"1")
+            let a = ni_value(mut vm,mut ctx,key,level,false)
+            let b = ni_value(mut vm,mut ctx,value,level,false)
+            out.push("$a => $b")
+        } else { out.push(ni_value(mut vm,mut ctx,item,level,false)) }
+        vm.stack.truncate(mark)
+    }
+    ctx.indent -= 2u64
+    if n > limit { out.push(ni_rest(n-limit)) }
+}

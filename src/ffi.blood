@@ -1,0 +1,51 @@
+namespace blood_repl
+
+// The last word in br_state owns the main session's list of DLL references.
+// Only records from that list can reach FreeLibrary or GetProcAddress.
+priv fn ffi_release_all() needs { std.Unsafe, Win } {
+    let head = process_state() + 512u64
+    while load64(head) != 0 {
+        let item = load64(head)
+        store64(head,load64(item))
+        let _ = Win.free_library(load64(item+8))
+        free_mem(item)
+    }
+}
+
+priv fn ffi_library(op: str, args: Vec<ps.Value>) -> ps.Return needs { std.Unsafe, Win } {
+    if op == "ffi.loop" { return number_return(main_loop().to_f64()) }
+    let link = process_state() + 512u64
+    if op == "ffi.open" {
+        let name = arg_text(args,0)
+        if name.len() == 0 || name.contains("\x00") { return fault("Invalid library name") }
+        let path = wide_of(name)
+        if path == 0 { return fault("Invalid library path") }
+        defer free_mem(path)
+        let item = alloc(16)
+        if item == 0 { return fault("Cannot allocate library record") }
+        let dll = Win.load_library(path,0,if absolute(name) { 0x1100u32 } else { 0x800u32 })
+        if dll == 0 { free_mem(item); return fault("Cannot open dynamic library") }
+        store64(item,load64(link))
+        store64(item+8,dll)
+        store64(link,item)
+        return number_return(item.to_f64())
+    }
+    let id = number_arg(args,0).to_u64()
+    while load64(link) != 0 && load64(link) != id { link = load64(link) }
+    if id == 0 || load64(link) == 0 { return fault("Library is closed") }
+    let dll = load64(id+8)
+    if op == "ffi.close" {
+        store64(link,load64(id))
+        let _ = Win.free_library(dll)
+        free_mem(id)
+        return .Value { value: .Undefined }
+    }
+    let symbol = arg_text(args,1)
+    if symbol.len() == 0 || symbol.contains("\x00") { return fault("Expected a symbol name") }
+    let name = c_copy(std.bytes.of_str(symbol))
+    if name == 0 { return fault("Cannot allocate symbol name") }
+    defer free_mem(name)
+    let address = Win.proc_at(dll,name)
+    if address == 0 { return fault("Unknown library symbol") }
+    number_return(address.to_f64())
+}

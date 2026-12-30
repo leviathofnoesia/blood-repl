@@ -1,0 +1,139 @@
+namespace ps
+
+priv fn nutil_regex(mut vm: Vm, pattern: str, flags: str) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    let re = nd_global(mut vm,"RegExp")
+    let source = nd_str(mut vm,pattern)
+    let options = nd_str(mut vm,flags)
+    nd_new(mut vm,re,[source,options])
+}
+
+// Parse an environment block without reading or changing the host environment.
+priv fn nutil_parse_env(mut vm: Vm, content: Slot) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    if !nutil_need(mut vm,"string",content,"content") { return SLOT_UNDEF }
+    let input = nd_text(mut vm,content)
+    let clean = std.text.replace(std.text.replace(input,"\r\n","\n"),"\r","\n")
+    let source = nd_str(mut vm,clean)
+    let pattern = r#"^\s*(?:export\s+)?([\w.-]+)\s*=[^\S\r\n]*('(?:\\'|[^'])*'|"(?:\\"|[^"])*"|\x60(?:\\\x60|[^\x60])*\x60|[^#\r\n]*)?[^\S\r\n]*(?:#.*)?$"#
+    let re = nutil_regex(mut vm,pattern,"gm")
+    let out = nd_obj(mut vm)
+    let mark = vm.stack.len()
+    let count = 0u64
+    loop {
+        vm.stack.truncate(mark)
+        if !vm_budget_point(mut vm,count) { return SLOT_UNDEF }
+        let row = nd_invoke(mut vm,re,"exec",[source])
+        if !bi_arr_is_array(vm,row) { break }
+        count += 1u64
+        let key = nutil_item(vm,row,1u64)
+        let name = nd_text(mut vm,key)
+        let v = nutil_item(vm,row,2u64)
+        let value = if val_is_undef(v) { "" } else { std.text.trim(nd_text(mut vm,v)) }
+        let n = value.len()
+        if n >= 2 && value.byte(0u64) == value.byte(n-1u64) && (value.byte(0u64) == 34 || value.byte(0u64) == 39 || value.byte(0u64) == 96) {
+            let inner = value[1u64..n-1u64].clone()
+            value = if value.byte(0u64) == 34 { std.text.replace(inner,"\\n","\n") } else { inner.clone() }
+        }
+        nutil_put(mut vm,out,name,value)
+    }
+    out
+}
+
+priv fn nutil_sites(mut vm: Vm, count: Slot) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    let max = if val_is_undef(count) || val_is_obj(count) || val_is_null(count) { 8.0f64 } else { ops_to_number(mut vm,count) ?? 0.0f64 }
+    let err = vm_make_error(mut vm,"Error","")
+    vm.stack.push(err)
+    let stack = nd_get(mut vm,err,"stack")
+    let text = nd_text(mut vm,stack)
+    let list = nutil_list(mut vm,[])
+    let re = nutil_regex(mut vm,r#"at (?:(.*?) \()?(.*?):(\d+):(\d+)\)?$"#,"")
+    for line in text.split("\n") {
+        if !line.contains("at ") { continue }
+        if nutil_len(vm,list).to_f64() >= max { break }
+        let input = nd_str(mut vm,line)
+        let row = nd_invoke(mut vm,re,"exec",[input])
+        let site = nd_obj(mut vm)
+        let method = nutil_item(vm,row,1u64)
+        let file = nutil_item(vm,row,2u64)
+        let line_arg = nutil_item(vm,row,3u64)
+        let column_arg = nutil_item(vm,row,4u64)
+        let line_num = if val_is_str(line_arg) { ops_to_number(mut vm,line_arg) ?? 0.0 } else { 0.0 }
+        let col_num = if val_is_str(column_arg) { ops_to_number(mut vm,column_arg) ?? 0.0 } else { 0.0 }
+        nd_set(mut vm,site,"functionName",if val_is_undef(method) { val_str(ATOM_EMPTY) } else { method })
+        nutil_put(mut vm,site,"scriptId","0")
+        nd_set(mut vm,site,"scriptName",if val_is_undef(file) { val_str(ATOM_EMPTY) } else { file })
+        nd_set(mut vm,site,"lineNumber",val_num(line_num))
+        nd_set(mut vm,site,"columnNumber",val_num(col_num))
+        nd_set(mut vm,site,"column",val_num(col_num))
+        bi_core_array_push(mut vm,val_as_id(list),site)
+    }
+    list
+}
+
+priv fn nutil_hex(f: str) -> Option<str> {
+    if !f.starts_with("#") || (f.len() != 4 && f.len() != 7) { return .None }
+    let width = if f.len() == 4 { 1u64 } else { 2u64 }
+    let color = "\x1b[38;2"
+    for i in 0u64..3u64 {
+        let start = 1u64+i*width
+        let hi = bi_json_hex_digit(f.byte(start).to_u16())
+        let lo = bi_json_hex_digit(f.byte(start+width-1u64).to_u16())
+        if hi < 0 || lo < 0 { return .None }
+        let component = hi*16i32+lo
+        color.push(";$component")
+    }
+    color.push("m")
+    .Some(move color)
+}
+
+priv fn nutil_style(mut vm: Vm, styles: Slot, value: Slot, options: Slot, state: Slot) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    if !nutil_need(mut vm,"string",value,"text") { return SLOT_UNDEF }
+    let obj = nd_load(mut vm,"internal/inspect")
+    let inspect = nd_get(mut vm,obj,"inspect")
+    let colors = nd_get(mut vm,inspect,"colors")
+    let list = if bi_arr_is_array(vm,styles) { styles } else { nutil_list(mut vm,[styles]) }
+    let text = nd_text(mut vm,value)
+    let i = nutil_len(vm,list)
+    while i > 0 {
+        i -= 1u64
+        if !vm_budget_point(mut vm,i) { return SLOT_UNDEF }
+        let item = nutil_item(vm,list,i)
+        let f = nd_text(mut vm,item)
+        if f == "none" { continue }
+        if nutil_hex(f) is .Some(start) {
+            text = "$start$text\x1b[39m"
+            continue
+        }
+        let pair = nd_get(mut vm,colors,f)
+        if nutil_len(vm,pair) < 2 {
+            let object = nd_global(mut vm,"Object")
+            let keys = nd_invoke(mut vm,object,"keys",[colors])
+            let sep = nd_str(mut vm,"', '")
+            let joined = nd_invoke(mut vm,keys,"join",[sep])
+            let hint = nd_text(mut vm,joined)
+            return nutil_bad(mut vm,"badValue","format",item,"must be one of: '$hint'")
+        }
+        let first = nutil_item(vm,pair,0u64)
+        let last = nutil_item(vm,pair,1u64)
+        let left = nd_text(mut vm,first)
+        let right = nd_text(mut vm,last)
+        let start = "\x1b[$left"
+        let stop = "\x1b[$right"
+        start.push("m")
+        stop.push("m")
+        let wrapped = std.text.replace(text,stop,"$stop$start")
+        text = "$start$wrapped$stop"
+    }
+    let styled = nd_str(mut vm,text)
+    let method = nd_get(mut vm,state,"styleText")
+    let force = nd_get(mut vm,method,"force")
+    if !ops_truthy(vm,force) {
+        let validate = val_is_undef(options) || nutil_flag(mut vm,options,"validateStream",true)
+        if validate && (val_is_undef(options) || val_is_undef(nd_get(mut vm,options,"stream"))) {
+            let process = nd_load(mut vm,"process")
+            let stdout = nd_get(mut vm,process,"stdout")
+            let tty = nd_get(mut vm,stdout,"isTTY")
+            if !ops_truthy(vm,tty) { return nd_invoke(mut vm,obj,"strip",[styled]) }
+        }
+    }
+    styled
+}

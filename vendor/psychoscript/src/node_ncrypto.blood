@@ -1,0 +1,694 @@
+namespace ps
+
+// The existing host owns the Windows digest and entropy providers. Keep only
+// the algorithm id, key and pending byte chunks on the VM-managed Hash.
+priv fn ncrypto_class(mut vm: Vm, exports: Slot, name: str, op: u64, length: u8) -> Slot {
+    let ctor = nd_ctor(mut vm,name,op,length)
+    let proto = nd_obj(mut vm)
+    nd_hide(mut vm,ctor,"prototype",proto)
+    nd_hide(mut vm,proto,"constructor",ctor)
+    nd_set(mut vm,exports,name,ctor)
+    proto
+}
+
+priv fn ncrypto_module(mut vm: Vm, name: str) -> Slot
+    needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    if name == "internal/webcrypto" { return ncrypto_web(mut vm) }
+    let exports = nd_obj(mut vm)
+    let proto = ncrypto_class(mut vm,exports,"Hash",1300u64,2u8)
+    let update = nd_func(mut vm,"update",1301u64,2u8)
+    let digest = nd_func(mut vm,"digest",1302u64,1u8)
+    let copy = nd_func(mut vm,"copy",1303u64,0u8)
+    nd_hide(mut vm,proto,"update",update)
+    nd_hide(mut vm,proto,"digest",digest)
+    nd_hide(mut vm,proto,"copy",copy)
+    let hmac_proto = ncrypto_class(mut vm,exports,"Hmac",8003u64,2u8)
+    nd_hide(mut vm,hmac_proto,"update",update)
+    nd_hide(mut vm,hmac_proto,"digest",digest)
+    let key_proto = ncrypto_class(mut vm,exports,"KeyObject",8017u64,0u8)
+    nd_hide(mut vm,key_proto,"export",nd_func(mut vm,"export",8005u64,1u8))
+    nd_hide(mut vm,key_proto,"equals",nd_func(mut vm,"equals",8016u64,1u8))
+    nd_method(mut vm,exports,"createHash",1304u64,1u8)
+    nd_method(mut vm,exports,"createHmac",1305u64,2u8)
+    nd_set(mut vm,exports,"constants",nx_values0(mut vm))
+    ncipher_install(mut vm,exports)
+    nscrypt_install(mut vm,exports)
+    nd_method(mut vm,exports,"generateKeySync",9501,2)
+    nd_method(mut vm,exports,"generateKey",9502,3)
+    nd_method(mut vm,exports,"getMacs",9503,0)
+    nd_method(mut vm,exports,"createMac",9504,3)
+    nd_method(mut vm,exports,"secureHeapUsed",9505,0)
+    nd_method(mut vm,exports,"randomBytes",1306u64,2u8)
+    nd_method(mut vm,exports,"getHashes",1307u64,0u8)
+    nd_method(mut vm,exports,"hash",1308u64,2u8)
+    nd_method(mut vm,exports,"randomUUID",1312u64,1u8)
+    nd_method(mut vm,exports,"randomUUIDv7",8002u64,0u8)
+    nd_method(mut vm,exports,"randomFill",8000u64,4u8)
+    nd_method(mut vm,exports,"randomFillSync",8001u64,3u8)
+    nd_method(mut vm,exports,"randomInt",8007u64,3u8)
+    nd_method(mut vm,exports,"timingSafeEqual",8006u64,2u8)
+    nd_method(mut vm,exports,"createSecretKey",8004u64,2u8)
+    nd_method(mut vm,exports,"createPrivateKey",8009u64,1u8)
+    nd_method(mut vm,exports,"createPublicKey",8014u64,1u8)
+    nd_method(mut vm,exports,"hkdf",8010u64,6u8)
+    nd_method(mut vm,exports,"hkdfSync",8011u64,5u8)
+    nd_method(mut vm,exports,"pbkdf2",8012u64,6u8)
+    nd_method(mut vm,exports,"pbkdf2Sync",8013u64,5u8)
+    nd_method(mut vm,exports,"getRandomValues",1313u64,1u8)
+    let web = nd_load(mut vm,"internal/webcrypto")
+    let crypto = nd_get(mut vm,web,"crypto")
+    let subtle = nd_get(mut vm,crypto,"subtle")
+    nd_set(mut vm,exports,"webcrypto",crypto)
+    nd_set(mut vm,exports,"subtle",subtle)
+    exports
+}
+
+priv fn ncrypto_algorithm(text: str, web: bool) -> Slot {
+    let name = std_ascii_lower(text)
+    if name == "sha-1" || (!web && name == "sha1") { return val_num(0.0) }
+    if name == "sha-256" || (!web && name == "sha256") { return val_num(1.0) }
+    if name == "sha-384" || (!web && name == "sha384") { return val_num(2.0) }
+    if name == "sha-512" || (!web && name == "sha512") { return val_num(3.0) }
+    SLOT_UNDEF
+}
+
+priv fn ncrypto_hash_named(mut vm: Vm, alg: Slot, key: Slot, chunks: Slot, length: Slot, class_name: str) -> Slot
+    needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    let exports = nd_load(mut vm,"crypto")
+    let ctor = nd_get(mut vm,exports,class_name)
+    let h = vm_new_instance(mut vm,ctor)
+    if vm.has_exception || vm.has_fatal { return SLOT_UNDEF }
+    vm.stack.push(h)
+    nd_set(mut vm,h,"_algorithm",alg)
+    nd_set(mut vm,h,"_key",key)
+    nd_set(mut vm,h,"_chunks",chunks)
+    nd_set(mut vm,h,"_length",length)
+    h
+}
+
+priv fn ncrypto_hash(mut vm: Vm, alg: Slot, key: Slot, chunks: Slot, length: Slot) -> Slot
+    needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    ncrypto_hash_named(mut vm,alg,key,chunks,length,"Hash")
+}
+
+priv fn ncrypto_update(mut vm: Vm, h: Slot, chunks: Slot, data: Slot, encoding: Slot) -> Slot
+    needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    if !val_is_str(data) && (!val_is_obj(data) || bi_typed_view_of(vm,val_as_id(data)) is .None) {
+        vm_throw_type(mut vm,"Expected string or binary input")
+        return SLOT_UNDEF
+    }
+    // Hash the byte window of a typed view, not a Uint8 truncation of each element.
+    let source = if val_is_str(data) { data } else { ncrypto_source(mut vm,data) }
+    if vm.has_exception || vm.has_fatal { return SLOT_UNDEF }
+    let bytes = bi_typed_buf_from(mut vm,[source,encoding])
+    if vm.has_exception || vm.has_fatal { return SLOT_UNDEF }
+    vm.stack.push(bytes)
+    let previous = nd_get(mut vm,h,"_length")
+    let .Some(view) = bi_typed_view_of(vm,val_as_id(bytes)) else { return SLOT_UNDEF }
+    if !val_is_num(previous) || val_as_num(previous) + view.byte_len.to_f64() > 16777216.0 {
+        vm_throw_range(mut vm,"Hash input exceeds 16 MiB")
+        return SLOT_UNDEF
+    }
+    let _ = nd_invoke(mut vm,chunks,"push",[bytes])
+    if vm.has_exception || vm.has_fatal { return SLOT_UNDEF }
+    nd_set(mut vm,h,"_length",val_num(val_as_num(previous) + view.byte_len.to_f64()))
+    h
+}
+
+priv fn ncrypto_bytes(mut vm: Vm, alg: Slot, data: Slot, key: Slot) -> Slot
+    needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    let keyed = !val_is_undef(key)
+    let k = if keyed { key } else { bi_typed_buf_concat(mut vm,[]) }
+    if vm.has_exception || vm.has_fatal { return SLOT_UNDEF }
+    vm.stack.push(k)
+    nd_host(mut vm,"digest",[alg,data,k,val_num(if keyed { 1.0 } else { 0.0 })])
+}
+
+priv fn ncrypto_final(mut vm: Vm, h: Slot, chunks: Slot, encoding: Slot) -> Slot
+    needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    let data = bi_typed_buf_concat(mut vm,[chunks])
+    if vm.has_exception || vm.has_fatal { return SLOT_UNDEF }
+    vm.stack.push(data)
+    nd_set(mut vm,h,"_chunks",SLOT_NULL)
+    let alg = nd_get(mut vm,h,"_algorithm")
+    let key = nd_get(mut vm,h,"_key")
+    let raw = ncrypto_bytes(mut vm,alg,data,key)
+    if vm.has_exception || vm.has_fatal { return SLOT_UNDEF }
+    let bytes = bi_typed_buf_from(mut vm,[raw])
+    if vm.has_exception || vm.has_fatal { return SLOT_UNDEF }
+    if !ops_truthy(vm,encoding) || (val_is_str(encoding) && str_get_utf8(vm.strs,val_as_id(encoding)) == "buffer") { return bytes }
+    vm.stack.push(bytes)
+    bi_typed_buf_to_string(mut vm,bytes,[encoding])
+}
+
+priv fn ncrypto_buffer(mut vm: Vm, move data: Vec<u8>) -> Slot {
+    let .Some(id) = bi_typed_new_buf(mut vm,move data) else { return SLOT_UNDEF }
+    let out = val_obj(id)
+    nd_root(mut vm,out)
+}
+
+priv fn ncrypto_input_bytes(mut vm: Vm, value: Slot, encoding: Slot) -> Option<Vec<u8>>
+    needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    if val_is_obj(value) && bi_core_class_tag(mut vm,value) == "KeyObject" {
+        let raw = nd_get(mut vm,value,"_bytes")
+        if vm.has_exception || vm.has_fatal { return .None }
+        return bi_typed_any_bytes(mut vm,raw)
+    }
+    let source = if val_is_str(value) {
+        bi_typed_buf_from(mut vm,[value,encoding])
+    } else {
+        ncrypto_source(mut vm,value)
+    }
+    if vm.has_exception || vm.has_fatal { return .None }
+    bi_typed_any_bytes(mut vm,source)
+}
+
+priv fn ncrypto_hmac_raw(mut vm: Vm, alg: Slot, key: Vec<u8>, data: Vec<u8>) -> Option<Vec<u8>>
+    needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    let key_slot = ncrypto_buffer(mut vm,key.clone())
+    if vm.has_exception || vm.has_fatal { return .None }
+    let data_slot = ncrypto_buffer(mut vm,data.clone())
+    if vm.has_exception || vm.has_fatal { return .None }
+    vm.stack.push(key_slot)
+    vm.stack.push(data_slot)
+    let raw = ncrypto_bytes(mut vm,alg,data_slot,key_slot)
+    if vm.has_exception || vm.has_fatal { return .None }
+    bi_typed_any_bytes(mut vm,raw)
+}
+
+priv fn ncrypto_arg_u64(mut vm: Vm, value: Slot, label: str, max: f64) -> Option<u64> {
+    if !val_is_num(value) {
+        vm_throw_type(mut vm,"$label must be an integer")
+        return .None
+    }
+    let n = val_as_num(value)
+    if !std.f64.is_finite(n) || n < 0.0 || n.floor() != n || n > max {
+        vm_throw_range(mut vm,"$label is out of range")
+        return .None
+    }
+    .Some(n.to_u64())
+}
+
+priv fn ncrypto_random_fill(mut vm: Vm, target: Slot, offset: Slot, size: Slot) -> Slot
+    needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    if !val_is_obj(target) {
+        vm_throw_type(mut vm,"The first argument must be an ArrayBuffer or a typed array")
+        return SLOT_UNDEF
+    }
+    let target_info = if bi_typed_array_buffer_of(vm,target) is .Some(array_buffer) {
+        let sid = vm.heap.objs[array_buffer.to_u64()].payload.to_u64()
+        if sid >= vm.heap.storages.len() || vm.heap.storages[sid].detached {
+            vm_throw_type(mut vm,"Cannot use a detached ArrayBuffer")
+            return SLOT_UNDEF
+        }
+        (sid,0u64,vm.heap.storages[sid].data.len())
+    } else if bi_typed_view_of(vm,val_as_id(target)) is .Some(view) {
+        if !bi_typed_view_fits(vm,view) {
+            vm_throw_type(mut vm,"Cannot use a detached typed array")
+            return SLOT_UNDEF
+        }
+        (view.store_id.to_u64(),view.byte_offset,view.byte_len)
+    } else {
+        vm_throw_type(mut vm,"The first argument must be an ArrayBuffer or a typed array")
+        return SLOT_UNDEF
+    }
+    let storage = target_info.0
+    let base = target_info.1
+    let available = target_info.2
+    let from = if val_is_undef(offset) { 0u64 } else {
+        let .Some(n) = ncrypto_arg_u64(mut vm,offset,"offset",available.to_f64()) else { return SLOT_UNDEF }
+        n
+    }
+    let count = if val_is_undef(size) { available - from } else {
+        let .Some(n) = ncrypto_arg_u64(mut vm,size,"size",available.to_f64()) else { return SLOT_UNDEF }
+        if n > available - from {
+            vm_throw_range(mut vm,"size is out of range")
+            return SLOT_UNDEF
+        }
+        n
+    }
+    if count > 0u64 {
+        let raw = nd_host(mut vm,"random",[val_num(count.to_f64())])
+        if vm.has_exception || vm.has_fatal { return SLOT_UNDEF }
+        let .Some(bytes) = bi_typed_any_bytes(mut vm,raw) else { return SLOT_UNDEF }
+        if bytes.len() != count {
+            vm_throw_err(mut vm,"Error","Random byte generation failed")
+            return SLOT_UNDEF
+        }
+        for i in 0u64..count { vm.heap.storages[storage].data[base + from + i] = bytes[i] }
+    }
+    target
+}
+
+priv fn ncrypto_random_int_value(mut vm: Vm, min: f64, max: f64) -> Slot
+    needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    let range = max - min
+    if range <= 0.0 || range >= 281474976710656.0 {
+        vm_throw_range(mut vm,"The difference between max and min must be less than 2^48")
+        return SLOT_UNDEF
+    }
+    let limit = 281474976710656.0 - (281474976710656.0 % range)
+    while true {
+        let raw = nd_host(mut vm,"random",[val_num(6.0)])
+        if vm.has_exception || vm.has_fatal { return SLOT_UNDEF }
+        let .Some(bytes) = bi_typed_any_bytes(mut vm,raw) else { return SLOT_UNDEF }
+        if bytes.len() != 6u64 {
+            vm_throw_err(mut vm,"Error","Random byte generation failed")
+            return SLOT_UNDEF
+        }
+        let sample = bytes[0u64].to_f64()
+            + bytes[1u64].to_f64() * 256.0
+            + bytes[2u64].to_f64() * 65536.0
+            + bytes[3u64].to_f64() * 16777216.0
+            + bytes[4u64].to_f64() * 4294967296.0
+            + bytes[5u64].to_f64() * 1099511627776.0
+        if sample < limit { return val_num(min + (sample % range)) }
+    }
+    SLOT_UNDEF
+}
+
+priv fn ncrypto_timing_safe_equal(mut vm: Vm, left: Slot, right: Slot) -> Slot {
+    let a = ncrypto_source(mut vm,left)
+    if vm.has_exception || vm.has_fatal { return SLOT_UNDEF }
+    let b = ncrypto_source(mut vm,right)
+    if vm.has_exception || vm.has_fatal { return SLOT_UNDEF }
+    let .Some(av) = bi_typed_any_bytes(mut vm,a) else { return SLOT_UNDEF }
+    let .Some(bv) = bi_typed_any_bytes(mut vm,b) else { return SLOT_UNDEF }
+    if av.len() != bv.len() {
+        vm_throw_range(mut vm,"Input buffers must have the same byte length")
+        return SLOT_UNDEF
+    }
+    let diff: u8 = 0u8
+    for i in 0u64..av.len() { diff = diff | (av[i] ^ bv[i]) }
+    val_bool(diff == 0u8)
+}
+
+priv fn ncrypto_key_object(mut vm: Vm, key_type: str, move bytes: Vec<u8>, format: str, asymmetric: str) -> Slot
+    needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    let exports = nd_load(mut vm,"crypto")
+    let ctor = nd_get(mut vm,exports,"KeyObject")
+    let key = vm_new_instance(mut vm,ctor)
+    if vm.has_exception || vm.has_fatal { return SLOT_UNDEF }
+    vm.stack.push(key)
+    let key_size = bytes.len()
+    let raw = ncrypto_buffer(mut vm,move bytes)
+    if vm.has_exception || vm.has_fatal { return SLOT_UNDEF }
+    nd_set(mut vm,key,"_bytes",raw)
+    nd_set(mut vm,key,"_type",nd_str(mut vm,key_type))
+    nd_set(mut vm,key,"_format",nd_str(mut vm,format))
+    nd_set(mut vm,key,"type",nd_str(mut vm,key_type))
+    if key_type == "secret" {
+        nd_set(mut vm,key,"symmetricKeySize",val_num(key_size.to_f64()))
+        nd_set(mut vm,key,"asymmetricKeyType",SLOT_NULL)
+    } else {
+        nd_set(mut vm,key,"symmetricKeySize",SLOT_UNDEF)
+        nd_set(mut vm,key,"asymmetricKeyType",nd_str(mut vm,asymmetric))
+    }
+    key
+}
+
+priv fn ncrypto_key_input(mut vm: Vm, input: Slot, encoding: Slot, wanted: str) -> Slot
+    needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    if val_is_obj(input) && bi_core_class_tag(mut vm,input) == "KeyObject" {
+        if wanted == "secret" {
+            vm_throw_type(mut vm,"createSecretKey expects binary key material")
+            return SLOT_UNDEF
+        }
+        let current = nd_text(mut vm,nd_get(mut vm,input,"_type"))
+        if current == wanted { return input }
+        vm_throw_type(mut vm,"A $wanted KeyObject is required")
+        return SLOT_UNDEF
+    }
+    let key_value = input
+    let format = if wanted == "secret" { "raw" } else if val_is_str(input) { "pem" } else { "der" }
+    let asymmetric = "unknown"
+    if val_is_obj(input) && bi_typed_view_of(vm,val_as_id(input)) is .None && bi_typed_array_buffer_of(vm,input) is .None {
+        let nested = nd_get(mut vm,input,"key")
+        if !val_is_undef(nested) {
+            key_value = nested
+            let supplied_format = nd_get(mut vm,input,"format")
+            if !val_is_undef(supplied_format) { format = nd_text(mut vm,supplied_format) }
+            else if val_is_str(key_value) && wanted != "secret" { format = "pem" }
+            let supplied_type = nd_get(mut vm,input,"type")
+            if !val_is_undef(supplied_type) { asymmetric = nd_text(mut vm,supplied_type) }
+            let passphrase = nd_get(mut vm,input,"passphrase")
+            if wanted != "secret" && !val_is_undef(passphrase) {
+                vm_throw_err(mut vm,"Error","Encrypted asymmetric key import is not available")
+                return SLOT_UNDEF
+            }
+        }
+    }
+    let .Some(bytes) = ncrypto_input_bytes(mut vm,key_value,encoding) else { return SLOT_UNDEF }
+    if wanted != "secret" {
+        if format != "pem" {
+            vm_throw_err(mut vm,"Error","Only PEM asymmetric key import is available")
+            return SLOT_UNDEF
+        }
+        let pem = ncrypto_buffer(mut vm,bytes.clone())
+        if vm.has_exception || vm.has_fatal { return SLOT_UNDEF }
+        let utf8 = nd_str(mut vm,"utf8")
+        let pem_text_slot = bi_typed_buf_to_string(mut vm,pem,[utf8])
+        let pem_text = nd_text(mut vm,pem_text_slot)
+        if !pem_text.contains("-----BEGIN") || !pem_text.contains("-----END") {
+            vm_throw_err(mut vm,"Error","Invalid PEM key")
+            return SLOT_UNDEF
+        }
+        if wanted == "private" && !pem_text.contains("PRIVATE KEY") {
+            vm_throw_err(mut vm,"Error","A private PEM key is required")
+            return SLOT_UNDEF
+        }
+        if wanted == "public" && (pem_text.contains("PRIVATE KEY") || (!pem_text.contains("PUBLIC KEY") && !pem_text.contains("CERTIFICATE"))) {
+            vm_throw_err(mut vm,"Error","A public PEM key is required")
+            return SLOT_UNDEF
+        }
+    }
+    ncrypto_key_object(mut vm,wanted,move bytes,format,asymmetric)
+}
+
+priv fn ncrypto_key_export(mut vm: Vm, key: Slot, options: Slot) -> Slot
+    needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    if !val_is_obj(key) || bi_core_class_tag(mut vm,key) != "KeyObject" {
+        vm_throw_type(mut vm,"KeyObject.prototype.export called on an incompatible receiver")
+        return SLOT_UNDEF
+    }
+    let key_type = nd_text(mut vm,nd_get(mut vm,key,"_type"))
+    let raw = nd_get(mut vm,key,"_bytes")
+    if key_type == "secret" && val_is_obj(options) {
+        let format = nd_text(mut vm,nd_get(mut vm,options,"format"))
+        if format == "jwk" {
+            let result = nd_obj(mut vm)
+            nd_set(mut vm,result,"kty",nd_str(mut vm,"oct"))
+            vm.stack.push(raw)
+            let encoded = bi_typed_buf_to_string(mut vm,raw,[nd_str(mut vm,"base64url")])
+            if vm.has_exception || vm.has_fatal { return SLOT_UNDEF }
+            nd_set(mut vm,result,"k",encoded)
+            return result
+        }
+        if format != "" && format != "raw" {
+            vm_throw_err(mut vm,"Error","Secret keys only support raw or jwk export")
+            return SLOT_UNDEF
+        }
+    } else if key_type != "secret" && val_is_obj(options) {
+        let requested = nd_text(mut vm,nd_get(mut vm,options,"format"))
+        let stored = nd_text(mut vm,nd_get(mut vm,key,"_format"))
+        if requested == "jwk" {
+            vm_throw_err(mut vm,"Error","JWK export is not available for asymmetric keys")
+            return SLOT_UNDEF
+        }
+        if requested != "" && requested != stored {
+            vm_throw_err(mut vm,"Error","Key format conversion is not available")
+            return SLOT_UNDEF
+        }
+    }
+    bi_typed_buf_from(mut vm,[raw])
+}
+
+priv fn ncrypto_key_equals(mut vm: Vm, left: Slot, right: Slot) -> Slot
+    needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    if !val_is_obj(left) || bi_core_class_tag(mut vm,left) != "KeyObject" {
+        vm_throw_type(mut vm,"KeyObject.prototype.equals called on an incompatible receiver")
+        return SLOT_UNDEF
+    }
+    if !val_is_obj(right) || bi_core_class_tag(mut vm,right) != "KeyObject" { return val_bool(false) }
+    let lt = nd_text(mut vm,nd_get(mut vm,left,"_type"))
+    let rt = nd_text(mut vm,nd_get(mut vm,right,"_type"))
+    if lt != rt { return val_bool(false) }
+    ncrypto_timing_safe_equal(mut vm,nd_get(mut vm,left,"_bytes"),nd_get(mut vm,right,"_bytes"))
+}
+
+priv fn ncrypto_hkdf_sync(mut vm: Vm, digest: Slot, key: Slot, salt: Slot, info: Slot, length: Slot) -> Slot
+    needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    let alg = ncrypto_algorithm(nd_text(mut vm,digest),false)
+    if vm.has_exception || vm.has_fatal { return SLOT_UNDEF }
+    if val_is_undef(alg) { vm_throw_err(mut vm,"Error","Unsupported digest algorithm"); return SLOT_UNDEF }
+    let .Some(length_value) = ncrypto_arg_u64(mut vm,length,"keylen",16777216.0) else { return SLOT_UNDEF }
+    let hash_len = match val_as_num(alg).to_u64() { 0 => 20u64, 1 => 32u64, 2 => 48u64, _ => 64u64 }
+    if length_value > 255u64 * hash_len {
+        vm_throw_range(mut vm,"keylen exceeds the HKDF limit")
+        return SLOT_UNDEF
+    }
+    let .Some(ikm) = ncrypto_input_bytes(mut vm,key,SLOT_UNDEF) else { return SLOT_UNDEF }
+    let salt_bytes = if val_is_nullish(salt) { [] } else {
+        let .Some(v) = ncrypto_input_bytes(mut vm,salt,SLOT_UNDEF) else { return SLOT_UNDEF }
+        v
+    }
+    let info_bytes = if val_is_nullish(info) { [] } else {
+        let .Some(v) = ncrypto_input_bytes(mut vm,info,SLOT_UNDEF) else { return SLOT_UNDEF }
+        v
+    }
+    if info_bytes.len() > 1024u64 {
+        vm_throw_range(mut vm,"info exceeds 1024 bytes")
+        return SLOT_UNDEF
+    }
+    let salt_key = if salt_bytes.len() == 0u64 { Vec.filled(hash_len,0u8) } else { salt_bytes }
+    let .Some(prk) = ncrypto_hmac_raw(mut vm,alg,salt_key,ikm) else { return SLOT_UNDEF }
+    let out: Vec<u8> = []
+    let previous: Vec<u8> = []
+    let counter = 1u8
+    while out.len() < length_value {
+        let message: Vec<u8> = Vec.with_capacity<u8>(previous.len() + info_bytes.len() + 1u64)
+        for i in 0u64..previous.len() { message.push(previous[i]) }
+        for i in 0u64..info_bytes.len() { message.push(info_bytes[i]) }
+        message.push(counter)
+        let .Some(next) = ncrypto_hmac_raw(mut vm,alg,prk,message) else { return SLOT_UNDEF }
+        previous = move next
+        let take = if length_value - out.len() < previous.len() { length_value - out.len() } else { previous.len() }
+        for i in 0u64..take { out.push(previous[i]) }
+        counter += 1u8
+    }
+    ncrypto_buffer(mut vm,move out)
+}
+
+priv fn ncrypto_pbkdf2_sync(mut vm: Vm, digest: Slot, password: Slot, salt: Slot, iterations: Slot, length: Slot) -> Slot
+    needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    let alg = ncrypto_algorithm(nd_text(mut vm,digest),false)
+    if vm.has_exception || vm.has_fatal { return SLOT_UNDEF }
+    if val_is_undef(alg) { vm_throw_err(mut vm,"Error","Unsupported digest algorithm"); return SLOT_UNDEF }
+    let .Some(iteration_count) = ncrypto_arg_u64(mut vm,iterations,"iterations",10000000.0) else { return SLOT_UNDEF }
+    if iteration_count == 0u64 {
+        vm_throw_range(mut vm,"iterations must be greater than zero")
+        return SLOT_UNDEF
+    }
+    let .Some(length_value) = ncrypto_arg_u64(mut vm,length,"keylen",16777216.0) else { return SLOT_UNDEF }
+    let .Some(password_bytes) = ncrypto_input_bytes(mut vm,password,SLOT_UNDEF) else { return SLOT_UNDEF }
+    let .Some(salt_bytes) = ncrypto_input_bytes(mut vm,salt,SLOT_UNDEF) else { return SLOT_UNDEF }
+    let hash_len = match val_as_num(alg).to_u64() { 0 => 20u64, 1 => 32u64, 2 => 48u64, _ => 64u64 }
+    let blocks = if length_value == 0u64 { 0u64 } else { (length_value + hash_len - 1u64) / hash_len }
+    let out: Vec<u8> = []
+    for block in 1u64..(blocks + 1u64) {
+        let message: Vec<u8> = Vec.with_capacity<u8>(salt_bytes.len() + 4u64)
+        for i in 0u64..salt_bytes.len() { message.push(salt_bytes[i]) }
+        message.push(((block >> 24u64) & 255u64).to_u8())
+        message.push(((block >> 16u64) & 255u64).to_u8())
+        message.push(((block >> 8u64) & 255u64).to_u8())
+        message.push((block & 255u64).to_u8())
+        let .Some(first) = ncrypto_hmac_raw(mut vm,alg,password_bytes,message) else { return SLOT_UNDEF }
+        let u: Vec<u8> = first.clone()
+        let block_value: Vec<u8> = first
+        let round = 1u64
+        while round < iteration_count {
+            let .Some(next) = ncrypto_hmac_raw(mut vm,alg,password_bytes,u) else { return SLOT_UNDEF }
+            for i in 0u64..block_value.len() { block_value[i] = block_value[i] ^ next[i] }
+            u = move next
+            round += 1u64
+        }
+        let take = if length_value - out.len() < block_value.len() { length_value - out.len() } else { block_value.len() }
+        for i in 0u64..take { out.push(block_value[i]) }
+    }
+    ncrypto_buffer(mut vm,move out)
+}
+
+priv fn ncrypto_random_bytes(mut vm: Vm, size: Slot, callback: Slot) -> Slot
+    needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    if !val_is_num(size) || !(val_as_num(size) >= 0.0 && val_as_num(size) <= 16777216.0) || val_as_num(size).floor() != val_as_num(size) {
+        vm_throw_range(mut vm,"Invalid size")
+        return SLOT_UNDEF
+    }
+    if val_is_undef(callback) {
+        let raw = nd_host(mut vm,"random",[size])
+        if vm.has_exception || vm.has_fatal { return SLOT_UNDEF }
+        return bi_typed_buf_from(mut vm,[raw])
+    }
+    if !ops_is_callable(vm,callback) { vm_throw_type(mut vm,"Expected a callback"); return SLOT_UNDEF }
+    let job = nd_func(mut vm,"randomBytes",1309u64,2u8)
+    let proto = vm.protos.function_proto.to_i32()
+    let bound = heap_alloc_bound(mut vm.heap,proto,job,SLOT_UNDEF,[size,callback])
+    vm.stack.push(val_obj(bound))
+    let ready = prom_new(mut vm)
+    if ready != PROM_BAD {
+        prom_fulfill(mut vm,ready,SLOT_UNDEF)
+        let _ = prom_then(mut vm,ready,val_obj(bound),SLOT_UNDEF)
+    }
+    SLOT_UNDEF
+}
+
+priv fn ncrypto_call(mut vm: Vm, op: u64, receiver: Slot, args: Vec<Slot>, ctor: bool) -> Slot
+    needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    let a = bi_core_arg(args,0u64)
+    let b = bi_core_arg(args,1u64)
+    let c = bi_core_arg(args,2u64)
+    let d = bi_core_arg(args,3u64)
+    let e = bi_core_arg(args,4u64)
+    let f = bi_core_arg(args,5u64)
+    if op >= 1310 && op < 1400 { return ncrypto_web_call(mut vm,op,a,b,ctor) }
+    if op == 8001 { return ncrypto_random_fill(mut vm,a,b,c) }
+    if op == 8000 {
+        let callback = if ops_is_callable(vm,d) { d } else if ops_is_callable(vm,c) { c } else { b }
+        if !ops_is_callable(vm,callback) { vm_throw_type(mut vm,"Expected a callback"); return SLOT_UNDEF }
+        let offset = if callback.raw == b.raw { SLOT_UNDEF } else { b }
+        let size = if callback.raw == d.raw { c } else { SLOT_UNDEF }
+        let result = ncrypto_random_fill(mut vm,a,offset,size)
+        if vm.has_exception {
+            let error = vm.exception
+            vm.has_exception = false
+            ns_tick(mut vm,callback,[error])
+        } else if !vm.has_fatal {
+            vm.stack.push(result)
+            ns_tick(mut vm,callback,[SLOT_NULL,result])
+        }
+        return SLOT_UNDEF
+    }
+    if op == 8002 { return ncrypto_uuid(mut vm,SLOT_UNDEF,true) }
+    if op == 8004 { return ncrypto_key_input(mut vm,a,b,"secret") }
+    if op == 8005 { return ncrypto_key_export(mut vm,receiver,a) }
+    if op == 8006 { return ncrypto_timing_safe_equal(mut vm,a,b) }
+    if op == 8007 {
+        let callback = if ops_is_callable(vm,c) { c } else if ops_is_callable(vm,b) { b } else { SLOT_UNDEF }
+        let one_arg = val_is_undef(b) || ops_is_callable(vm,b)
+        let max = if one_arg { a } else { b }
+        if !val_is_num(max) || (!one_arg && !val_is_num(a)) {
+            vm_throw_type(mut vm,"randomInt arguments must be integers")
+            return SLOT_UNDEF
+        }
+        let min_value = if one_arg { 0.0 } else { val_as_num(a) }
+        let max_value = val_as_num(max)
+        if !std.f64.is_finite(min_value) || !std.f64.is_finite(max_value) || min_value.floor() != min_value || max_value.floor() != max_value || min_value < -9007199254740991.0 || max_value < -9007199254740991.0 || min_value > 9007199254740991.0 || max_value > 9007199254740991.0 {
+            vm_throw_range(mut vm,"randomInt bounds must be safe integers")
+            return SLOT_UNDEF
+        }
+        let result = ncrypto_random_int_value(mut vm,min_value,max_value)
+        if val_is_undef(callback) { return result }
+        if vm.has_exception {
+            let error = vm.exception
+            vm.has_exception = false
+            ns_tick(mut vm,callback,[error])
+        } else if !vm.has_fatal {
+            vm.stack.push(result)
+            ns_tick(mut vm,callback,[SLOT_NULL,result])
+        }
+        return SLOT_UNDEF
+    }
+    if op == 8009 { return ncrypto_key_input(mut vm,a,SLOT_UNDEF,"private") }
+    if op == 8014 { return ncrypto_key_input(mut vm,a,SLOT_UNDEF,"public") }
+    if op == 8016 { return ncrypto_key_equals(mut vm,receiver,a) }
+    if op == 8017 {
+        if !ctor { vm_throw_type(mut vm,"KeyObject requires new"); return SLOT_UNDEF }
+        return receiver
+    }
+    if op == 8011 {
+        return ncrypto_hkdf_sync(mut vm,a,b,c,d,e)
+    }
+    if op == 8010 {
+        if !ops_is_callable(vm,f) { vm_throw_type(mut vm,"Expected a callback"); return SLOT_UNDEF }
+        let result = ncrypto_hkdf_sync(mut vm,a,b,c,d,e)
+        if vm.has_exception {
+            let error = vm.exception
+            vm.has_exception = false
+            ns_tick(mut vm,f,[error])
+        } else if !vm.has_fatal {
+            vm.stack.push(result)
+            ns_tick(mut vm,f,[SLOT_NULL,result])
+        }
+        return SLOT_UNDEF
+    }
+    if op == 8013 {
+        return ncrypto_pbkdf2_sync(mut vm,e,a,b,c,d)
+    }
+    if op == 8012 {
+        if !ops_is_callable(vm,f) { vm_throw_type(mut vm,"Expected a callback"); return SLOT_UNDEF }
+        let result = ncrypto_pbkdf2_sync(mut vm,e,a,b,c,d)
+        if vm.has_exception {
+            let error = vm.exception
+            vm.has_exception = false
+            ns_tick(mut vm,f,[error])
+        } else if !vm.has_fatal {
+            vm.stack.push(result)
+            ns_tick(mut vm,f,[SLOT_NULL,result])
+        }
+        return SLOT_UNDEF
+    }
+    if op == 8003 {
+        if !ctor { vm_throw_type(mut vm,"Hmac requires new"); return SLOT_UNDEF }
+    }
+    if op == 1306 { return ncrypto_random_bytes(mut vm,a,b) }
+    if op == 1309 {
+        let bytes = ncrypto_random_bytes(mut vm,a,SLOT_UNDEF)
+        if vm.has_exception {
+            let error = vm.exception
+            vm.has_exception = false
+            let _ = nd_call(mut vm,b,SLOT_UNDEF,[error])
+        } else if !vm.has_fatal {
+            vm.stack.push(bytes)
+            let _ = nd_call(mut vm,b,SLOT_UNDEF,[SLOT_NULL,bytes])
+        }
+        return SLOT_UNDEF
+    }
+    if op == 1307 {
+        let list = bi_core_new_array(mut vm)
+        vm.stack.push(val_obj(list))
+        for name in ["sha1","sha256","sha384","sha512"] {
+            let label = nd_str(mut vm,name)
+            bi_core_array_push(mut vm,list,label)
+        }
+        return val_obj(list)
+    }
+    if op >= 1301 && op <= 1303 {
+        let chunks = nd_get(mut vm,receiver,"_chunks")
+        if vm.has_exception { return SLOT_UNDEF }
+        if op == 1303 {
+            let key = nd_get(mut vm,receiver,"_key")
+            if !bi_arr_is_array(vm,chunks) || !val_is_undef(key) {
+                vm_throw_err(mut vm,"Error","Cannot copy digest")
+                return SLOT_UNDEF
+            }
+            let alg = nd_get(mut vm,receiver,"_algorithm")
+            let len = nd_get(mut vm,receiver,"_length")
+            let copied = nd_invoke(mut vm,chunks,"slice",[])
+            return ncrypto_hash(mut vm,alg,SLOT_UNDEF,copied,len)
+        }
+        if !bi_arr_is_array(vm,chunks) { vm_throw_err(mut vm,"Error","Digest already called"); return SLOT_UNDEF }
+        if op == 1301 { return ncrypto_update(mut vm,receiver,chunks,a,b) }
+        return ncrypto_final(mut vm,receiver,chunks,a)
+    }
+    if (op == 1300 || op == 8003) && !ctor {
+        vm_throw_type(mut vm,if op == 8003 { "Hmac requires new" } else { "Hash requires new" })
+        return SLOT_UNDEF
+    }
+    let alg = ncrypto_algorithm(nd_text(mut vm,a),false)
+    if vm.has_exception { return SLOT_UNDEF }
+    if val_is_undef(alg) { vm_throw_err(mut vm,"Error","Unsupported digest algorithm"); return SLOT_UNDEF }
+    let key = SLOT_UNDEF
+    if op == 1305 || op == 8003 {
+        let encoding = if val_is_undef(c) { SLOT_UNDEF } else { nd_get(mut vm,c,"encoding") }
+        if vm.has_exception { return SLOT_UNDEF }
+        key = if val_is_obj(b) && bi_core_class_tag(mut vm,b) == "KeyObject" {
+            let raw_key = nd_get(mut vm,b,"_bytes")
+            bi_typed_buf_from(mut vm,[raw_key])
+        } else {
+            let source = if val_is_obj(b) && bi_typed_view_of(vm,val_as_id(b)) is .Some(_) { ncrypto_source(mut vm,b) } else { b }
+            if vm.has_exception || vm.has_fatal { return SLOT_UNDEF }
+            bi_typed_buf_from(mut vm,[source,encoding])
+        }
+        if vm.has_exception || vm.has_fatal { return SLOT_UNDEF }
+        vm.stack.push(key)
+    }
+    let chunks = val_obj(bi_core_new_array(mut vm))
+    vm.stack.push(chunks)
+    let class_name = if op == 1305 || op == 8003 { "Hmac" } else { "Hash" }
+    let h = ncrypto_hash_named(mut vm,alg,key,chunks,val_num(0.0),class_name)
+    if op != 1308 || vm.has_exception || vm.has_fatal { return h }
+    let _ = ncrypto_update(mut vm,h,chunks,b,SLOT_UNDEF)
+    if vm.has_exception || vm.has_fatal { return SLOT_UNDEF }
+    let encoding = if val_is_undef(c) { nd_str(mut vm,"hex") } else { c }
+    ncrypto_final(mut vm,h,chunks,encoding)
+}

@@ -1,0 +1,192 @@
+namespace ps
+
+priv fn nfc_mode_bits(mut vm: Vm, path: Slot, follow: bool) -> i64
+    needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    let row = if follow { nfc_sys(mut vm,6,"stat",[path]) } else { nfc_sys(mut vm,7,"lstat",[path]) }
+    let mode = nfc_at(vm,row,1)
+    nfc_num(mut vm,mode).to_i64() & 61440i64
+}
+priv fn nfc_mkdir(mut vm: Vm, p: Slot, opt: Slot) -> Slot
+    needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    let mode = val_num(511.0)
+    let recursive = false
+    if val_is_num(opt) || val_is_str(opt) { mode = nfc_mode(mut vm,opt,"mode",SLOT_UNDEF) }
+    else if ops_truthy(vm,opt) {
+        let flag = nd_get(mut vm,opt,"recursive")
+        if !val_is_undef(flag) {
+            nfc_need(mut vm,"bool",flag,"options.recursive")
+            recursive = ops_truthy(vm,flag)
+        }
+        let m = nd_get(mut vm,opt,"mode")
+        if !val_is_undef(m) { mode = nfc_mode(mut vm,m,"options.mode",SLOT_UNDEF) }
+    }
+    let path = nfc_path(mut vm,p,"path")
+    let none = SLOT_UNDEF
+    if !recursive {
+        let _ = nfc_sys(mut vm,19,"mkdir",[path,none,none,mode])
+        return none
+    }
+    let win = nd_internal(mut vm,"win32")
+    let full = nd_invoke(mut vm,win,"resolve",[path])
+    let at = full
+    let missing: Vec<Slot> = []
+    let made = none
+    while !vm.has_exception && !vm.has_fatal {
+        let _ = nfc_sys(mut vm,19,"mkdir",[at,none,none,mode])
+        if !vm.has_exception { made = at; break }
+        let err = nfc_take_error(mut vm)
+        let code = nd_get(mut vm,err,"code")
+        if nfc_eq(vm,code,"EEXIST") || ((nfc_eq(vm,code,"EPERM") || nfc_eq(vm,code,"EACCES")) && nfc_exists(mut vm,at)) {
+            if nfc_mode_bits(mut vm,at,true) != 16384 && !vm.has_exception {
+                let text = nd_text(mut vm,path)
+                nd_set(mut vm,err,"path",path)
+                if at.raw != full.raw {
+                    nfc_str_set(mut vm,err,"code","ENOTDIR")
+                    nd_set(mut vm,err,"errno",val_num(-4052.0))
+                    nfc_str_set(mut vm,err,"message","ENOTDIR: not a directory, mkdir '$text'")
+                } else { nfc_str_set(mut vm,err,"message","EEXIST: file already exists, mkdir '$text'") }
+                vm_throw(mut vm,err)
+            }
+            break
+        }
+        if !nfc_eq(vm,code,"ENOENT") { vm_throw(mut vm,err); return none }
+        let up = nd_invoke(mut vm,win,"dirname",[at])
+        if up.raw == at.raw { vm_throw(mut vm,err); return none }
+        missing.push(at)
+        at = up
+    }
+    let count = missing.len()
+    while count > 0 && !vm.has_exception && !vm.has_fatal {
+        count -= 1u64
+        at = missing[count]
+        let _ = nfc_sys(mut vm,19,"mkdir",[at,none,none,mode])
+        if val_is_undef(made) { made = at }
+    }
+    made
+}
+
+priv fn nfc_scan(mut vm: Vm, path: Slot, options: Slot) -> Slot
+    needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    let opt = nfc_options(mut vm,options)
+    let recursive = nd_get(mut vm,opt,"recursive")
+    if !val_is_nullish(recursive) { nfc_need(mut vm,"bool",recursive,"options.recursive") }
+    let types = nd_get(mut vm,opt,"withFileTypes")
+    let encoding = nd_get(mut vm,opt,"encoding")
+    let win = nd_internal(mut vm,"win32")
+    let ctor = if ops_truthy(vm,types) {
+        let core = nd_load(mut vm,"internal/fs_core")
+        nd_get(mut vm,core,"Dirent")
+    } else { SLOT_UNDEF }
+    let values: Vec<Slot> = []
+    let dirs: Vec<Slot> = [path]
+    let prefixes: Vec<str> = [""]
+    let lists: Vec<Slot> = [nfc_sys(mut vm,22,"scandir",[path])]
+    let cursors: Vec<u64> = [0u64]
+    while dirs.len() > 0 && !vm.has_exception && !vm.has_fatal {
+        let depth = dirs.len()-1u64
+        let dir = dirs[depth]
+        let list = lists[depth]
+        let i = cursors[depth]
+        if i >= bi_core_array_len(vm,val_as_id(list)) {
+            dirs.truncate(depth)
+            prefixes.truncate(depth)
+            lists.truncate(depth)
+            cursors.truncate(depth)
+            continue
+        }
+        cursors[depth] = i+2u64
+        let name = nfc_at(vm,list,i)
+        let ty = nfc_at(vm,list,i+1u64)
+        let text = nd_text(mut vm,name)
+        let prefix = prefixes[depth].clone()
+        let relative = "${prefix}${text}"
+        if ops_truthy(vm,types) {
+            let item = vm_new_instance(mut vm,ctor)
+            let _ = nd_root(mut vm,item)
+            let label = nfc_named(mut vm,name,options)
+            let parent = if nfc_eq(vm,encoding,"buffer") { nfc_buffer(mut vm,[dir]) } else { dir }
+            nd_set(mut vm,item,"name",label)
+            nd_set(mut vm,item,"parentPath",parent)
+            nd_hide(mut vm,item,"_type",ty)
+            values.push(item)
+        } else {
+            let name = nd_str(mut vm,relative)
+            values.push(nfc_named(mut vm,name,options))
+        }
+        if ops_truthy(vm,recursive) && val_is_num(ty) && val_as_num(ty) == 2.0 {
+            let next = nd_invoke(mut vm,win,"join",[dir,name])
+            dirs.push(next)
+            prefixes.push("${relative}\\")
+            lists.push(nfc_sys(mut vm,22,"scandir",[next]))
+            cursors.push(0u64)
+        }
+    }
+    as_array(mut vm,move values)
+}
+
+priv fn nfc_link(mut vm: Vm, p: Slot, a: Slot, ty: Slot) -> Slot
+    needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    if !val_is_nullish(ty) && !nfc_eq(vm,ty,"dir") && !nfc_eq(vm,ty,"file") && !nfc_eq(vm,ty,"junction") {
+        return nfc_bad(mut vm,"badValue","type",ty,"must be one of: 'dir', 'file', 'junction', undefined")
+    }
+    let target = nfc_path(mut vm,p,"target")
+    let path = nfc_path(mut vm,a,"path")
+    if vm.has_exception || vm.has_fatal { return SLOT_UNDEF }
+    let win = nd_internal(mut vm,"win32")
+    let up = nd_str(mut vm,"..")
+    let dir = nfc_eq(vm,ty,"dir")
+    let junction = nfc_eq(vm,ty,"junction")
+    if val_is_nullish(ty) {
+        let resolved = nd_invoke(mut vm,win,"resolve",[path,up,target])
+        dir = nfc_mode_bits(mut vm,resolved,true) == 16384
+        if vm.has_exception { let _ = nfc_take_error(mut vm) }
+    }
+    let dest = if junction { nd_invoke(mut vm,win,"resolve",[path,up,target]) }
+        else {
+            let slash = nd_str(mut vm,"/")
+            let back = nd_str(mut vm,"\\")
+            nd_invoke(mut vm,target,"replaceAll",[slash,back])
+        }
+    let flag = if junction { val_num(2.0) } else if dir { val_num(1.0) } else { val_num(0.0) }
+    let _ = nfc_sys(mut vm,24,"symlink",[dest,path,SLOT_UNDEF,flag])
+    SLOT_UNDEF
+}
+
+priv fn nfc_real(mut vm: Vm, path: Slot, options: Slot) -> Slot
+    needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    let win = nd_internal(mut vm,"win32")
+    let full = nd_invoke(mut vm,win,"resolve",[path])
+    let remaining: Vec<Slot> = []
+    let target = full
+    for links in 0u64..41u64 {
+        let parsed = nd_invoke(mut vm,win,"parse",[target])
+        let at = nd_get(mut vm,parsed,"root")
+        let len = nd_get(mut vm,at,"length")
+        let tail = nd_invoke(mut vm,target,"slice",[len])
+        let text = nd_text(mut vm,tail)
+        let parts: Vec<Slot> = []
+        for part in text.split("\\") { if part.len() > 0 { parts.push(nd_str(mut vm,part)) } }
+        let n = parts.len()
+        while n > 0 { n -= 1u64; remaining.push(parts[n]) }
+        while remaining.len() > 0 && !vm.has_exception && !vm.has_fatal {
+            let i = remaining.len()-1u64
+            let next = nd_invoke(mut vm,win,"join",[at,remaining[i]])
+            remaining.truncate(i)
+            if nfc_mode_bits(mut vm,next,false) != 40960 { at = next; continue }
+            if links == 40 {
+                let err = nd_obj(mut vm)
+                nd_set(mut vm,err,"errno",val_num(-4067.0))
+                nfc_str_set(mut vm,err,"code","ELOOP")
+                nfc_str_set(mut vm,err,"text","too many symbolic links encountered")
+                return nfc_system_error(mut vm,err,"realpath",full,SLOT_UNDEF)
+            }
+            let dest = nfc_sys(mut vm,25,"readlink",[next])
+            target = nd_invoke(mut vm,win,"resolve",[at,dest])
+            at = SLOT_UNDEF
+            break
+        }
+        if vm.has_exception || vm.has_fatal { return SLOT_UNDEF }
+        if !val_is_undef(at) { return nfc_named(mut vm,at,options) }
+    }
+    SLOT_UNDEF
+}

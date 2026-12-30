@@ -1,0 +1,107 @@
+namespace ps
+
+priv fn nfdir_watch_file(mut vm: Vm, input: Slot, options: Slot, callback: Slot, stop: bool) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    let win = nd_internal(mut vm,"win32")
+    let raw = nfdir_path(mut vm,input,"filename")
+    let path = nd_invoke(mut vm,win,"resolve",[raw])
+    let lib = nd_load(mut vm,"internal/fs_watch")
+    let files = nd_get(mut vm,lib,"files")
+    let w = nd_invoke(mut vm,files,"get",[path])
+    let change = nd_str(mut vm,"change")
+    if vm.has_exception { return SLOT_UNDEF }
+    if stop {
+        if !ops_truthy(vm,w) { return SLOT_UNDEF }
+        if ops_truthy(vm,options) { let _ = nd_invoke(mut vm,w,"removeListener",[change,options]) }
+        else { let _ = nd_invoke(mut vm,w,"removeAllListeners",[change]) }
+        let remaining = nd_invoke(mut vm,w,"listenerCount",[change])
+        if !ops_truthy(vm,remaining) {
+            let _ = nd_invoke(mut vm,w,"stop",[])
+            let _ = nd_invoke(mut vm,files,"delete",[path])
+        }
+        return SLOT_UNDEF
+    }
+    let supplied = val_is_obj(options) && !ops_is_callable(vm,options)
+    let listener = if supplied { callback } else { options }
+    nfdir_validate(mut vm,"fn",listener,"listener")
+    if vm.has_exception { return SLOT_UNDEF }
+    if !ops_truthy(vm,w) {
+        let opts = nd_obj(mut vm)
+        nd_set(mut vm,opts,"interval",val_num(5007.0))
+        nd_set(mut vm,opts,"persistent",SLOT_TRUE)
+        if supplied { let _ = bi_core_object_assign(mut vm,[opts,options]) }
+        w = nfdir_stat_call(mut vm,4110u64,SLOT_UNDEF,path,opts)
+        let _ = nd_invoke(mut vm,files,"set",[path,w])
+    }
+    nd_invoke(mut vm,w,"addListener",[change,listener])
+}
+
+priv fn nfdir_snapshot(mut vm: Vm, w: Slot) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    let path = nd_get(mut vm,w,"_path")
+    let opts = nd_get(mut vm,w,"_o")
+    let bigint = nd_get(mut vm,opts,"bigint")
+    let query = nd_obj(mut vm)
+    nd_set(mut vm,query,"bigint",bigint)
+    nd_set(mut vm,query,"throwIfNoEntry",SLOT_FALSE)
+    let core = nd_load(mut vm,"internal/fs_core")
+    let f = nd_get(mut vm,core,"F")
+    let stat = nd_invoke(mut vm,f,"statSync",[path,query])
+    if vm.has_exception || !val_is_nullish(stat) { return stat }
+    let cls = nd_get(mut vm,core,"Stats")
+    let args: Vec<Slot> = []
+    for i in 0u64..14u64 { args.push(val_num(0.0)) }
+    nd_new(mut vm,cls,args)
+}
+
+priv fn nfdir_stat_call(mut vm: Vm, op: u64, receiver: Slot, path: Slot, opts: Slot) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    if op == 4110 {
+        let w = nfdir_watcher(mut vm,"StatWatcher",path,opts)
+        let old = nfdir_snapshot(mut vm,w)
+        if vm.has_exception { return SLOT_UNDEF }
+        nd_hide(mut vm,w,"_stat",old)
+        let mode = nd_get(mut vm,old,"mode")
+        if ops_strict_eq(vm,mode,val_num(0.0)) {
+            let initial = nd_closure(mut vm,"",4114u64,0u8,w)
+            let _ = nfs_later(mut vm,[initial])
+        }
+        let tick = nd_closure(mut vm,"",4115u64,0u8,w)
+        let interval = nd_get(mut vm,opts,"interval")
+        let set = nd_global(mut vm,"setInterval")
+        let timer = nd_call(mut vm,set,SLOT_UNDEF,[tick,interval])
+        nd_set(mut vm,w,"_timer",timer)
+        return w
+    }
+    let w = if op >= 4114 { nd_env(vm) } else { receiver }
+    let timer = nd_get(mut vm,w,"_timer")
+    if op == 4111 {
+        let clear = nd_global(mut vm,"clearInterval")
+        let _ = nd_call(mut vm,clear,SLOT_UNDEF,[timer])
+        nd_set(mut vm,w,"_timer",SLOT_NULL)
+        let stop = nd_closure(mut vm,"",4116u64,0u8,w)
+        let tick = nd_internal(mut vm,"nextTick")
+        let _ = nd_call(mut vm,tick,SLOT_UNDEF,[stop])
+        return SLOT_UNDEF
+    }
+    if op == 4112 || op == 4113 {
+        if !val_is_nullish(timer) { let _ = nd_invoke(mut vm,timer,if op == 4112 { "ref" } else { "unref" },[]) }
+        return w
+    }
+    if op == 4116 {
+        let event = nd_str(mut vm,"stop")
+        return nd_invoke(mut vm,w,"emit",[event])
+    }
+    if !ops_truthy(vm,timer) { return SLOT_UNDEF }
+    let change = nd_str(mut vm,"change")
+    let old = nd_get(mut vm,w,"_stat")
+    if op == 4114 { return nd_invoke(mut vm,w,"emit",[change,old,old]) }
+    let now = nfdir_snapshot(mut vm,w)
+    if vm.has_exception { return SLOT_UNDEF }
+    for key in ["mtimeMs","size","ino","mode","ctimeMs"] {
+        let a = nd_get(mut vm,old,key)
+        let b = nd_get(mut vm,now,key)
+        if !ops_strict_eq(vm,a,b) {
+            nd_hide(mut vm,w,"_stat",now)
+            return nd_invoke(mut vm,w,"emit",[change,now,old])
+        }
+    }
+    SLOT_UNDEF
+}

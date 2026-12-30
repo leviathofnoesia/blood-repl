@@ -1,0 +1,191 @@
+namespace ps
+
+// Weak IDs are owned by this private session table. None are exposed as JS
+// properties, so recycling an ID cannot grant a stale wrapper another target.
+priv fn nweak_record(mut vm: Vm) -> Slot {
+    let value = nd_obj(mut vm)
+    vm.heap.objs[val_as_id(value).to_u64()].proto = -1i32
+    value
+}
+
+priv fn nweak_setup(mut vm: Vm) {
+    let mark = vm.stack.len()
+    let env = nweak_record(mut vm)
+    let table = nweak_record(mut vm)
+    nd_set(mut vm,env,"table",table)
+    let packed = (val_as_id(env).to_u64()+1u64) << 16u64
+    for name in ["WeakRef","FinalizationRegistry"] {
+        let kind = if name == "WeakRef" { 6700u64 } else { 6701u64 }
+        let c = nd_ctor(mut vm,name,packed | kind,1u8)
+        let proto = nd_obj(mut vm)
+        nd_hide(mut vm,c,"prototype",proto)
+        nd_hide(mut vm,proto,"constructor",c)
+        let tag = nd_str(mut vm,name)
+        obj_define_prop(mut vm.heap,val_as_id(proto),SYM_TO_STRING_TAG,true,tag,PROP_HIDDEN)
+        if kind == 6700 {
+            let deref = nd_closure(mut vm,"deref",6702u64,0u8,env)
+            nd_hide(mut vm,proto,"deref",deref)
+        } else {
+            let reg = nd_closure(mut vm,"register",6703u64,2u8,env)
+            let unreg = nd_closure(mut vm,"unregister",6704u64,1u8,env)
+            nd_hide(mut vm,proto,"register",reg)
+            nd_hide(mut vm,proto,"unregister",unreg)
+        }
+        nd_set(mut vm,env,name,c)
+        nd_set_global(mut vm,name,c)
+    }
+    let hook = nd_closure(mut vm,"",6705u64,0u8,env)
+    vm.hooks[1u64] = hook
+    vm.stack.truncate(mark)
+}
+
+priv fn nweak_slot(mut vm: Vm, op: f64, value: Slot) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    dynamic_api(mut vm,28u64,[val_num(op),value])
+}
+
+priv fn nweak_alive(vm: Vm, id: Slot) -> bool {
+    if !val_is_num(id) { return false }
+    let i = val_as_num(id).to_u64()
+    i < vm.weak.len() && val_is_obj(vm.weak[i])
+}
+
+priv fn nweak_drop(mut vm: Vm, entry: Slot) needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    for key in ["id","token"] {
+        let slot = nd_get(mut vm,entry,key)
+        if val_is_num(slot) { let _ = nweak_slot(mut vm,6.0,slot) }
+    }
+}
+
+priv fn nweak_append(mut vm: Vm, list: Slot, entry: Slot) needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    let tail = nd_get(mut vm,list,"tail")
+    if val_is_obj(tail) { nd_set(mut vm,tail,"next",entry) }
+    else { nd_set(mut vm,list,"head",entry) }
+    nd_set(mut vm,list,"tail",entry)
+    nd_set(mut vm,entry,"next",SLOT_UNDEF)
+}
+
+// Remove all matched entries before calling user code. A cleanup callback can
+// register more objects or unregister an unrelated token on this same registry.
+priv fn nweak_filter(mut vm: Vm, state: Slot, token: Slot, sweep: bool, owner_dead: bool) -> bool needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    let dead = nweak_record(mut vm)
+    let entry = nd_get(mut vm,state,"head")
+    nd_set(mut vm,state,"head",SLOT_UNDEF)
+    nd_set(mut vm,state,"tail",SLOT_UNDEF)
+    let changed = false
+    let mark = vm.stack.len()
+    while val_is_obj(entry) {
+        vm.stack.truncate(mark)
+        // Relinking the previous entry removed this chain from the registry.
+        vm.stack.push(entry)
+        let next = nd_get(mut vm,entry,"next")
+        let id = nd_get(mut vm,entry,"id")
+        let key = nd_get(mut vm,entry,"token")
+        let remove = if sweep { owner_dead || !nweak_alive(vm,id) }
+            else { nweak_alive(vm,key) && vm.weak[val_as_num(key).to_u64()].raw == token.raw }
+        if remove {
+            changed = true
+            nweak_drop(mut vm,entry)
+            if sweep && !owner_dead { nweak_append(mut vm,dead,entry) }
+        } else { nweak_append(mut vm,state,entry) }
+        entry = next
+    }
+    if changed && sweep && !owner_dead {
+        let cleanup = nd_get(mut vm,state,"cleanup")
+        entry = nd_get(mut vm,dead,"head")
+        while val_is_obj(entry) && !vm.has_exception && !vm.has_fatal {
+            let held = nd_get(mut vm,entry,"held")
+            let _ = nd_call(mut vm,cleanup,SLOT_UNDEF,[held])
+            entry = nd_get(mut vm,entry,"next")
+            vm.stack.truncate(mark)
+        }
+    }
+    changed
+}
+
+priv fn nweak_sweep(mut vm: Vm, env: Slot) needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    let table = nd_get(mut vm,env,"table")
+    let state = nd_get(mut vm,env,"head")
+    let previous = SLOT_UNDEF
+    let mark = vm.stack.len()
+    while val_is_obj(state) && !vm.has_exception && !vm.has_fatal {
+        vm.stack.truncate(mark)
+        let owner = nd_get(mut vm,state,"owner")
+        let gone = !nweak_alive(vm,owner)
+        let cleanup = nd_get(mut vm,state,"cleanup")
+        if val_is_obj(cleanup) { let _ = nweak_filter(mut vm,state,SLOT_UNDEF,true,gone) }
+        else if gone { nweak_drop(mut vm,state) }
+        let next = nd_get(mut vm,state,"next")
+        if gone {
+            let _ = nweak_slot(mut vm,6.0,owner)
+            let key = nd_get(mut vm,state,"key")
+            let text = nd_text(mut vm,key)
+            if nd_get(mut vm,table,text).raw == state.raw { nd_set(mut vm,table,text,SLOT_UNDEF) }
+            if val_is_obj(previous) { nd_set(mut vm,previous,"next",next) }
+            else { nd_set(mut vm,env,"head",next) }
+            if !val_is_obj(next) { nd_set(mut vm,env,"tail",previous) }
+        } else { previous = state }
+        state = next
+    }
+}
+
+priv fn nweak_call(mut vm: Vm, op: u64, receiver: Slot, args: Vec<Slot>, ctor: bool) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    let env = nd_env(vm)
+    if op == 6705 { nweak_sweep(mut vm,env); return SLOT_UNDEF }
+    let first = bi_core_arg(args,0u64)
+    let table = nd_get(mut vm,env,"table")
+    if op <= 6701 {
+        if !ctor { vm_throw_type(mut vm,"Class constructor requires new"); return SLOT_UNDEF }
+        if op == 6700 && !val_is_obj(first) { vm_throw_type(mut vm,"WeakRef target must be an object"); return SLOT_UNDEF }
+        if op == 6701 && !ops_is_callable(vm,first) { vm_throw_type(mut vm,"FinalizationRegistry cleanup must be callable"); return SLOT_UNDEF }
+        let c = nd_get(mut vm,env,if op == 6700 { "WeakRef" } else { "FinalizationRegistry" })
+        let obj = vm_new_instance(mut vm,c)
+        if !val_is_obj(obj) { return SLOT_UNDEF }
+        vm.stack.push(obj)
+        let state = nweak_record(mut vm)
+        let id = val_as_id(obj)
+        let key = nd_str(mut vm,"$id")
+        nd_set(mut vm,state,"key",key)
+        let owner = nweak_slot(mut vm,0.0,obj)
+        nd_set(mut vm,state,"owner",owner)
+        if op == 6700 {
+            let target = nweak_slot(mut vm,0.0,first)
+            nd_set(mut vm,state,"id",target)
+        } else { nd_set(mut vm,state,"cleanup",first) }
+        nd_set(mut vm,table,"$id",state)
+        nweak_append(mut vm,env,state)
+        return obj
+    }
+    if !val_is_obj(receiver) { vm_throw_type(mut vm,"Invalid weak receiver"); return SLOT_UNDEF }
+    let id = val_as_id(receiver)
+    let state = nd_get(mut vm,table,"$id")
+    if !val_is_obj(state) { vm_throw_type(mut vm,"Invalid weak receiver"); return SLOT_UNDEF }
+    let owner = nd_get(mut vm,state,"owner")
+    let cleanup = nd_get(mut vm,state,"cleanup")
+    if !nweak_alive(vm,owner) || val_is_obj(cleanup) == (op == 6702) {
+        vm_throw_type(mut vm,"Invalid weak receiver")
+        return SLOT_UNDEF
+    }
+    if op == 6702 {
+        let target = nd_get(mut vm,state,"id")
+        return nweak_slot(mut vm,1.0,target)
+    }
+    if op == 6704 {
+        if !val_is_obj(first) { vm_throw_type(mut vm,"Unregister token must be an object"); return SLOT_UNDEF }
+        return val_bool(nweak_filter(mut vm,state,first,false,false))
+    }
+    let held = bi_core_arg(args,1u64)
+    let token = bi_core_arg(args,2u64)
+    if !val_is_obj(first) { vm_throw_type(mut vm,"FinalizationRegistry target must be an object"); return SLOT_UNDEF }
+    if first.raw == held.raw { vm_throw_type(mut vm,"The held value must differ from the target"); return SLOT_UNDEF }
+    if !val_is_undef(token) && !val_is_obj(token) { vm_throw_type(mut vm,"Unregister token must be an object"); return SLOT_UNDEF }
+    let entry = nweak_record(mut vm)
+    let target = nweak_slot(mut vm,0.0,first)
+    nd_set(mut vm,entry,"id",target)
+    nd_set(mut vm,entry,"held",held)
+    if val_is_obj(token) {
+        let t = nweak_slot(mut vm,0.0,token)
+        nd_set(mut vm,entry,"token",t)
+    }
+    nweak_append(mut vm,state,entry)
+    SLOT_UNDEF
+}

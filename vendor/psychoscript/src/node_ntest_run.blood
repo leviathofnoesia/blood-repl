@@ -1,0 +1,362 @@
+namespace ps
+
+priv fn nt_error_text(mut vm: Vm, error: Slot) -> str needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    if val_is_undef(error) { return "" }
+    if val_is_obj(error) {
+        let message = nd_get(mut vm,error,"message")
+        if !val_is_nullish(message) { return nd_text(mut vm,message) }
+    }
+    nd_text(mut vm,error)
+}
+
+priv fn nt_collect_each(mut vm: Vm, suite: Slot, key: str, reverse: bool) -> Vec<Slot> needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    let out: Vec<Slot> = []
+    let parent = nd_get(mut vm,suite,"parent")
+    if !reverse && val_is_obj(parent) {
+        let inherited = nt_collect_each(mut vm,parent,key,false)
+        for item in inherited { out.push(item) }
+    }
+    let list = nd_get(mut vm,suite,key)
+    if bi_arr_is_array(vm,list) {
+        let n = bi_core_array_len(vm,val_as_id(list))
+        if reverse {
+            let i = n
+            while i > 0u64 { out.push(bi_core_array_get(vm,val_as_id(list),i-1u64)); i -= 1u64 }
+        } else {
+            for i in 0u64..n { out.push(bi_core_array_get(vm,val_as_id(list),i)) }
+        }
+    }
+    if reverse && val_is_obj(parent) {
+        let inherited = nt_collect_each(mut vm,parent,key,true)
+        for item in inherited { out.push(item) }
+    }
+    out
+}
+
+priv fn nt_frame(mut vm: Vm, kind: str, owner: Slot, case_value: Slot, suite: Slot, runner: Slot, ctx: Slot, before: Vec<Slot>, after: Vec<Slot>) -> Slot {
+    let frame = nd_obj(mut vm)
+    let before_array = val_obj(bi_core_new_array(mut vm))
+    let after_array = val_obj(bi_core_new_array(mut vm))
+    for item in before { bi_core_array_push(mut vm,val_as_id(before_array),item) }
+    for item in after { bi_core_array_push(mut vm,val_as_id(after_array),item) }
+    nd_set(mut vm,frame,"kind",nd_str(mut vm,kind))
+    nd_set(mut vm,frame,"owner",owner)
+    nd_set(mut vm,frame,"test",case_value)
+    nd_set(mut vm,frame,"suite",suite)
+    nd_set(mut vm,frame,"runner",runner)
+    nd_set(mut vm,frame,"ctx",ctx)
+    nd_set(mut vm,frame,"before",before_array)
+    nd_set(mut vm,frame,"after",after_array)
+    nd_set(mut vm,frame,"phase",nd_str(mut vm,"before"))
+    nd_set(mut vm,frame,"index",val_num(0.0))
+    nd_set(mut vm,frame,"error",SLOT_UNDEF)
+    nd_set(mut vm,frame,"waiting",SLOT_FALSE)
+    nd_set(mut vm,frame,"skipBody",SLOT_FALSE)
+    frame
+}
+
+priv fn nt_frame_error(mut vm: Vm, frame: Slot, error: Slot) needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    if val_is_undef(nd_get(mut vm,frame,"error")) { nd_set(mut vm,frame,"error",error) }
+}
+
+priv fn nt_invoke_frame(mut vm: Vm, frame: Slot, callback: Slot, receiver: Slot, args: Vec<Slot>) needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    if !ops_is_callable(vm,callback) { nt_frame_resume(mut vm,frame,true,SLOT_UNDEF); return }
+    let state = nt_state(mut vm)
+    let prior = nd_get(mut vm,state,"current")
+    let suite = nd_get(mut vm,frame,"suite")
+    if val_is_obj(suite) { nd_set(mut vm,state,"current",suite) }
+    let prior_context = nd_get(mut vm,state,"activeContext")
+    nd_set(mut vm,state,"activeContext",nd_get(mut vm,frame,"ctx"))
+    let result = nd_call(mut vm,callback,receiver,args)
+    nd_set(mut vm,state,"activeContext",prior_context)
+    nd_set(mut vm,state,"current",prior)
+    if vm.has_exception {
+        let error = nt_take(mut vm)
+        nt_frame_error(mut vm,frame,error)
+        if nd_text(mut vm,nd_get(mut vm,frame,"phase")) == "before" { nd_set(mut vm,frame,"skipBody",SLOT_TRUE) }
+        nt_frame_resume(mut vm,frame,false,error)
+        return
+    }
+    if prom_is_promise(vm,result) {
+        nd_set(mut vm,frame,"waiting",SLOT_TRUE)
+        let ok = nd_closure(mut vm,"",8522u64,1u8,frame)
+        let bad = nd_closure(mut vm,"",8523u64,1u8,frame)
+        let _ = nd_invoke(mut vm,result,"then",[ok,bad])
+        if vm.has_exception {
+            let error = nt_take(mut vm)
+            nt_frame_error(mut vm,frame,error)
+            nd_set(mut vm,frame,"waiting",SLOT_FALSE)
+            nt_frame_resume(mut vm,frame,false,error)
+        }
+        return
+    }
+    nt_frame_resume(mut vm,frame,true,result)
+}
+
+priv fn nt_frame_resume(mut vm: Vm, frame: Slot, ok: bool, value: Slot) needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    if !val_is_obj(frame) { return }
+    nd_set(mut vm,frame,"waiting",SLOT_FALSE)
+    if !ok {
+        nt_frame_error(mut vm,frame,value)
+        let phase = nd_text(mut vm,nd_get(mut vm,frame,"phase"))
+        if phase == "before" { nd_set(mut vm,frame,"skipBody",SLOT_TRUE) }
+    }
+    nt_frame_advance(mut vm,frame)
+}
+
+priv fn nt_frame_advance(mut vm: Vm, frame: Slot) needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    if nt_bool(mut vm,frame,"waiting") { return }
+    let phase = nd_text(mut vm,nd_get(mut vm,frame,"phase"))
+    if phase == "before" {
+        let list = nd_get(mut vm,frame,"before")
+        let index = nt_num(mut vm,frame,"index").to_u64()
+        if bi_arr_is_array(vm,list) && index < bi_core_array_len(vm,val_as_id(list)) {
+            nd_set(mut vm,frame,"index",val_num((index+1u64).to_f64()))
+            let hook = bi_core_array_get(vm,val_as_id(list),index)
+            let callback = nd_get(mut vm,hook,"fn")
+            nt_invoke_frame(mut vm,frame,callback,nd_get(mut vm,frame,"ctx"),[nd_get(mut vm,frame,"ctx")])
+            return
+        }
+        nd_set(mut vm,frame,"index",val_num(0.0))
+        let kind = nd_text(mut vm,nd_get(mut vm,frame,"kind"))
+        if kind == "test" && nt_bool(mut vm,frame,"skipBody") {
+            nd_set(mut vm,frame,"phase",nd_str(mut vm,"after"))
+        } else if kind == "test" {
+            nd_set(mut vm,frame,"phase",nd_str(mut vm,"body"))
+        } else {
+            nd_set(mut vm,frame,"phase",nd_str(mut vm,"done"))
+        }
+        nt_frame_advance(mut vm,frame)
+        return
+    }
+    if phase == "body" {
+        nd_set(mut vm,frame,"phase",nd_str(mut vm,"body-called"))
+        let case_value = nd_get(mut vm,frame,"test")
+        let callback = nd_get(mut vm,case_value,"fn")
+        nt_invoke_frame(mut vm,frame,callback,nd_get(mut vm,frame,"ctx"),[nd_get(mut vm,frame,"ctx")])
+        return
+    }
+    if phase == "body-called" {
+        let current_case = nd_get(mut vm,frame,"test")
+        let options = nd_get(mut vm,current_case,"options")
+        if nt_option_flag(mut vm,options,"expectFailure") {
+            if val_is_undef(nd_get(mut vm,frame,"error")) {
+                nt_frame_error(mut vm,frame,nd_new(mut vm,nd_global(mut vm,"Error"),[nd_str(mut vm,"Expected test to fail")]))
+            } else {
+                nd_set(mut vm,frame,"error",SLOT_UNDEF)
+            }
+        }
+        nd_set(mut vm,frame,"phase",nd_str(mut vm,"after"))
+        nd_set(mut vm,frame,"index",val_num(0.0))
+        nt_frame_advance(mut vm,frame)
+        return
+    }
+    if phase == "after" {
+        let list = nd_get(mut vm,frame,"after")
+        let index = nt_num(mut vm,frame,"index").to_u64()
+        if bi_arr_is_array(vm,list) && index < bi_core_array_len(vm,val_as_id(list)) {
+            nd_set(mut vm,frame,"index",val_num((index+1u64).to_f64()))
+            let hook = bi_core_array_get(vm,val_as_id(list),index)
+            let callback = nd_get(mut vm,hook,"fn")
+            nt_invoke_frame(mut vm,frame,callback,nd_get(mut vm,frame,"ctx"),[nd_get(mut vm,frame,"ctx")])
+            return
+        }
+        nd_set(mut vm,frame,"phase",nd_str(mut vm,"done"))
+    }
+    if phase == "done" || nd_text(mut vm,nd_get(mut vm,frame,"phase")) == "done" {
+        let kind = nd_text(mut vm,nd_get(mut vm,frame,"kind"))
+        if kind == "test" { nt_finish_test(mut vm,frame) }
+        else { nt_suite_hooks_done(mut vm,frame) }
+    }
+}
+
+priv fn nt_complete_test(mut vm: Vm, case_value: Slot, status: str, error: Slot) needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    let frame = nd_obj(mut vm)
+    nd_set(mut vm,frame,"test",case_value)
+    nd_set(mut vm,frame,"ctx",SLOT_UNDEF)
+    nd_set(mut vm,frame,"runner",SLOT_UNDEF)
+    nd_set(mut vm,frame,"error",error)
+    nd_set(mut vm,frame,"kind",nd_str(mut vm,"test"))
+    nd_set(mut vm,frame,"phase",nd_str(mut vm,"complete"))
+    nd_set(mut vm,frame,"status",nd_str(mut vm,status))
+    nt_finish_test(mut vm,frame)
+}
+
+priv fn nt_finish_test(mut vm: Vm, frame: Slot) needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    let case_value = nd_get(mut vm,frame,"test")
+    if nt_bool(mut vm,case_value,"done") { return }
+    let ctx = nd_get(mut vm,frame,"ctx")
+    let error = nd_get(mut vm,frame,"error")
+    let status = nd_text(mut vm,nd_get(mut vm,frame,"status"))
+    if status.len() == 0u64 || status == "undefined" {
+        if !val_is_undef(error) { status = "failed" }
+        else if val_is_obj(ctx) && nt_bool(mut vm,ctx,"_skip") { status = "skipped" }
+        else if val_is_obj(ctx) && nt_bool(mut vm,ctx,"_todo") { status = "todo" }
+        else { status = "passed" }
+    }
+    if !val_is_undef(error) { nd_set(mut vm,case_value,"error",error) }
+    if val_is_obj(ctx) {
+        nd_set(mut vm,case_value,"diagnostics",nd_get(mut vm,ctx,"diagnostics"))
+        if nt_bool(mut vm,ctx,"_skip") { nd_set(mut vm,case_value,"skipReason",nd_get(mut vm,ctx,"_reason")) }
+        if nt_bool(mut vm,ctx,"_todo") { nd_set(mut vm,case_value,"todoReason",nd_get(mut vm,ctx,"_reason")) }
+    }
+    let started = nd_get(mut vm,case_value,"startedAt")
+    if val_is_num(started) { nd_set(mut vm,case_value,"duration",val_num(vm_mono_ns().to_f64()/1000000.0-val_as_num(started))) }
+    nd_set(mut vm,case_value,"status",nd_str(mut vm,status))
+    nd_set(mut vm,case_value,"done",SLOT_TRUE)
+    nd_set(mut vm,case_value,"running",SLOT_FALSE)
+    let state = nt_state(mut vm)
+    bi_core_array_push(mut vm,val_as_id(nd_get(mut vm,state,"results")),case_value)
+    let count = nt_num(mut vm,state,"outstanding")
+    nd_set(mut vm,state,"outstanding",val_num(if count > 0.0 { count-1.0 } else { 0.0 }))
+    let event = if status == "failed" { "test:fail" } else if status == "skipped" { "test:skip" } else if status == "todo" { "test:todo" } else { "test:pass" }
+    nt_emit(mut vm,state,event,case_value)
+    nt_emit(mut vm,state,"test:complete",case_value)
+    nt_resolve(mut vm,nd_get(mut vm,case_value,"promise"),case_value)
+    let runner = nd_get(mut vm,frame,"runner")
+    if val_is_obj(runner) { nt_suite_advance(mut vm,runner) }
+    nt_check_runs(mut vm)
+}
+
+priv fn nt_start_test(mut vm: Vm, case_value: Slot) needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    if !val_is_obj(case_value) || nt_bool(mut vm,case_value,"done") || nt_bool(mut vm,case_value,"running") { return }
+    nd_set(mut vm,case_value,"scheduled",SLOT_TRUE)
+    let state = nt_state(mut vm)
+    let options = nd_get(mut vm,case_value,"options")
+    if nt_option_flag(mut vm,options,"skip") { nt_complete_test(mut vm,case_value,"skipped",SLOT_UNDEF); return }
+    if nt_option_flag(mut vm,options,"todo") { nt_complete_test(mut vm,case_value,"todo",SLOT_UNDEF); return }
+    if nt_bool(mut vm,state,"hasOnly") && !nt_option_flag(mut vm,options,"only") {
+        nt_complete_test(mut vm,case_value,"skipped",SLOT_UNDEF)
+        return
+    }
+    nd_set(mut vm,case_value,"running",SLOT_TRUE)
+    nd_set(mut vm,case_value,"started",SLOT_TRUE)
+    nd_set(mut vm,case_value,"startedAt",val_num(vm_mono_ns().to_f64()/1000000.0))
+    let suite = nd_get(mut vm,case_value,"suite")
+    let ctx = nt_context(mut vm,case_value,suite)
+    nd_set(mut vm,case_value,"context",ctx)
+    let before = nt_collect_each(mut vm,suite,"beforeEach",false)
+    let after = nt_collect_each(mut vm,suite,"afterEach",true)
+    let runner = nd_get(mut vm,case_value,"runner")
+    let frame = nt_frame(mut vm,"test",case_value,case_value,suite,runner,ctx,before,after)
+    nt_frame_advance(mut vm,frame)
+}
+
+priv fn nt_suite_frame(mut vm: Vm, suite: Slot, runner: Slot, key: str) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    let list = nd_get(mut vm,suite,key)
+    let frame = nt_frame(mut vm,"suite",runner,SLOT_UNDEF,suite,runner,SLOT_UNDEF,if key == "before" { bi_core_array_like(mut vm,list) ?? [] } else { [] },if key == "after" { bi_core_array_like(mut vm,list) ?? [] } else { [] })
+    nd_set(mut vm,frame,"suiteHook",nd_str(mut vm,key))
+    frame
+}
+
+priv fn nt_suite_hooks_done(mut vm: Vm, frame: Slot) needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    let runner = nd_get(mut vm,frame,"runner")
+    if val_is_obj(runner) {
+        nd_set(mut vm,runner,"waiting",SLOT_FALSE)
+        if nt_text(mut vm,runner,"phase") == "before" { nd_set(mut vm,runner,"phase",nd_str(mut vm,"tests")) }
+        else { nd_set(mut vm,runner,"phase",nd_str(mut vm,"done")) }
+        nt_suite_advance(mut vm,runner)
+    }
+}
+
+priv fn nt_suite_advance(mut vm: Vm, runner: Slot) needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    if !val_is_obj(runner) || nt_bool(mut vm,runner,"waiting") { return }
+    let suite = nd_get(mut vm,runner,"suite")
+    let phase = nt_text(mut vm,runner,"phase")
+    if phase == "before" {
+        nd_set(mut vm,runner,"waiting",SLOT_TRUE)
+        let frame = nt_suite_frame(mut vm,suite,runner,"before")
+        nt_frame_advance(mut vm,frame)
+        return
+    }
+    if phase == "tests" {
+        let tests = nd_get(mut vm,suite,"tests")
+        let index = nt_num(mut vm,runner,"index").to_u64()
+        if bi_arr_is_array(vm,tests) && index < bi_core_array_len(vm,val_as_id(tests)) {
+            nd_set(mut vm,runner,"index",val_num((index+1u64).to_f64()))
+            let case_value = bi_core_array_get(vm,val_as_id(tests),index)
+            nd_set(mut vm,case_value,"runner",runner)
+            nt_start_test(mut vm,case_value)
+            return
+        }
+        let suites = nd_get(mut vm,suite,"suites")
+        let child_index = nt_num(mut vm,runner,"childIndex").to_u64()
+        if bi_arr_is_array(vm,suites) && child_index < bi_core_array_len(vm,val_as_id(suites)) {
+            nd_set(mut vm,runner,"childIndex",val_num((child_index+1u64).to_f64()))
+            let child = bi_core_array_get(vm,val_as_id(suites),child_index)
+            nd_set(mut vm,child,"parentRunner",runner)
+            nt_start_suite(mut vm,child)
+            return
+        }
+        nd_set(mut vm,runner,"phase",nd_str(mut vm,"after"))
+        nd_set(mut vm,runner,"waiting",SLOT_TRUE)
+        let frame = nt_suite_frame(mut vm,suite,runner,"after")
+        nt_frame_advance(mut vm,frame)
+        return
+    }
+    if phase == "after" { return }
+    if phase == "done" {
+        nd_set(mut vm,runner,"waiting",SLOT_FALSE)
+        nt_finish_suite(mut vm,runner)
+    }
+}
+
+priv fn nt_start_suite(mut vm: Vm, suite: Slot) needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    if !val_is_obj(suite) || nt_bool(mut vm,suite,"done") || nt_bool(mut vm,suite,"running") { return }
+    nd_set(mut vm,suite,"scheduled",SLOT_TRUE)
+    nd_set(mut vm,suite,"running",SLOT_TRUE)
+    let runner = nd_obj(mut vm)
+    nd_set(mut vm,runner,"suite",suite)
+    nd_set(mut vm,runner,"phase",nd_str(mut vm,"before"))
+    nd_set(mut vm,runner,"index",val_num(0.0))
+    nd_set(mut vm,runner,"childIndex",val_num(0.0))
+    nd_set(mut vm,runner,"waiting",SLOT_FALSE)
+    nd_set(mut vm,suite,"runner",runner)
+    nt_suite_advance(mut vm,runner)
+}
+
+priv fn nt_finish_suite(mut vm: Vm, runner: Slot) needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    let suite = nd_get(mut vm,runner,"suite")
+    if nt_bool(mut vm,suite,"done") { return }
+    nd_set(mut vm,suite,"done",SLOT_TRUE)
+    nd_set(mut vm,suite,"running",SLOT_FALSE)
+    nt_resolve(mut vm,nd_get(mut vm,suite,"promise"),suite)
+    let parent = nd_get(mut vm,suite,"parentRunner")
+    if val_is_obj(parent) { nt_suite_advance(mut vm,parent) }
+    nt_check_runs(mut vm)
+}
+
+priv fn nt_text(mut vm: Vm, obj: Slot, key: str) -> str needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    let value = nd_get(mut vm,obj,key)
+    if val_is_str(value) { nd_text(mut vm,value) } else { "" }
+}
+
+priv fn nt_context_call(mut vm: Vm, op: u64, receiver: Slot, args: Vec<Slot>) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    if op == 8524u64 || op == 8525u64 {
+        let field = if op == 8524u64 { "_skip" } else { "_todo" }
+        nd_set(mut vm,receiver,field,SLOT_TRUE)
+        if !val_is_undef(bi_core_arg(args,0u64)) { nd_set(mut vm,receiver,"_reason",bi_core_arg(args,0u64)) }
+        return SLOT_UNDEF
+    }
+    if op == 8526u64 {
+        let count = bi_core_arg(args,0u64)
+        if !val_is_num(count) || val_as_num(count) < 0.0 { vm_throw_range(mut vm,"The plan count must be a non-negative integer"); return SLOT_UNDEF }
+        nd_set(mut vm,receiver,"_plan",count)
+        return SLOT_UNDEF
+    }
+    if op == 8527u64 {
+        let value = bi_core_arg(args,0u64)
+        bi_core_array_push(mut vm,val_as_id(nd_get(mut vm,receiver,"diagnostics")),value)
+        let state = nt_state(mut vm)
+        nt_emit(mut vm,state,"test:diagnostic",value)
+        return SLOT_UNDEF
+    }
+    if op == 8528u64 || op == 8529u64 {
+        let (name,options,callback): (str,Slot,Slot) = nt_parse_call(mut vm,args,op == 8529u64)
+        let suite = nd_get(mut vm,receiver,"_suite")
+        if op == 8528u64 { return nd_get(mut vm,nt_register_test(mut vm,suite,name,options,callback,""),"promise") }
+        return nd_get(mut vm,nt_register_suite(mut vm,suite,name,options,callback,""),"promise")
+    }
+    let kind = if op == 8530u64 { "before" } else if op == 8531u64 { "after" } else if op == 8532u64 { "beforeEach" } else { "afterEach" }
+    nt_register_hook(mut vm,receiver,args,kind)
+}

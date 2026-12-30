@@ -1,0 +1,159 @@
+namespace ps
+
+priv fn nr_from_create(mut vm: Vm, wrap: bool, source: Slot, options: Slot) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    let ctor = nr_class(mut vm,"Readable")
+    let object = nd_global(mut vm,"Object")
+    let ctx = nd_obj(mut vm)
+    let opts = nd_obj(mut vm)
+    nd_set(mut vm,ctx,"source",source)
+    let mode = SLOT_TRUE
+    if wrap {
+        mode = nd_get(mut vm,source,"readableObjectMode")
+        if val_is_nullish(mode) { mode = nd_get(mut vm,source,"objectMode") }
+        if val_is_nullish(mode) { mode = SLOT_TRUE }
+    }
+    nd_set(mut vm,opts,"objectMode",mode)
+    let buffer = nd_global(mut vm,"Buffer")
+    let single = !wrap && (val_is_str(source) || (ops_instanceof(mut vm,source,buffer) ?? false))
+    if !wrap && !single {
+        let async_it = if val_is_nullish(source) { SLOT_UNDEF } else { nevt_get(mut vm,source,val_sym(SYM_ASYNC_ITERATOR)) }
+        let asynchronous = ops_truthy(vm,async_it)
+        let get_it = if asynchronous { async_it } else if !val_is_nullish(source) { nevt_get(mut vm,source,val_sym(SYM_ITERATOR)) } else { SLOT_UNDEF }
+        if !ops_truthy(vm,get_it) { return nevt_bad(mut vm,"badType","iterable","an instance of Iterable",source) }
+        let iterator = nd_call(mut vm,get_it,source,[])
+        nd_set(mut vm,ctx,"iterator",iterator)
+        nd_set(mut vm,ctx,"async",val_bool(asynchronous))
+        nd_set(mut vm,opts,"highWaterMark",val_num(1.0))
+    }
+    let _ = nd_invoke(mut vm,object,"assign",[opts,options])
+    if wrap || single {
+        let method = if wrap { "destroy" } else { "read" }
+        let f = nd_closure(mut vm,method,if wrap { 5010u64 } else { 5011u64 },if wrap { 2u8 } else { 0u8 },ctx)
+        nd_set(mut vm,opts,method,f)
+    }
+    let stream = nd_new(mut vm,ctor,[opts])
+    nd_set(mut vm,ctx,"stream",stream)
+    if wrap { return nd_invoke(mut vm,stream,"wrap",[source]) }
+    if !single {
+        let read = nd_closure(mut vm,"",5012u64,0u8,ctx)
+        let destroy = nd_closure(mut vm,"",5013u64,2u8,ctx)
+        nd_set(mut vm,stream,"_read",read)
+        nd_set(mut vm,stream,"_destroy",destroy)
+    }
+    stream
+}
+
+priv fn nr_from_push(mut vm: Vm, ctx: Slot, stream: Slot, value: Slot) -> bool needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    if val_is_null(value) {
+        nd_set(mut vm,ctx,"reading",SLOT_FALSE)
+        let err = nr_coded(mut vm,"TypeError","ERR_STREAM_NULL_VALUES","May not write null values to stream")
+        vm_throw(mut vm,err)
+        return false
+    }
+    let more = nd_invoke(mut vm,stream,"push",[value])
+    if !ops_truthy(vm,more) {
+        nd_set(mut vm,ctx,"reading",SLOT_FALSE)
+        return false
+    }
+    true
+}
+
+priv fn nr_from_result(mut vm: Vm, ctx: Slot, stream: Slot, result: Slot) -> bool needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    let value = nd_get(mut vm,result,"value")
+    if nr_flag(mut vm,result,"done") {
+        let _ = nd_invoke(mut vm,stream,"push",[SLOT_NULL])
+        return false
+    }
+    if ops_truthy(vm,value) && nevt_has(mut vm,value,"then") {
+        nr_await(mut vm,ctx,value,5015u64,5016u64)
+        return false
+    }
+    nr_from_push(mut vm,ctx,stream,value)
+}
+
+priv fn nr_from_pull(mut vm: Vm, op: u64, ctx: Slot, stream: Slot, arg: Slot) needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    if op == 5016 {
+        let _ = nd_invoke(mut vm,stream,"destroy",[arg])
+        return
+    }
+    if op == 5012 {
+        if nr_flag(mut vm,ctx,"reading") { return }
+        nd_set(mut vm,ctx,"reading",SLOT_TRUE)
+    }
+    let more = true
+    if op == 5014 { more = nr_from_result(mut vm,ctx,stream,arg) }
+    if op == 5015 { more = nr_from_push(mut vm,ctx,stream,arg) }
+    let iterator = nd_get(mut vm,ctx,"iterator")
+    let asynchronous = nr_flag(mut vm,ctx,"async")
+    let mark = vm.stack.len()
+    while more && !vm.has_exception && !vm.has_fatal {
+        let step = nd_invoke(mut vm,iterator,"next",[])
+        if vm.has_exception { break }
+        if asynchronous {
+            nr_await(mut vm,ctx,step,5014u64,5016u64)
+            break
+        }
+        more = nr_from_result(mut vm,ctx,stream,step)
+        vm.stack.truncate(mark)
+    }
+    if vm.has_exception {
+        let err = vm.exception
+        vm.has_exception = false
+        let _ = nd_invoke(mut vm,stream,"destroy",[err])
+    }
+}
+
+priv fn nr_from_return(mut vm: Vm, ctx: Slot, iterator: Slot) needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    if nevt_has(mut vm,iterator,"return") {
+        let result = nd_invoke(mut vm,iterator,"return",[])
+        nr_await(mut vm,ctx,result,5019u64,5022u64)
+    } else { nr_await(mut vm,ctx,SLOT_UNDEF,5021u64,5022u64) }
+}
+
+// Wait for both the iterator result and its value before calling the destroy callback.
+priv fn nr_from_close(mut vm: Vm, op: u64, ctx: Slot, a: Slot, b: Slot) needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    let iterator = nd_get(mut vm,ctx,"iterator")
+    if op == 5013 {
+        nd_set(mut vm,ctx,"error",a)
+        nd_set(mut vm,ctx,"callback",b)
+        if !val_is_nullish(a) && nevt_has(mut vm,iterator,"throw") {
+            let result = nd_invoke(mut vm,iterator,"throw",[a])
+            nr_await(mut vm,ctx,result,5017u64,5022u64)
+        } else { nr_from_return(mut vm,ctx,iterator) }
+    } else if op == 5017 || op == 5019 {
+        let value = nd_get(mut vm,a,"value")
+        let done = op == 5019 || nr_flag(mut vm,a,"done")
+        nr_await(mut vm,ctx,value,if done { 5020u64 } else { 5018u64 },5022u64)
+    } else if op == 5018 { nr_from_return(mut vm,ctx,iterator) }
+    else if op == 5020 { nr_await(mut vm,ctx,SLOT_UNDEF,5021u64,5022u64) }
+    else {
+        let err = if op == 5022 && ops_truthy(vm,a) { a } else { nd_get(mut vm,ctx,"error") }
+        let callback = nd_get(mut vm,ctx,"callback")
+        let tick = nd_internal(mut vm,"nextTick")
+        let _ = nd_call(mut vm,tick,SLOT_UNDEF,[callback,err])
+        return
+    }
+    if vm.has_exception {
+        let err = vm.exception
+        vm.has_exception = false
+        nr_await(mut vm,ctx,err,5022u64,5022u64)
+    }
+}
+
+priv fn nr_from(mut vm: Vm, op: u64, ctx: Slot, a: Slot, b: Slot) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    if op == 4928 || op == 4931 { return nr_from_create(mut vm,op == 4931,a,b) }
+    let stream = nd_get(mut vm,ctx,"stream")
+    if op == 5010 {
+        let source = nd_get(mut vm,ctx,"source")
+        let state = nd_load(mut vm,"internal/stream_state")
+        let _ = nd_invoke(mut vm,state,"destroyer",[source,a])
+        let _ = nd_call(mut vm,b,SLOT_UNDEF,[a])
+    } else if op == 5011 {
+        let source = nd_get(mut vm,ctx,"source")
+        let _ = nd_invoke(mut vm,stream,"push",[source])
+        let _ = nd_invoke(mut vm,stream,"push",[SLOT_NULL])
+    } else if op == 5013 || op >= 5017 { nr_from_close(mut vm,op,ctx,a,b) }
+    else { nr_from_pull(mut vm,op,ctx,stream,a) }
+    SLOT_UNDEF
+}
+

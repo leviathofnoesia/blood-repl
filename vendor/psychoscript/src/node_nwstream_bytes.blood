@@ -1,0 +1,162 @@
+namespace ps
+
+priv fn nweb_is_view(vm: Vm, v: Slot) -> bool {
+    val_is_obj(v) && vm_obj_kind(vm,val_as_id(v)) == KIND_TYPED_VIEW
+}
+
+priv fn nweb_byte_error(mut vm: Vm, key: str, v: Slot) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    nweb_badtype(mut vm,key,"an instance of Buffer, TypedArray, or DataView",v)
+}
+
+priv fn nweb_raw(mut vm: Vm, v: Slot, start: f64, n: f64) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    let buf = nd_get(mut vm,v,"buffer")
+    let offset = nweb_num(mut vm,v,"byteOffset")
+    nweb_new(mut vm,"Uint8Array",[buf,val_num(offset+start),val_num(n)])
+}
+
+priv fn nweb_bytes(mut vm: Vm, v: Slot) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    if val_is_obj(v) && vm_obj_kind(vm,val_as_id(v)) == KIND_STORAGE { return nweb_new(mut vm,"Uint8Array",[v]) }
+    if !nweb_is_view(vm,v) { return nweb_byte_error(mut vm,"buffer",v) }
+    let n = nweb_num(mut vm,v,"byteLength")
+    nweb_raw(mut vm,v,0.0,n)
+}
+
+priv fn nweb_read_view(mut vm: Vm, q: Slot, view: Slot, o: Slot) needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    if !nweb_is_view(vm,view) { let _ = nweb_byte_error(mut vm,"view",view); return }
+    let bytes = nweb_num(mut vm,view,"byteLength")
+    if bytes == 0.0 { let _ = nweb_wrong(mut vm,"View or Viewed ArrayBuffer is zero-length or detached"); return }
+    let m = nweb_opt(mut vm,o,"min")
+    let min = if val_is_nullish(m) { val_num(1.0) } else { m }
+    let len = nd_get(mut vm,view,"length")
+    let capacity = if val_is_num(len) { val_as_num(len) } else { bytes }
+    if !val_is_num(min) || val_as_num(min) < 1.0 || val_as_num(min) > capacity || val_as_num(min).trunc() != val_as_num(min) {
+        let _ = nweb_badvalue(mut vm,"options.min",min)
+        return
+    }
+    let bpe = nd_get(mut vm,view,"BYTES_PER_ELEMENT")
+    let unit = if val_is_num(bpe) { val_as_num(bpe) } else { 1.0 }
+    nd_set(mut vm,q,"unit",val_num(unit))
+    nd_set(mut vm,q,"min",val_num(val_as_num(min)*unit))
+    nd_set(mut vm,q,"filled",val_num(0.0))
+    nd_set(mut vm,q,"view",view)
+}
+
+priv fn nweb_view_result(mut vm: Vm, q: Slot, n: f64) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    let v = nd_get(mut vm,q,"view")
+    if val_is_undef(v) { return SLOT_UNDEF }
+    let cls = nd_get(mut vm,v,"constructor")
+    let buf = nd_get(mut vm,v,"buffer")
+    let offset = nd_get(mut vm,v,"byteOffset")
+    let unit = nweb_num(mut vm,q,"unit")
+    nd_new(mut vm,cls,[buf,offset,val_num((n/unit).trunc())])
+}
+
+priv fn nweb_fill(mut vm: Vm, s: Slot, q: Slot, queue: Slot, requests: Slot) -> bool needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    let view = nd_get(mut vm,q,"view")
+    let n = nweb_num(mut vm,q,"filled")
+    let capacity = nweb_num(mut vm,view,"byteLength")
+    let raw = nweb_raw(mut vm,view,0.0,capacity)
+    while n < capacity && nweb_len(vm,queue) > 0 && !vm.has_exception && !vm.has_fatal {
+        let c = nd_get(mut vm,queue,"0")
+        let len = nweb_num(mut vm,c,"length")
+        let k = if len < capacity-n { len } else { capacity-n }
+        let part = nd_invoke(mut vm,c,"subarray",[val_num(0.0),val_num(k)])
+        let _ = nd_invoke(mut vm,raw,"set",[part,val_num(n)])
+        n = n+k
+        nweb_add(mut vm,s,"size",-k)
+        if k == len { let _ = nweb_shift(mut vm,queue) }
+        else {
+            let rest = nd_invoke(mut vm,c,"subarray",[val_num(k)])
+            let _ = ops_set_elem(mut vm,queue,val_num(0.0),rest)
+        }
+    }
+    nd_set(mut vm,q,"filled",val_num(n))
+    if n < nweb_num(mut vm,q,"min") {
+        if !nweb_bool(mut vm,s,"closing") { return false }
+        let unit = nweb_num(mut vm,q,"unit")
+        if (n/unit).trunc()*unit != n {
+            let e = vm_make_error(mut vm,"TypeError","Partial read")
+            vm.stack.push(e)
+            nweb_end(mut vm,s,true,e)
+            return false
+        }
+    }
+    let _ = nweb_shift(mut vm,requests)
+    let out = nweb_view_result(mut vm,q,n)
+    nweb_chunk(mut vm,q,out,false)
+    true
+}
+
+priv fn nweb_byob(mut vm: Vm, op: u64, target: Slot, value: Slot) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    if op == 6145 { return nd_get(mut vm,target,"_view") }
+    let st = nweb_state(mut vm,target)
+    let s = nweb_state(mut vm,st)
+    let requests = nd_get(mut vm,s,"requests")
+    let q = if op == 6144 { nd_get(mut vm,requests,"0") } else { nd_get(mut vm,target,"_q") }
+    let view = nweb_opt(mut vm,q,"view")
+    if val_is_undef(view) { return SLOT_NULL }
+    let n = nweb_num(mut vm,q,"filled")
+    let capacity = nweb_num(mut vm,view,"byteLength")
+    if op == 6144 {
+        let cached = nd_get(mut vm,s,"byob")
+        if !val_is_nullish(cached) { return cached }
+        let request = nweb_instance(mut vm,3u64)
+        nweb_attach(mut vm,request,st)
+        nd_hide(mut vm,request,"_q",q)
+        let raw = nweb_raw(mut vm,view,n,capacity-n)
+        nd_hide(mut vm,request,"_view",raw)
+        nd_set(mut vm,s,"byob",request)
+        return request
+    }
+    if op == 6147 {
+        if !nweb_is_view(vm,value) { return nweb_byte_error(mut vm,"view",value) }
+        let buf = nd_get(mut vm,value,"buffer")
+        let prev = nd_get(mut vm,view,"buffer")
+        if buf.raw != prev.raw {
+            let offset = nweb_num(mut vm,view,"byteOffset")
+            let dest = nweb_new(mut vm,"Uint8Array",[prev,val_num(offset+n)])
+            let raw = nweb_bytes(mut vm,value)
+            let _ = nd_invoke(mut vm,dest,"set",[raw])
+        }
+        let count = nd_get(mut vm,value,"byteLength")
+        return nd_invoke(mut vm,target,"respond",[count])
+    }
+    if !nweb_bool(mut vm,target,"_view") { return nweb_wrong(mut vm,"This BYOB request has been invalidated") }
+    let written = ops_to_number(mut vm,value) ?? 0.0
+    if vm.has_exception { return SLOT_UNDEF }
+    if !(written >= 0.0) { return nweb_badvalue(mut vm,"bytesWritten",val_num(written)) }
+    nd_hide(mut vm,target,"_view",SLOT_NULL)
+    nd_set(mut vm,s,"byob",SLOT_UNDEF)
+    if nweb_text(mut vm,s,"state") == "closed" || nweb_bool(mut vm,s,"closing") {
+        if written != 0.0 { return nweb_wrong(mut vm,"Controller is already closed") }
+        return SLOT_UNDEF
+    }
+    if written == 0.0 { return nweb_wrong(mut vm,"bytesWritten must be greater than 0") }
+    let filled = n+written
+    if filled > capacity {
+        let f = nd_internal(mut vm,"badRange")
+        let key = nd_str(mut vm,"bytesWritten")
+        let remaining = nd_text(mut vm,val_num(capacity-n))
+        let range = nd_str(mut vm,"<= $remaining")
+        let e = nd_call(mut vm,f,SLOT_UNDEF,[key,range,val_num(written)])
+        return nweb_throw(mut vm,e)
+    }
+    nd_set(mut vm,q,"filled",val_num(filled))
+    if filled >= nweb_num(mut vm,q,"min") {
+        let index = nd_invoke(mut vm,requests,"indexOf",[q])
+        let _ = nd_invoke(mut vm,requests,"splice",[index,val_num(1.0)])
+        let unit = nweb_num(mut vm,q,"unit")
+        let whole = (filled/unit).trunc()*unit
+        if filled > whole {
+            let raw = nweb_raw(mut vm,view,whole,filled-whole)
+            let rest = nd_invoke(mut vm,raw,"slice",[])
+            let queue = nd_get(mut vm,s,"queue")
+            nweb_push(mut vm,queue,rest)
+            nweb_add(mut vm,s,"size",filled-whole)
+        }
+        let result = nweb_view_result(mut vm,q,whole)
+        nweb_chunk(mut vm,q,result,false)
+    }
+    nweb_pull(mut vm,s)
+    SLOT_UNDEF
+}

@@ -1,0 +1,593 @@
+namespace blood_repl
+
+// The libuv event loop on an I/O completion port, with the struct layout of libuv 1.52.
+//
+// Every asynchronous operation is a heap record that starts with an OVERLAPPED. Its completion
+// arrives through the port on the loop thread. A closing handle finishes once its operations have.
+
+// uv_loop_t
+priv const L_HANDLES: u64 = 8u64
+priv const L_FIRST: u64 = 16u64
+priv const L_LAST: u64 = 24u64
+priv const L_REQS: u64 = 32u64
+priv const L_INNER: u64 = 40u64
+priv const L_STOP: u64 = 48u64
+priv const L_PORT: u64 = 56u64
+priv const L_TIME: u64 = 64u64
+
+// Private loop state: closing count and list, timer list, timer counter, idle time, options.
+priv const I_CLOSING: u64 = 0u64
+priv const I_CLOSED: u64 = 8u64
+priv const I_TIMERS: u64 = 16u64
+priv const I_COUNTER: u64 = 24u64
+priv const I_IDLE_NS: u64 = 32u64
+priv const I_COUNTS: u64 = 40u64
+priv const I_EVENTS: u64 = 48u64
+priv const I_ITERATIONS: u64 = 56u64
+priv const I_METRICS: u64 = 64u64
+priv const I_PENDING: u64 = 72u64
+priv const I_LAST: u64 = 80u64
+priv const I_READY: u64 = 88u64
+
+// uv_handle_t. The reserved union at 48 counts the operations in flight.
+priv const U_LOOP: u64 = 8u64
+priv const U_TYPE: u64 = 16u64
+priv const U_CLOSE: u64 = 24u64
+priv const U_NEXT: u64 = 32u64
+priv const U_PREV: u64 = 40u64
+priv const U_OPS: u64 = 48u64
+priv const U_QUEUE: u64 = 80u64
+priv const U_FLAGS: u64 = 88u64
+priv const ACTIVE: u32 = 1u32
+priv const REF: u32 = 2u32
+priv const CLOSING: u32 = 4u32
+priv const CLOSED: u32 = 8u32
+/// Timers that a handle owns. uv_walk does not show them.
+priv const INTERNAL: u32 = 8192u32
+/// Calls that finish at once report nothing to the port.
+priv const SKIP: u32 = 16384u32
+/// The file object belongs to another port, so events announce completions.
+priv const EMULATED: u32 = 32768u32
+
+// Operation records.
+priv const O_KIND: u64 = 32u64
+priv const O_STATUS: u64 = 36u64
+priv const O_HANDLE: u64 = 40u64
+priv const O_REQ: u64 = 48u64
+priv const O_A: u64 = 56u64
+priv const O_B: u64 = 64u64
+priv const O_C: u64 = 72u64
+priv const O_LOOP: u64 = 80u64
+priv const O_STATE: u64 = 88u64
+priv const O_REFS: u64 = 92u64
+priv const O_JOB: u64 = 96u64
+priv const O_PORT: u64 = 104u64
+priv const O_WAIT: u64 = 128u64
+priv const O_NEXT: u64 = 136u64
+
+priv const OP_WORK: u32 = 1u32
+priv const OP_ASYNC: u32 = 2u32
+priv const OP_READ: u32 = 3u32
+priv const OP_WRITE: u32 = 4u32
+priv const OP_CONNECT: u32 = 5u32
+priv const OP_ACCEPT: u32 = 6u32
+priv const OP_EXIT: u32 = 7u32
+priv const OP_UDP_READ: u32 = 8u32
+priv const OP_UDP_SEND: u32 = 9u32
+priv const OP_POLL: u32 = 10u32
+priv const OP_FS_EVENT: u32 = 11u32
+priv const OP_SIGNAL: u32 = 12u32
+priv const OP_DEFER: u32 = 13u32
+priv const OP_LISTEN: u32 = 14u32
+priv const OP_FLUSH: u32 = 15u32
+
+/// Callbacks into native code.
+priv extern service Uv {
+    @indirect fn module(fp: u64, env: u64, exports: u64) -> u64
+    @indirect fn finalizer(fp: u64, env: u64, data: u64, hint: u64)
+    @indirect fn queued(fp: u64, env: u64, callback: u64, context: u64, data: u64)
+    @indirect fn execute(fp: u64, env: u64, data: u64)
+    @indirect fn complete(fp: u64, env: u64, status: i32, data: u64)
+    @indirect fn hook(fp: u64, data: u64)
+    @indirect fn async_hook(fp: u64, handle: u64, data: u64)
+    @indirect fn none(fp: u64)
+    @indirect fn one(fp: u64, a: u64)
+    @indirect fn two(fp: u64, a: u64, b: u64)
+    @indirect fn status(fp: u64, a: u64, status: i32)
+    @indirect fn alloc(fp: u64, handle: u64, size: u64, buffer: u64)
+    @indirect fn read(fp: u64, handle: u64, count: i64, buffer: u64)
+    @indirect fn received(fp: u64, handle: u64, count: i64, buffer: u64, from: u64, flags: u32)
+    @indirect fn polled(fp: u64, handle: u64, status: i32, events: i32)
+    @indirect fn exited(fp: u64, handle: u64, code: i64, signal: i32)
+    @indirect fn changed(fp: u64, handle: u64, name: u64, events: i32, status: i32)
+    @indirect fn stats(fp: u64, handle: u64, status: i32, before: u64, now: u64)
+    @indirect fn found(fp: u64, req: u64, status: i32, info: u64)
+    @indirect fn named(fp: u64, req: u64, status: i32, host: u64, service: u64)
+    @indirect fn filled(fp: u64, req: u64, status: i32, data: u64, size: u64)
+    @indirect fn accept(fp: u64, listener: u64, socket: u64, buffer: u64, size: u32, local: u32, remote: u32, got: u64, overlapped: u64) -> i32
+    @indirect fn connect(fp: u64, socket: u64, name: u64, size: i32, data: u64, count: u32, sent: u64, overlapped: u64) -> i32
+}
+
+priv fn now_ns() -> u64 needs { std.Unsafe, Win } {
+    let count: i64 = 0i64
+    let rate: i64 = 1i64
+    let _ = Win.counter(mut count)
+    let _ = Win.frequency(mut rate)
+    let c = count.to_u64()
+    let r = rate.to_u64()
+    (c / r) * 1000000000u64 + (c % r) * 1000000000u64 / r
+}
+
+priv fn setup_loop(l: u64) -> i32 needs { std.Unsafe, Win } {
+    for i in 1u64..59u64 { store64(l + i * 8u64,0u64) }
+    let port = Win.new_port(0xffffffffffffffffu64,0u64,0u64,1u32)
+    let inner = alloc(128u64)
+    if port == 0 || inner == 0 { return -4057 }
+    store64(l + L_PORT,port)
+    store64(l + L_INNER,inner)
+    store64(l + L_TIME,now_ns() / 1000000u64)
+    0
+}
+/// The process-wide loop, created on first use.
+priv fn main_loop() -> u64 needs { std.Unsafe, Win } {
+    let g = process_state()
+    if load64(g + G_LOOP) == 0 {
+        let l = alloc(472u64)
+        if l == 0 || setup_loop(l) != 0 { return 0 }
+        store64(g + G_LOOP,l)
+    }
+    load64(g + G_LOOP)
+}
+
+/// An operation record with one owner.
+priv fn new_op(kind: u32, l: u64, h: u64, req: u64) -> u64 needs { std.Unsafe, Win } {
+    let o = alloc(144u64)
+    if o == 0 { return 0 }
+    store32(o + O_KIND,kind)
+    store64(o + O_LOOP,l)
+    store64(o + O_PORT,load64(l + L_PORT))
+    store64(o + O_HANDLE,h)
+    store64(o + O_REQ,req)
+    store32(o + O_REFS,1u32)
+    if h != 0 { store32(h + U_OPS,load32(h + U_OPS) + 1u32) }
+    o
+}
+priv fn drop_op(o: u64) needs { std.Unsafe, Win } {
+    let lock = process_state() + G_LOCK
+    Win.lock(lock)
+    let refs = load32(o + O_REFS) - 1u32
+    store32(o + O_REFS,refs)
+    Win.unlock(lock)
+    if refs != 0 { return }
+    if load64(o + O_WAIT) != 0 { let _ = Win.unwatch(load64(o + O_WAIT),0xffffffffffffffffu64) }
+    if load64(o + 24u64) != 0 { let _ = Win.close_handle(load64(o + 24u64) & 0xfffffffffffffffeu64) }
+    free_mem(o)
+}
+/// Completes an operation from any thread.
+priv fn post(o: u64, status: i32) needs { std.Unsafe, Win } {
+    storei(o + O_STATUS,status)
+    let _ = Win.post(load64(o + O_PORT),0u32,0u64,o)
+}
+/// Completes an operation from the loop thread, before the loop sleeps again.
+priv fn soon(o: u64, status: i32) needs { std.Unsafe } {
+    storei(o + O_STATUS,status)
+    enqueue(o)
+}
+priv fn enqueue(o: u64) needs { std.Unsafe } {
+    let inner = load64(load64(o + O_LOOP) + L_INNER)
+    store64(o + O_NEXT,0u64)
+    let last = load64(inner + I_LAST)
+    store64(if last == 0 { inner + I_PENDING } else { last + O_NEXT },o)
+    store64(inner + I_LAST,o)
+}
+priv fn run_pending(l: u64) needs { std.Unsafe, Win, Uv, Sock } {
+    let inner = load64(l + L_INNER)
+    let o = load64(inner + I_PENDING)
+    store64(inner + I_PENDING,0u64)
+    store64(inner + I_LAST,0u64)
+    while o != 0 {
+        let next = load64(o + O_NEXT)
+        complete_op(o,load32(o + 8u64))
+        o = next
+    }
+}
+/// Prepares an overlapped call. A tagged event keeps an emulated handle off the other port.
+priv fn arm(h: u64, o: u64) needs { std.Unsafe, Win } {
+    if has(h,EMULATED) { store64(o + 24u64,Win.new_event(0u64,1i32,0i32,0u64) | 1u64) }
+}
+/// Follows up an overlapped call. `code` is 0 for success and otherwise its Windows error.
+priv fn launched(h: u64, o: u64, code: u32) needs { std.Unsafe, Win } {
+    if code != 0 && code != 997 { soon(o,sys_error(code)) }
+    else if has(h,EMULATED) {
+        let wait: u64 = 0u64
+        if Win.watch(mut wait,load64(o + 24u64) & 0xfffffffffffffffeu64,own_proc(c"br_signaled"),o,0xffffffffu32,12u32) == 0 { soon(o,last_status()) }
+        store64(o + O_WAIT,wait)
+    }
+    else if code == 0 && has(h,SKIP) { soon(o,0i32) }
+}
+@export("br_signaled") pub fn br_signaled(o: u64, _timeout: u8) { provide { std.Unsafe } { provide { Win, Uv, Sock } {
+post(o,0i32)
+} } }
+/// The libuv status of a completed operation.
+priv fn op_status(o: u64) -> i32 needs { std.Unsafe, Win } {
+    if load32(o + O_STATUS) != 0 { return loadi(o + O_STATUS) }
+    let code = load64(o)
+    if code == 0 { 0i32 } else { sys_error(Win.dos_error(code.to_u32())) }
+}
+
+/// Calls `callback(req, status)` on the next loop turn and keeps the loop alive until then.
+priv fn defer_call(l: u64, h: u64, req: u64, callback: u64, status: i32) -> i32 needs { std.Unsafe, Win } {
+    let o = new_op(OP_DEFER,l,h,req)
+    if o == 0 { return -4057 }
+    store64(o + O_A,callback)
+    count_req(l,true)
+    soon(o,status)
+    0
+}
+priv fn finish_deferred(o: u64) needs { std.Unsafe, Win, Uv } {
+    let callback = load64(o + O_A)
+    let req = load64(o + O_REQ)
+    let status = loadi(o + O_STATUS)
+    count_req(load64(o + O_LOOP),false)
+    end_op(o)
+    if callback != 0 { Uv.status(callback,req,status) }
+}
+
+// Handles.
+priv fn setup_handle(l: u64, h: u64, kind: u32) needs { std.Unsafe } {
+    store64(h + U_LOOP,l)
+    store32(h + U_TYPE,kind)
+    store64(h + U_CLOSE,0u64)
+    store64(h + U_OPS,0u64)
+    store64(h + U_QUEUE,0u64)
+    store32(h + U_FLAGS,REF)
+    let last = load64(l + L_LAST)
+    store64(h + U_NEXT,0u64)
+    store64(h + U_PREV,last)
+    store64(if last != 0 { last + U_NEXT } else { l + L_FIRST },h)
+    store64(l + L_LAST,h)
+}
+priv fn unlink_handle(h: u64) needs { std.Unsafe } {
+    let l = load64(h + U_LOOP)
+    let next = load64(h + U_NEXT)
+    let last = load64(h + U_PREV)
+    store64(if last != 0 { last + U_NEXT } else { l + L_FIRST },next)
+    store64(if next != 0 { next + U_PREV } else { l + L_LAST },last)
+}
+priv fn has(h: u64, flag: u32) -> bool needs { std.Unsafe } { (load32(h + U_FLAGS) & flag) != 0 }
+priv fn mark(h: u64, flag: u32, on: bool) needs { std.Unsafe } {
+    let f = load32(h + U_FLAGS)
+    store32(h + U_FLAGS,if on { f | flag } else { f & ~flag })
+}
+priv fn count_active(h: u64, up: bool) needs { std.Unsafe } {
+    let at = load64(h + U_LOOP) + L_HANDLES
+    store32(at,if up { load32(at) + 1u32 } else { load32(at) - 1u32 })
+}
+priv fn start_handle(h: u64) needs { std.Unsafe } {
+    if has(h,ACTIVE) { return }
+    mark(h,ACTIVE,true)
+    if has(h,REF) { count_active(h,true) }
+}
+priv fn stop_handle(h: u64) needs { std.Unsafe } {
+    if !has(h,ACTIVE) { return }
+    mark(h,ACTIVE,false)
+    if has(h,REF) { count_active(h,false) }
+}
+priv fn set_ref(h: u64, on: bool) needs { std.Unsafe } {
+    if has(h,REF) == on { return }
+    mark(h,REF,on)
+    if has(h,ACTIVE) { count_active(h,on) }
+}
+priv fn count_req(l: u64, up: bool) needs { std.Unsafe } {
+    store32(l + L_REQS,if up { load32(l + L_REQS) + 1u32 } else { load32(l + L_REQS) - 1u32 })
+}
+/// Queues the close callback once nothing is in flight.
+priv fn try_finish(h: u64) needs { std.Unsafe } {
+    if !has(h,CLOSING) || has(h,CLOSED) || load32(h + U_OPS) != 0 { return }
+    mark(h,CLOSED,true)
+    let inner = load64(load64(h + U_LOOP) + L_INNER)
+    store64(h + U_QUEUE,load64(inner + I_CLOSED))
+    store64(inner + I_CLOSED,h)
+}
+/// Ends one operation on a handle.
+priv fn end_op(o: u64) needs { std.Unsafe, Win } {
+    let h = load64(o + O_HANDLE)
+    drop_op(o)
+    if h != 0 { store32(h + U_OPS,load32(h + U_OPS) - 1u32)
+try_finish(h) }
+}
+priv fn run_closed(l: u64) needs { std.Unsafe, Uv } {
+    let inner = load64(l + L_INNER)
+    let h = load64(inner + I_CLOSED)
+    store64(inner + I_CLOSED,0u64)
+    while h != 0 {
+        let next = load64(h + U_QUEUE)
+        unlink_handle(h)
+        store64(inner + I_CLOSING,load64(inner + I_CLOSING) - 1u64)
+        if load64(h + U_CLOSE) != 0 { Uv.one(load64(h + U_CLOSE),h) }
+        h = next
+    }
+}
+
+@export("uv_close") pub fn uv_close(h: u64, callback: u64) { provide { std.Unsafe } { provide { Win, Uv, Sock } {
+if has(h,CLOSING) { return }
+close_handle(h,callback)
+} } }
+priv fn close_handle(h: u64, callback: u64) needs { std.Unsafe, Win, Sock } {
+    store64(h + U_CLOSE,callback)
+    let inner = load64(load64(h + U_LOOP) + L_INNER)
+    store64(inner + I_CLOSING,load64(inner + I_CLOSING) + 1u64)
+    mark(h,CLOSING,true)
+    let kind = load32(h + U_TYPE)
+    if kind == 13 { unlink_timer(h) }
+    else if kind == 1 { close_async(h) }
+    else if kind == 12 || kind == 7 || kind == 14 { close_stream(h) }
+    else if kind == 15 { close_udp(h) }
+    else if kind == 8 { stop_poll(h) }
+    else if kind == 10 { close_process(h) }
+    else if kind == 3 { stop_fs_event(h) }
+    else if kind == 4 { stop_fs_poll(h) }
+    else if kind == 16 { stop_signal(h) }
+    stop_handle(h)
+    try_finish(h)
+}
+@export("uv_is_closing") pub fn uv_is_closing(h: u64) -> i32 { provide { std.Unsafe } { provide { Win, Uv, Sock } {
+if has(h,CLOSING) { 1i32 } else { 0i32 }
+} } }
+@export("uv_is_active") pub fn uv_is_active(h: u64) -> i32 { provide { std.Unsafe } { provide { Win, Uv, Sock } {
+if has(h,ACTIVE) && !has(h,CLOSING) { 1i32 } else { 0i32 }
+} } }
+@export("uv_ref") pub fn uv_ref(h: u64) { provide { std.Unsafe } { provide { Win, Uv, Sock } {
+set_ref(h,true)
+} } }
+@export("uv_unref") pub fn uv_unref(h: u64) { provide { std.Unsafe } { provide { Win, Uv, Sock } {
+set_ref(h,false)
+} } }
+@export("uv_has_ref") pub fn uv_has_ref(h: u64) -> i32 { provide { std.Unsafe } { provide { Win, Uv, Sock } {
+if has(h,REF) { 1i32 } else { 0i32 }
+} } }
+
+// Loop life cycle.
+@export("uv_default_loop") pub fn uv_default_loop() -> u64 { provide { std.Unsafe } { provide { Win, Uv, Sock } {
+main_loop()
+} } }
+@export("uv_loop_init") pub fn uv_loop_init(l: u64) -> i32 { provide { std.Unsafe } { provide { Win, Uv, Sock } {
+setup_loop(l)
+} } }
+@export("uv_loop_close") pub fn uv_loop_close(l: u64) -> i32 { provide { std.Unsafe } { provide { Win, Uv, Sock } {
+if load64(l + L_FIRST) != 0 || load32(l + L_REQS) != 0 { return -4082 }
+let _ = Win.close_handle(load64(l + L_PORT))
+free_mem(load64(l + L_INNER))
+store64(l + L_INNER,0u64)
+if load64(process_state() + G_LOOP) == l { store64(process_state() + G_LOOP,0u64)
+free_mem(l) }
+0i32
+} } }
+@export("uv_loop_new") pub fn uv_loop_new() -> u64 { provide { std.Unsafe } { provide { Win, Uv, Sock } {
+let l = alloc(472u64)
+if l == 0 || setup_loop(l) != 0 { free_mem(l)
+return 0 }
+l
+} } }
+@export("uv_loop_delete") pub fn uv_loop_delete(l: u64) { provide { std.Unsafe } { provide { Win, Uv, Sock } {
+let own = load64(process_state() + G_LOOP) != l
+let _ = uv_loop_close(l)
+if own { free_mem(l) }
+} } }
+@export("uv_loop_size") pub fn uv_loop_size() -> u64 { provide { std.Unsafe } { provide { Win, Uv, Sock } {
+472u64
+} } }
+@export("uv_loop_fork") pub fn uv_loop_fork(_l: u64) -> i32 { provide { std.Unsafe } { provide { Win, Uv, Sock } {
+-4054i32
+} } }
+// Option 1 is UV_METRICS_IDLE_TIME. Signal blocking does not exist on Windows.
+@export("uv_loop_configure") pub fn uv_loop_configure(l: u64, option: i32) -> i32 { provide { std.Unsafe } { provide { Win, Uv, Sock } {
+if option == 1 { store64(load64(l + L_INNER) + I_METRICS,1u64)
+0i32 } else if option == 0 { -4054i32 } else { -4071i32 }
+} } }
+@export("uv_loop_get_data") pub fn uv_loop_get_data(l: u64) -> u64 { provide { std.Unsafe } { provide { Win, Uv, Sock } {
+load64(l)
+} } }
+@export("uv_loop_set_data") pub fn uv_loop_set_data(l: u64, data: u64) { provide { std.Unsafe } { provide { Win, Uv, Sock } {
+store64(l,data)
+} } }
+@export("uv_backend_fd") pub fn uv_backend_fd(_l: u64) -> i32 { provide { std.Unsafe } { provide { Win, Uv, Sock } {
+-1i32
+} } }
+@export("uv_stop") pub fn uv_stop(l: u64) { provide { std.Unsafe } { provide { Win, Uv, Sock } {
+store32(l + L_STOP,1u32)
+} } }
+@export("uv_now") pub fn uv_now(l: u64) -> u64 { provide { std.Unsafe } { provide { Win, Uv, Sock } {
+load64(l + L_TIME)
+} } }
+@export("uv_update_time") pub fn uv_update_time(l: u64) { provide { std.Unsafe } { provide { Win, Uv, Sock } {
+store64(l + L_TIME,now_ns() / 1000000u64)
+} } }
+@export("uv_loop_alive") pub fn uv_loop_alive(l: u64) -> i32 { provide { std.Unsafe } { provide { Win, Uv, Sock } {
+if loop_alive(l) { 1i32 } else { 0i32 }
+} } }
+@export("uv_backend_timeout") pub fn uv_backend_timeout(l: u64) -> i32 { provide { std.Unsafe } { provide { Win, Uv, Sock } {
+wait_time(l)
+} } }
+@export("uv_run") pub fn uv_run(l: u64, mode: i32) -> i32 { provide { std.Unsafe } { provide { Win, Uv, Sock } {
+run_loop(l,mode)
+} } }
+@export("uv_walk") pub fn uv_walk(l: u64, callback: u64, arg: u64) { provide { std.Unsafe } { provide { Win, Uv, Sock } {
+let list = handle_list(l,0u32)
+for h in list { if has(h,INTERNAL) { continue }
+Uv.two(callback,h,arg) }
+} } }
+@export("uv_library_shutdown") pub fn uv_library_shutdown() { provide { std.Unsafe } { provide { Win, Uv, Sock } {
+return
+} } }
+@export("uv_metrics_idle_time") pub fn uv_metrics_idle_time(l: u64) -> u64 { provide { std.Unsafe } { provide { Win, Uv, Sock } {
+load64(load64(l + L_INNER) + I_IDLE_NS)
+} } }
+@export("uv_metrics_info") pub fn uv_metrics_info(l: u64, out: u64) -> i32 { provide { std.Unsafe } { provide { Win, Uv, Sock } {
+let inner = load64(l + L_INNER)
+for i in 0u64..16u64 { store64(out + i * 8u64,0u64) }
+store64(out,load64(inner + I_ITERATIONS))
+store64(out + 8u64,load64(inner + I_COUNTS))
+store64(out + 16u64,load64(inner + I_EVENTS))
+0i32
+} } }
+
+priv fn loop_alive(l: u64) -> bool needs { std.Unsafe } { load32(l + L_HANDLES) != 0 || load32(l + L_REQS) != 0 || load64(load64(l + L_INNER) + I_CLOSING) != 0 }
+/// The current handles, optionally of one type. Callbacks may change the live list.
+priv fn handle_list(l: u64, kind: u32) -> Vec<u64> needs { std.Unsafe } {
+    let out: Vec<u64> = []
+    let h = load64(l + L_FIRST)
+    while h != 0 {
+        if kind == 0 || load32(h + U_TYPE) == kind { out.push(h) }
+        h = load64(h + U_NEXT)
+    }
+    out
+}
+/// Runs prepare, check or idle callbacks, newest handle first.
+priv fn run_phase(l: u64, kind: u32) needs { std.Unsafe, Uv } {
+    let list = handle_list(l,kind)
+    for i in 0u64..list.len() {
+        let h = list[list.len() - 1u64 - i]
+        if has(h,ACTIVE) { Uv.one(load64(h + 112u64),h) }
+    }
+}
+priv fn wait_time(l: u64) -> i32 needs { std.Unsafe } {
+    let inner = load64(l + L_INNER)
+    if load32(l + L_STOP) != 0 || !loop_alive(l) || load64(inner + I_CLOSED) != 0 || load64(inner + I_PENDING) != 0 { return 0 }
+    let h = load64(l + L_FIRST)
+    while h != 0 {
+        if load32(h + U_TYPE) == 6 && has(h,ACTIVE) { return 0 }
+        h = load64(h + U_NEXT)
+    }
+    let t = load64(inner + I_TIMERS)
+    if t == 0 { return -1 }
+    let due = load64(t + T_DUE)
+    let now = load64(l + L_TIME)
+    if due <= now { 0i32 } else if due - now > 2147483647u64 { 2147483647i32 } else { (due - now).to_i32() }
+}
+priv fn run_loop(l: u64, mode: i32) -> i32 needs { std.Unsafe, Win, Uv, Sock } {
+    let alive = loop_alive(l)
+    if !alive || (mode == 0 && load32(l + L_STOP) == 0) {
+        store64(l + L_TIME,now_ns() / 1000000u64)
+        if alive { run_timers(l) }
+    }
+    while alive && load32(l + L_STOP) == 0 {
+        let inner = load64(l + L_INNER)
+        let rested = load64(inner + I_PENDING) == 0
+        run_pending(l)
+        store64(inner + I_ITERATIONS,load64(inner + I_ITERATIONS) + 1u64)
+        run_phase(l,6u32)
+        run_phase(l,9u32)
+        poll_port(l,if mode == 0 || (mode == 1 && rested) { wait_time(l) } else { 0i32 })
+        run_phase(l,2u32)
+        run_closed(l)
+        store64(l + L_TIME,now_ns() / 1000000u64)
+        run_timers(l)
+        alive = loop_alive(l)
+        if mode != 0 { break }
+    }
+    store32(l + L_STOP,0u32)
+    if alive { 1i32 } else { 0i32 }
+}
+/// Waits for completions and runs them. Work they finish at once runs a few times more.
+priv fn poll_port(l: u64, wait: i32) needs { std.Unsafe, Win, Uv, Sock } {
+    let inner = load64(l + L_INNER)
+    let entries = alloc(4096u64)
+    if entries == 0 { return }
+    let left = wait
+    let due = load64(l + L_TIME) + (if wait > 0 { wait.to_u64() } else { 0u64 })
+    let rounds = 0u32
+    while rounds < 8 {
+        let count: u32 = 0u32
+        let start = if left != 0 { now_ns() } else { 0u64 }
+        let ok = Win.completions(load64(l + L_PORT),entries,128u32,mut count,left,0i32)
+        if left != 0 {
+            if load64(inner + I_METRICS) != 0 { store64(inner + I_IDLE_NS,load64(inner + I_IDLE_NS) + now_ns() - start) }
+            store64(l + L_TIME,now_ns() / 1000000u64)
+        }
+        if ok == 0 || count == 0 {
+            // The port can wake up to one clock tick early.
+            let now = load64(l + L_TIME)
+            if left <= 0 || now >= due { break }
+            left = (due - now).to_i32()
+            continue
+        }
+        rounds += 1u32
+        store64(inner + I_COUNTS,load64(inner + I_COUNTS) + count.to_u64())
+        for i in 0u64..count.to_u64() {
+            let o = load64(entries + i * 32u64 + 8u64)
+            if o != 0 {
+                store64(inner + I_EVENTS,load64(inner + I_EVENTS) + 1u64)
+                enqueue(o)
+            }
+        }
+        if count < 128 { break }
+        left = 0
+    }
+    free_mem(entries)
+    for _turn in 0u32..8u32 { if load64(inner + I_PENDING) != 0 { run_pending(l) } }
+}
+priv fn complete_op(o: u64, size: u32) needs { std.Unsafe, Win, Uv, Sock } {
+    let kind = load32(o + O_KIND)
+    if kind == OP_WORK { finish_work(o) }
+    else if kind == OP_ASYNC { finish_async(o) }
+    else if kind == OP_READ { finish_read(o,size) }
+    else if kind == OP_WRITE { finish_write(o) }
+    else if kind == OP_CONNECT { finish_connect(o) }
+    else if kind == OP_ACCEPT { finish_accept(o) }
+    else if kind == OP_LISTEN { finish_listen(o) }
+    else if kind == OP_EXIT { finish_exit(o) }
+    else if kind == OP_UDP_READ { finish_udp_read(o,size) }
+    else if kind == OP_UDP_SEND { finish_udp_send(o) }
+    else if kind == OP_POLL { finish_poll(o) }
+    else if kind == OP_FS_EVENT { finish_fs_event(o,size) }
+    else if kind == OP_FLUSH { finish_flush(o) }
+    else if kind == OP_SIGNAL { finish_signal(o) }
+    else { finish_deferred(o) }
+}
+
+// prepare, check and idle handles share one layout: queue at 96, callback at 112.
+priv fn start_phase(h: u64, callback: u64) -> i32 needs { std.Unsafe } {
+    if has(h,ACTIVE) { return 0 }
+    if callback == 0 { return -4071 }
+    store64(h + 112u64,callback)
+    start_handle(h)
+    0
+}
+@export("uv_prepare_init") pub fn uv_prepare_init(l: u64, h: u64) -> i32 { provide { std.Unsafe } { provide { Win, Uv, Sock } {
+setup_handle(l,h,9u32)
+0i32
+} } }
+@export("uv_check_init") pub fn uv_check_init(l: u64, h: u64) -> i32 { provide { std.Unsafe } { provide { Win, Uv, Sock } {
+setup_handle(l,h,2u32)
+0i32
+} } }
+@export("uv_idle_init") pub fn uv_idle_init(l: u64, h: u64) -> i32 { provide { std.Unsafe } { provide { Win, Uv, Sock } {
+setup_handle(l,h,6u32)
+0i32
+} } }
+@export("uv_prepare_start") pub fn uv_prepare_start(h: u64, callback: u64) -> i32 { provide { std.Unsafe } { provide { Win, Uv, Sock } {
+start_phase(h,callback)
+} } }
+@export("uv_check_start") pub fn uv_check_start(h: u64, callback: u64) -> i32 { provide { std.Unsafe } { provide { Win, Uv, Sock } {
+start_phase(h,callback)
+} } }
+@export("uv_idle_start") pub fn uv_idle_start(h: u64, callback: u64) -> i32 { provide { std.Unsafe } { provide { Win, Uv, Sock } {
+start_phase(h,callback)
+} } }
+@export("uv_prepare_stop") pub fn uv_prepare_stop(h: u64) -> i32 { provide { std.Unsafe } { provide { Win, Uv, Sock } {
+stop_handle(h)
+0i32
+} } }
+@export("uv_check_stop") pub fn uv_check_stop(h: u64) -> i32 { provide { std.Unsafe } { provide { Win, Uv, Sock } {
+stop_handle(h)
+0i32
+} } }
+@export("uv_idle_stop") pub fn uv_idle_stop(h: u64) -> i32 { provide { std.Unsafe } { provide { Win, Uv, Sock } {
+stop_handle(h)
+0i32
+} } }
+
+/// uv_buf_t. The size is 32 bits wide and followed by padding.
+@repr(C) @derive(Copy)
+pub struct Buf { size: u64, base: u64 }

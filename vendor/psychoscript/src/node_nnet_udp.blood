@@ -1,0 +1,181 @@
+namespace ps
+
+priv fn nn_udp_methods(mut vm: Vm, p: Slot) needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    for item in [("_check",3100i64,0u8),("_resolve",3101i64,2u8),("bind",3102i64,0u8),
+        ("_ready",3103i64,1u8),("connect",3104i64,3u8),("disconnect",3105i64,0u8),
+        ("send",3106i64,1u8),("address",3107i64,0u8),("remoteAddress",3108i64,0u8),
+        ("_set",3109i64,2u8),("setBroadcast",3110i64,1u8),("setTTL",3111i64,1u8),
+        ("setMulticastTTL",3112i64,1u8),("setMulticastLoopback",3113i64,1u8),
+        ("setMulticastInterface",3114i64,1u8),("addMembership",3115i64,2u8),
+        ("dropMembership",3116i64,2u8),("addSourceSpecificMembership",3117i64,3u8),
+        ("dropSourceSpecificMembership",3118i64,3u8),("setRecvBufferSize",3119i64,1u8),
+        ("setSendBufferSize",3120i64,1u8),("getRecvBufferSize",3121i64,0u8),
+        ("getSendBufferSize",3122i64,0u8),("getSendQueueCount",3123i64,0u8),
+        ("getSendQueueSize",3124i64,0u8),("ref",3125i64,0u8),("unref",3126i64,0u8),
+        ("close",3127i64,1u8)] {
+        bi_core_method(mut vm,val_as_id(p),item.0,BI_GLOBAL_FN,item.1,item.2)
+    }
+    nn_async_dispose(mut vm,p,3128u64)
+}
+
+priv fn nn_udp_init(mut vm: Vm, s: Slot, options: Slot, listener: Slot) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    let opts = if val_is_obj(options) { options } else { nd_obj(mut vm) }
+    if val_is_str(options) { nd_set(mut vm,opts,"type",options) }
+    let kind = nd_get(mut vm,opts,"type")
+    let name = nd_text(mut vm,kind)
+    if name != "udp4" && name != "udp6" { return nn_throw(mut vm,"ERR_SOCKET_BAD_TYPE","Bad socket type specified") }
+    nd_set(mut vm,s,"type",kind)
+    nd_set(mut vm,s,"_family",val_num(if name == "udp6" { 6.0f64 } else { 4.0f64 }))
+    nd_set(mut vm,s,"_opts",opts)
+    nd_set(mut vm,s,"_queue",val_num(0.0))
+    nd_set(mut vm,s,"_length",val_num(0.0))
+    let lookup = nd_get(mut vm,opts,"lookup")
+    if !ops_truthy(vm,lookup) {
+        let dns = nd_load(mut vm,"dns")
+        lookup = nd_get(mut vm,dns,"lookup")
+    }
+    nd_set(mut vm,s,"_lookup",lookup)
+    let receive = nn_bind(mut vm,s,3140u64,[])
+    let raw = nn_loop(mut vm,"open",[val_num(3.0),val_num(0.0),receive])
+    let id = nn_checked(mut vm,raw,"socket")
+    if vm.has_exception { return SLOT_UNDEF }
+    nd_set(mut vm,s,"_id",id)
+    if ops_truthy(vm,listener) { nn_event(mut vm,s,"on","message",[listener]) }
+    nn_signal(mut vm,s,opts)
+    s
+}
+
+priv fn nn_udp_check(mut vm: Vm, s: Slot) -> bool needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    if nn_truth(mut vm,s,"_id") { return true }
+    let _ = nn_throw(mut vm,"ERR_SOCKET_DGRAM_NOT_RUNNING","Not running")
+    false
+}
+
+priv fn nn_udp_receive(mut vm: Vm, s: Slot, args: Vec<Slot>) needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    let kind = bi_core_arg(args,0u64)
+    if kind.raw == val_num(6.0).raw { nn_event(mut vm,s,"emit","close",[]); return }
+    if kind.raw != val_num(7.0).raw || !nn_truth(mut vm,s,"_id") { return }
+    let size = bi_core_arg(args,1u64)
+    if val_is_num(size) && val_as_num(size) < 0.0 {
+        let err = nn_error(mut vm,size,"recvmsg")
+        nn_event(mut vm,s,"emit","error",[err])
+        return
+    }
+    let data = bi_core_arg(args,2u64)
+    if !ops_truthy(vm,data) { data = nn_list(mut vm,[]) }
+    let buffer = nd_global(mut vm,"Buffer")
+    let bytes = nd_invoke(mut vm,buffer,"from",[data])
+    let remote = nn_socket(mut vm,"address",[bi_core_arg(args,4u64)])
+    let info = if val_is_obj(remote) { remote } else { nd_obj(mut vm) }
+    nd_set(mut vm,info,"size",size)
+    nn_event(mut vm,s,"emit","message",[bytes,info])
+}
+
+priv fn nn_udp_host(mut vm: Vm, s: Slot, host: Slot, local: bool) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    if ops_truthy(vm,host) { return host }
+    let v6 = nn_num(mut vm,s,"_family") == 6.0
+    let text = if local { if v6 { "::" } else { "0.0.0.0" } }
+        else if v6 { "::1" } else { "127.0.0.1" }
+    nd_str(mut vm,text)
+}
+
+priv fn nn_udp_resolve(mut vm: Vm, s: Slot, host: Slot, cb: Slot) needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    let ip = nn_socket(mut vm,"isIP",[host])
+    if ops_truthy(vm,ip) { nn_tick(mut vm,[cb,SLOT_NULL,host]) }
+    else {
+        let family = nd_get(mut vm,s,"_family")
+        let _ = nd_invoke(mut vm,s,"_lookup",[host,family,cb])
+    }
+}
+
+priv fn nn_udp_bind(mut vm: Vm, s: Slot, args: Vec<Slot>) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    if !nn_udp_check(mut vm,s) { return SLOT_UNDEF }
+    if nn_truth(mut vm,s,"_bound") || nn_truth(mut vm,s,"_binding") {
+        return nn_throw(mut vm,"ERR_SOCKET_ALREADY_BOUND","Socket is already bound")
+    }
+    let p = bi_core_arg(args,0u64)
+    let host = bi_core_arg(args,1u64)
+    let cb = bi_core_arg(args,2u64)
+    if ops_is_callable(vm,host) { cb = host; host = SLOT_UNDEF }
+    if ops_is_callable(vm,p) { cb = p; p = SLOT_UNDEF }
+    if val_is_obj(p) {
+        host = nd_get(mut vm,p,"address")
+        p = nd_get(mut vm,p,"port")
+    }
+    if val_is_undef(p) { p = val_num(0.0) }
+    let port = nn_socket(mut vm,"port",[p])
+    if vm.has_exception { return SLOT_UNDEF }
+    if ops_truthy(vm,cb) { nn_event(mut vm,s,"once","listening",[cb]) }
+    nd_set(mut vm,s,"_binding",SLOT_TRUE)
+    let target = nn_udp_host(mut vm,s,host,true)
+    let ready = nn_bind(mut vm,s,3141u64,[port])
+    nn_udp_resolve(mut vm,s,target,ready)
+    s
+}
+
+priv fn nn_udp_listen(mut vm: Vm, s: Slot, port: Slot, err: Slot, ip: Slot) needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    let id = nd_get(mut vm,s,"_id")
+    if !ops_truthy(vm,id) { return }
+    nd_set(mut vm,s,"_binding",SLOT_FALSE)
+    if ops_truthy(vm,err) { nn_event(mut vm,s,"emit","error",[err]); return }
+    let opts = nd_get(mut vm,s,"_opts")
+    let flags = if nn_truth(mut vm,opts,"reuseAddr") { 4.0f64 } else { 0.0f64 }
+    if nn_truth(mut vm,opts,"ipv6Only") { flags += 1.0 }
+    let bind = nn_op(mut vm,"bind",id,[ip,port,val_num(flags)])
+    let _ = nn_checked(mut vm,bind,"bind")
+    if !vm.has_exception {
+        let receive = nn_op(mut vm,"receive",id,[val_num(1.0)])
+        let _ = nn_checked(mut vm,receive,"recv")
+    }
+    if !vm.has_exception {
+        nd_set(mut vm,s,"_bound",SLOT_TRUE)
+        for item in [("recvBufferSize","setRecvBufferSize"),("sendBufferSize","setSendBufferSize")] {
+            let size = nd_get(mut vm,opts,item.0)
+            if ops_truthy(vm,size) { let _ = nd_invoke(mut vm,s,item.1,[size]) }
+        }
+    }
+    if vm.has_exception {
+        let failure = nn_exception(mut vm)
+        nn_event(mut vm,s,"emit","error",[failure])
+    } else { nn_event(mut vm,s,"emit","listening",[]) }
+}
+
+priv fn nn_udp_ready(mut vm: Vm, s: Slot, cb: Slot) needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    if !nn_udp_check(mut vm,s) { return }
+    if nn_truth(mut vm,s,"_bound") { let _ = nd_call(mut vm,cb,SLOT_UNDEF,[]) }
+    else {
+        nn_event(mut vm,s,"once","listening",[cb])
+        if !nn_truth(mut vm,s,"_binding") { let _ = nn_udp_bind(mut vm,s,[]) }
+    }
+}
+
+priv fn nn_udp_connect(mut vm: Vm, s: Slot, port: Slot, host: Slot, callback: Slot) needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    if nn_truth(mut vm,s,"_connected") {
+        let _ = nn_throw(mut vm,"ERR_SOCKET_DGRAM_IS_CONNECTED","Already connected")
+        return
+    }
+    let p = nn_socket(mut vm,"port",[port,SLOT_FALSE])
+    if vm.has_exception { return }
+    let cb = if ops_is_callable(vm,host) { host } else { callback }
+    let h = if ops_is_callable(vm,host) { SLOT_UNDEF } else { host }
+    let target = nn_udp_host(mut vm,s,h,false)
+    let ready = nn_bind(mut vm,s,3142u64,[p,target,cb])
+    nn_udp_ready(mut vm,s,ready)
+}
+
+priv fn nn_udp_connected(mut vm: Vm, s: Slot, args: Vec<Slot>) needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    let err = bi_core_arg(args,2u64)
+    if ops_truthy(vm,err) { nn_event(mut vm,s,"emit","error",[err]); return }
+    let id = nd_get(mut vm,s,"_id")
+    let result = nn_op(mut vm,"connect",id,[val_num(0.0),bi_core_arg(args,3u64),args[0u64]])
+    let _ = nn_checked(mut vm,result,"connect")
+    if vm.has_exception {
+        let failure = nn_exception(mut vm)
+        nn_event(mut vm,s,"emit","error",[failure])
+        return
+    }
+    nd_set(mut vm,s,"_connected",SLOT_TRUE)
+    let cb = args[1u64]
+    if ops_truthy(vm,cb) { nn_event(mut vm,s,"once","connect",[cb]) }
+    nn_event(mut vm,s,"emit","connect",[])
+}

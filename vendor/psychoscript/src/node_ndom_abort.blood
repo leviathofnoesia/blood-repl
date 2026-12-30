@@ -1,0 +1,79 @@
+namespace ps
+
+priv fn ndom_abort_reason(mut vm: Vm, env: Slot, timeout: bool) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    let message = nd_str(mut vm,if timeout { "The operation was aborted due to timeout" } else { "This operation was aborted" })
+    let name = nd_str(mut vm,if timeout { "TimeoutError" } else { "AbortError" })
+    ndom_exception(mut vm,env,3500u64,[message,name])
+}
+
+priv fn ndom_abort(mut vm: Vm, env: Slot, signal: Slot, reason: Slot) needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    let state = ndom_slot(mut vm,env,signal)
+    if !val_is_obj(state) || ndom_flag(mut vm,state,"aborted") { return }
+    nd_set(mut vm,state,"aborted",SLOT_TRUE)
+    nd_set(mut vm,state,"reason",reason)
+    let name = nd_str(mut vm,"abort")
+    let event = ndom_event(mut vm,env,3502u64,[name])
+    let _ = nd_invoke(mut vm,signal,"dispatchEvent",[event])
+}
+
+priv fn ndom_abort_call(mut vm: Vm, ctx: Slot, op: u64, receiver: Slot, args: Vec<Slot>) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    let first = bi_core_arg(args,0u64)
+    if op == 3530 {
+        if ndom_flag(mut vm,receiver,"aborted") {
+            let reason = nd_get(mut vm,receiver,"reason")
+            vm_throw(mut vm,reason)
+        }
+        return SLOT_UNDEF
+    }
+    if op == 3535 || op == 3536 {
+        let env = nd_get(mut vm,ctx,"env")
+        let target = nd_get(mut vm,ctx,"target")
+        let reason = if op == 3535 { ndom_abort_reason(mut vm,env,true) } else { nd_get(mut vm,receiver,"reason") }
+        ndom_abort(mut vm,env,target,reason)
+        return SLOT_UNDEF
+    }
+    if op == 3534 || op == 3531 {
+        let reason = if val_is_undef(first) { ndom_abort_reason(mut vm,ctx,false) } else { first }
+        if op == 3534 {
+            let signal = nd_get(mut vm,receiver,"signal")
+            ndom_abort(mut vm,ctx,signal,reason)
+            return SLOT_UNDEF
+        }
+        let signal = ndom_target(mut vm,ctx,3508u64)
+        ndom_abort(mut vm,ctx,signal,reason)
+        return signal
+    }
+    let need = nd_internal(mut vm,"need")
+    let signal = ndom_target(mut vm,ctx,3508u64)
+    let shared = ndom_private(mut vm)
+    nd_set(mut vm,shared,"env",ctx)
+    nd_set(mut vm,shared,"target",signal)
+    if op == 3532 {
+        let delay = nd_str(mut vm,"delay")
+        let _ = nd_invoke(mut vm,need,"int",[first,delay,val_num(0.0),val_num(4294967295.0)])
+        if vm.has_exception { return SLOT_UNDEF }
+        let callback = nd_closure(mut vm,"",3535u64,0u8,shared)
+        let timers = nd_internal(mut vm,"timers")
+        let h = nd_invoke(mut vm,timers,"setTimeout",[callback,first])
+        let _ = nd_invoke(mut vm,h,"unref",[])
+    } else {
+        let array = nd_global(mut vm,"Array")
+        let list = nd_invoke(mut vm,array,"from",[first])
+        let .Some(items) = bi_core_array_like(mut vm,list) else { return SLOT_UNDEF }
+        let label = nd_str(mut vm,"signals")
+        for item in items {
+            let _ = nd_invoke(mut vm,need,"signal",[item,label])
+            if vm.has_exception { return SLOT_UNDEF }
+        }
+        for item in items {
+            if ndom_flag(mut vm,item,"aborted") {
+                let reason = nd_get(mut vm,item,"reason")
+                ndom_abort(mut vm,ctx,signal,reason)
+                return signal
+            }
+        }
+        let callback = nd_closure(mut vm,"",3536u64,0u8,shared)
+        for item in items { ndom_once(mut vm,item,callback) }
+    }
+    signal
+}

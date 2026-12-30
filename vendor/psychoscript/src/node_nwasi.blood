@@ -1,0 +1,116 @@
+namespace ps
+
+// WASI import bindings accept a guest instance with an exported linear memory.
+// Only explicitly supplied arguments and environment entries reach the guest.
+priv fn nwasi_module(mut vm: Vm) -> Slot {
+    let api = nd_obj(mut vm)
+    let proto = ncrypto_class(mut vm,api,"WASI",9640,1)
+    nd_method(mut vm,proto,"getImportObject",9641,0)
+    nd_method(mut vm,proto,"initialize",9642,1)
+    nd_method(mut vm,proto,"start",9643,1)
+    api
+}
+
+priv fn nwasi_create(mut vm: Vm, options: Slot) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    if !val_is_obj(options) { vm_throw_type(mut vm,"Expected WASI options"); return SLOT_UNDEF }
+    let version = nd_text(mut vm,nd_get(mut vm,options,"version"))
+    if version != "preview1" && version != "unstable" { vm_throw_type(mut vm,"Expected preview1 or unstable"); return SLOT_UNDEF }
+    let instance = vm_new_instance(mut vm,nd_get(mut vm,nd_load(mut vm,"wasi"),"WASI"))
+    vm.stack.push(instance)
+    let args = nd_get(mut vm,options,"args")
+    let env = nd_get(mut vm,options,"env")
+    let vars: Vec<Slot> = []
+    if val_is_obj(env) {
+        let keys = nd_invoke(mut vm,nd_global(mut vm,"Object"),"keys",[env])
+        let names = bi_core_array_like(mut vm,keys) ?? []
+        for key in names {
+            let name = nd_text(mut vm,key)
+            let item = nd_get(mut vm,env,name)
+            if !val_is_undef(item) {
+                let value = nd_text(mut vm,item)
+                vars.push(nd_str(mut vm,"$name=$value"))
+            }
+        }
+    }
+    nd_hide(mut vm,instance,"_args",if val_is_undef(args) { nl_list(mut vm,[]) } else { args })
+    nd_hide(mut vm,instance,"_vars",nl_list(mut vm,move vars))
+    nd_hide(mut vm,instance,"_namespace",nd_str(mut vm,if version == "preview1" { "wasi_snapshot_preview1" } else { "wasi_unstable" }))
+    let imports = nd_obj(mut vm)
+    for entry in [("args_sizes_get",9644u64),("args_get",9645u64),("environ_sizes_get",9646u64),("environ_get",9647u64),("random_get",9648u64)] {
+        nd_set(mut vm,imports,entry.0,nd_closure(mut vm,entry.0,entry.1,2,instance))
+    }
+    nd_set(mut vm,instance,"wasiImport",imports)
+    instance
+}
+
+priv fn nwasi_u32(mut vm: Vm, store: u64, at: u64, n: u64) {
+    for j in 0u64..4u64 { vm.heap.storages[store].data[at+j] = ((n >> (8u64*j)) & 255u64).to_u8() }
+}
+
+priv fn nwasi_call(mut vm: Vm, op: u64, receiver: Slot, a: Slot, b: Slot) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    if op == 9640 { return nwasi_create(mut vm,a) }
+    if op == 9641 {
+        let imports = nd_obj(mut vm)
+        let name = nd_text(mut vm,nd_get(mut vm,receiver,"_namespace"))
+        nd_set(mut vm,imports,name,nd_get(mut vm,receiver,"wasiImport"))
+        return imports
+    }
+    if op == 9642 || op == 9643 {
+        if val_is_obj(nd_get(mut vm,receiver,"_memory")) { return nl_error(mut vm,"ERR_WASI_ALREADY_STARTED","WASI has already started") }
+        let exports = nd_get(mut vm,a,"exports")
+        let memory = nd_get(mut vm,exports,"memory")
+        let buffer = nd_get(mut vm,memory,"buffer")
+        if bi_typed_array_buffer_of(vm,buffer) is .None { vm_throw_type(mut vm,"Expected exported linear memory"); return SLOT_UNDEF }
+        let start = nd_get(mut vm,exports,"_start")
+        let init = nd_get(mut vm,exports,"_initialize")
+        if (op == 9643 && (!ops_is_callable(vm,start) || !val_is_undef(init))) || (op == 9642 && !val_is_undef(start)) {
+            vm_throw_type(mut vm,"Invalid WASI entry point")
+            return SLOT_UNDEF
+        }
+        nd_hide(mut vm,receiver,"_memory",memory)
+        if op == 9643 {
+            let _ = nd_call(mut vm,start,SLOT_UNDEF,[])
+            return val_u32(0)
+        }
+        if !val_is_undef(init) { return nd_call(mut vm,init,SLOT_UNDEF,[]) }
+        return SLOT_UNDEF
+    }
+    let instance = nd_env(vm)
+    let memory = nd_get(mut vm,instance,"_memory")
+    if !val_is_obj(memory) { return nl_error(mut vm,"ERR_WASI_NOT_STARTED","wasi.start() has not been called") }
+    if !val_is_num(a) || !val_is_num(b) || !(val_as_num(a) >= 0.0 && val_as_num(a) <= 4294967295.0 && val_as_num(b) >= 0.0 && val_as_num(b) <= 4294967295.0) { return val_u32(21) }
+    let first = val_as_num(a).to_u64()
+    let second = val_as_num(b).to_u64()
+    let bytes: Vec<u8> = []
+    let offsets: Vec<u64> = []
+    if op != 9648 {
+        let list = nd_get(mut vm,instance,if op < 9646 { "_args" } else { "_vars" })
+        let items = bi_core_array_like(mut vm,list) ?? []
+        for item in items {
+            let text = nd_text(mut vm,item)
+            offsets.push(bytes.len())
+            for i in 0u64..text.len() { bytes.push(text.byte(i)) }
+            bytes.push(0u8)
+        }
+    }
+    let buffer = nd_get(mut vm,memory,"buffer")
+    let .Some(owner) = bi_typed_array_buffer_of(vm,buffer) else { return val_u32(21) }
+    let store = vm.heap.objs[owner.to_u64()].payload.to_u64()
+    let limit = vm.heap.storages[store].data.len()
+    if op == 9648 {
+        if first + second > limit || second > 16777216 { return val_u32(21) }
+        let raw = nd_host(mut vm,"random",[b])
+        let .Some(rng) = bi_typed_any_bytes(mut vm,raw) else { return val_u32(29) }
+        if rng.len() != second { return val_u32(29) }
+        for i in 0u64..second { vm.heap.storages[store].data[first+i] = rng[i] }
+    } else if op == 9644 || op == 9646 {
+        if first + 4 > limit || second + 4 > limit { return val_u32(21) }
+        nwasi_u32(mut vm,store,first,offsets.len())
+        nwasi_u32(mut vm,store,second,bytes.len())
+    } else {
+        if first + offsets.len()*4 > limit || second + bytes.len() > limit { return val_u32(21) }
+        for i in 0u64..offsets.len() { nwasi_u32(mut vm,store,first+i*4,second+offsets[i]) }
+        for i in 0u64..bytes.len() { vm.heap.storages[store].data[second+i] = bytes[i] }
+    }
+    val_u32(0)
+}
