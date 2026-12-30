@@ -1,0 +1,80 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1600" height="790" viewBox="0 0 1600 790">
+<title>Blood REPL</title>
+<defs>
+<radialGradient id="night" cx="78%" cy="54%" r="65%"><stop stop-color="#41050e"/><stop offset=".62" stop-color="#130407"/><stop offset="1" stop-color="#060405"/></radialGradient>
+<linearGradient id="streak" x2="0" y2="1"><stop stop-color="#610011" stop-opacity="0"/><stop offset="1" stop-color="#ef1534"/></linearGradient>
+<radialGradient id="red" cx=".35" cy=".37" r=".69"><stop stop-color="#ff505d"/><stop offset=".35" stop-color="#fc001e"/><stop offset=".68" stop-color="#ad0012"/><stop offset=".9" stop-color="#490009"/><stop offset="1" stop-color="#bc0017"/></radialGradient>
+<linearGradient id="shine" x2=".65" y2="1"><stop stop-color="#fff"/><stop offset=".4" stop-color="#ff7077" stop-opacity=".12"/><stop offset=".79" stop-color="#ffcac6"/><stop offset="1" stop-color="#fff" stop-opacity="0"/></linearGradient>
+<linearGradient id="glass" x2=".3" y2="1"><stop stop-color="#6b3038"/><stop offset=".42" stop-color="#26090f"/><stop offset=".5" stop-color="#0c0305"/><stop offset="1" stop-color="#200207"/></linearGradient>
+<linearGradient id="rim" x2="0" y2="1"><stop stop-color="#7a000c"/><stop offset=".55" stop-color="#ff3944"/><stop offset="1" stop-color="#ff9b98"/></linearGradient>
+<filter id="blur" x="-50%" y="-50%" width="200%" height="200%"><feGaussianBlur stdDeviation="9"/></filter>
+<style>
+@keyframes fall{0%{transform:translateY(-95px);stroke-opacity:0}30%,70%{stroke-opacity:.85}100%{transform:translateY(95px);stroke-opacity:0}}
+@keyframes pulse{50%{opacity:.25}}
+@media(prefers-reduced-motion:no-preference){#rain path{animation:fall 5s linear infinite}#cursor{animation:pulse 1.4s ease infinite}}
+</style></defs>
+<path fill="url(#night)" d="M0 0h1600v790H0z"/>
+<g id="rain" stroke="url(#streak)" stroke-width="3" stroke-linecap="round">
+<path d="M17 -29l.1 38" opacity=".2" style="animation-delay:-0s"/>
+<path d="M310 150l.1 91" opacity=".3" style="animation-delay:-1.7s"/>
+<path d="M603 329l.1 144" opacity=".4" style="animation-delay:-3.4s"/>
+<path d="M896 508l.1 86" opacity=".5" style="animation-delay:-0.2s"/>
+<path d="M1189 687l.1 139" opacity=".6" style="animation-delay:-1.9s"/>
+<path d="M1482 84l.1 81" opacity=".7" style="animation-delay:-3.6s"/>
+<path d="M175 263l.1 134" opacity=".2" style="animation-delay:-0.4s"/>
+<path d="M468 442l.1 76" opacity=".3" style="animation-delay:-2.1s"/>
+<path d="M761 621l.1 129" opacity=".4" style="animation-delay:-3.8s"/>
+<path d="M1054 18l.1 71" opacity=".5" style="animation-delay:-0.6s"/>
+<path d="M1347 197l.1 124" opacity=".6" style="animation-delay:-2.3s"/>
+<path d="M40 376l.1 66" opacity=".7" style="animation-delay:-4s"/>
+<path d="M333 555l.1 119" opacity=".2" style="animation-delay:-0.8s"/>
+<path d="M626 -48l.1 61" opacity=".3" style="animation-delay:-2.5s"/>
+<path d="M919 131l.1 114" opacity=".4" style="animation-delay:-4.2s"/>
+<path d="M1212 310l.1 56" opacity=".5" style="animation-delay:-1s"/>
+<path d="M1505 489l.1 109" opacity=".6" style="animation-delay:-2.7s"/>
+<path d="M198 668l.1 51" opacity=".7" style="animation-delay:-4.4s"/>
+<path d="M491 65l.1 104" opacity=".2" style="animation-delay:-1.2s"/>
+<path d="M784 244l.1 46" opacity=".3" style="animation-delay:-2.9s"/>
+<path d="M1077 423l.1 99" opacity=".4" style="animation-delay:-4.6s"/>
+<path d="M1370 602l.1 41" opacity=".5" style="animation-delay:-1.4s"/>
+<path d="M63 -1l.1 94" opacity=".6" style="animation-delay:-3.1s"/>
+<path d="M356 178l.1 147" opacity=".7" style="animation-delay:-4.8s"/>
+<path d="M649 357l.1 89" opacity=".2" style="animation-delay:-1.6s"/>
+<path d="M942 536l.1 142" opacity=".3" style="animation-delay:-3.3s"/>
+<path d="M1235 715l.1 84" opacity=".4" style="animation-delay:-0.1s"/>
+<path d="M1528 112l.1 137" opacity=".5" style="animation-delay:-1.8s"/>
+<path d="M221 291l.1 79" opacity=".6" style="animation-delay:-3.5s"/>
+<path d="M514 470l.1 132" opacity=".7" style="animation-delay:-0.3s"/>
+<path d="M807 649l.1 74" opacity=".2" style="animation-delay:-2s"/>
+<path d="M1100 46l.1 127" opacity=".3" style="animation-delay:-3.7s"/>
+<path d="M1393 225l.1 69" opacity=".4" style="animation-delay:-0.5s"/>
+<path d="M86 404l.1 122" opacity=".5" style="animation-delay:-2.2s"/>
+<path d="M379 583l.1 64" opacity=".6" style="animation-delay:-3.9s"/>
+<path d="M672 -20l.1 117" opacity=".7" style="animation-delay:-0.7s"/>
+<path d="M965 159l.1 59" opacity=".2" style="animation-delay:-2.4s"/>
+<path d="M1258 338l.1 112" opacity=".3" style="animation-delay:-4.1s"/>
+<path d="M1551 517l.1 54" opacity=".4" style="animation-delay:-0.9s"/>
+<path d="M244 696l.1 107" opacity=".5" style="animation-delay:-2.6s"/>
+<path d="M537 93l.1 49" opacity=".6" style="animation-delay:-4.3s"/>
+<path d="M830 272l.1 102" opacity=".7" style="animation-delay:-1.1s"/>
+<path d="M1123 451l.1 44" opacity=".2" style="animation-delay:-2.8s"/>
+<path d="M1416 630l.1 97" opacity=".3" style="animation-delay:-4.5s"/>
+<path d="M109 27l.1 39" opacity=".4" style="animation-delay:-1.3s"/>
+<path d="M402 206l.1 92" opacity=".5" style="animation-delay:-3s"/>
+<path d="M695 385l.1 145" opacity=".6" style="animation-delay:-4.7s"/>
+<path d="M988 564l.1 87" opacity=".7" style="animation-delay:-1.5s"/>
+<path d="M1281 -39l.1 140" opacity=".2" style="animation-delay:-3.2s"/>
+</g>
+<g font-family="Arial, Helvetica, sans-serif" font-size="261" font-weight="bold" letter-spacing="-15">
+<text x="85" y="310" fill="#f3223e">Blood</text>
+<text x="85" y="535" fill="#fff5f2">REPL</text>
+</g>
+<text x="100" y="664" fill="#d0babe" font-family="Arial, Helvetica, sans-serif" font-size="42" letter-spacing="-1">JavaScript that remembers where you left off.</text>
+<g transform="translate(1230 400)">
+<path fill="url(#red)" stroke="#f32337" stroke-width="2" d="M0-292C-18-214-204-46-204 89C-204 327 204 327 204 89C204-46 18-214 0-292Z"/>
+<path fill="url(#shine)" d="M0-289C-24-193-166-57-168 60Q-130-6-91-35C-65-127-11-223 0-289Z"/>
+<path d="M115-33Q230 138 117 185" fill="none" stroke="#ff5261" stroke-width="16" opacity=".78" filter="url(#blur)"/>
+<circle cy="80" r="134" fill="url(#glass)" stroke="url(#rim)" stroke-width="8"/>
+<path d="M-113 35Q-70-73 47-30" fill="none" stroke="#fff" stroke-width="4" opacity=".35"/>
+<g fill="none" stroke="#fff3ec" stroke-width="21" stroke-linecap="square" stroke-linejoin="miter"><path d="M-69 32L-15 80L-69 128"/><path id="cursor" d="M13 129H77" stroke="#ff3043"/></g>
+</g></svg>

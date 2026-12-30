@@ -12,7 +12,7 @@ $dist = Join-Path $PSScriptRoot 'dist'
 [void][IO.Directory]::CreateDirectory($dist)
 $name = "blood-repl-$version-windows-x64.zip"
 $archive = Join-Path $dist $name
-$entries = @('LICENSE','README.md','COMPATIBILITY.md','THIRD_PARTY_NOTICES.md',
+$entries = @('LICENSE','README.md','docs/hero.svg','docs/session.svg','COMPATIBILITY.md','THIRD_PARTY_NOTICES.md',
     'vendor/psychoscript/LICENSE','vendor/regex/LICENSE','vendor/regex/UNICODE-LICENSE.txt',
     'vendor/regex/THIRD-PARTY-NOTICES.md')
 $files = [ordered]@{ 'blood-repl.exe' = $exe }

@@ -1,22 +1,56 @@
-# Blood REPL
+<div align="center">
 
-Run JavaScript from a Windows terminal or an MCP client. A session keeps variables and closures between submissions. The executable uses PsychoScript and native Blood modules. It runs without a Node installation, npm packages or a separate JavaScript engine.
+<img src="docs/hero.svg" alt="Blood REPL — JavaScript that remembers where you left off" width="820">
 
-**Experimental · Windows x64**. [Download the preview and SHA-256 checksum](https://github.com/leviathofnoesia/blood-repl/releases/tag/v1.6.0-preview.3). The prebuilt executable targets x86-64-v3 (including AVX2). This is a partial Node compatibility layer. The version fields exposed to scripts describe the compatibility target. They do not mean Node or V8 is running.
+**A JavaScript REPL and MCP server written in [Blood](https://blood-lang.org).**<br>
+One Windows executable. No Node.js installation or npm packages required.
 
-## Try it
+[**Download for Windows x64**](https://github.com/leviathofnoesia/blood-repl/releases/download/v1.6.0-preview.3/blood-repl-1.6.0-preview.3-windows-x64.zip) · [SHA-256](https://github.com/leviathofnoesia/blood-repl/releases/download/v1.6.0-preview.3/blood-repl-1.6.0-preview.3-windows-x64.zip.sha256) · [Quick start](#quick-start) · [MCP](#connect-an-mcp-client) · [Permissions](#permissions) · [Compatibility](#compatibility)
 
-Unzip the Windows release and run these commands in PowerShell.
+</div>
+
+![One session. The first two calls to next() return 1 and 2. The next two return 3 and 4, which add up to 7.](docs/session.svg)
+
+## Quick start
+
+**Experimental preview** · [1.6.0-preview.3](https://github.com/leviathofnoesia/blood-repl/releases/tag/v1.6.0-preview.3) · Windows x64 with x86-64-v3 support (including AVX2).
+
+Unzip the download, open PowerShell in that folder and run `.\blood-repl.exe`. Paste these lines one at a time.
+
+~~~js
+let n = 0; const next = () => ++n
+next()                       // 1
+next()                       // 2
+blood.sum([next(), next()])  // 7
+~~~
+
+The closure keeps its counter between submissions. The last line calls it twice more, so Blood adds 3 and 4. Use `:reset` to clear the session or `:quit` to exit.
+
+For a one-off calculation or a script, put flags before the mode. Passing a script path lets the host read that script.
 
 ~~~powershell
 .\blood-repl.exe -e 'blood.sum([2, 3, 5])'
 .\blood-repl.exe -e 'console.log(require("node:path").basename("src/main.blood"))'
-.\blood-repl.exe
+.\blood-repl.exe --file .\script.js
 ~~~
 
-Enter one submission per line. Try `let n = 1; const next = () => ++n`, then `next()` twice. Use `:reset` to clear the session and `:quit` to exit. For a script use `--file path\to\script.js`. Flags go before the mode. An explicit script argument lets the host read that script.
+## Connect an MCP client
 
-Use `--mcp` for newline-delimited JSON-RPC over stdio. Set your client's command to the absolute path of the executable and its arguments to `["--mcp"]`. The `js` tool accepts `code` and an optional `timeout_ms`. Use `console.log` or `nodeRepl.write` for output. Use `js_reset` for a fresh session. A timeout resets the session.
+Point your client at the executable with `--mcp`. For clients that use an `mcpServers` object, replace the example path with your own.
+
+~~~json
+{
+  "mcpServers": {
+    "blood-repl": {
+      "command": "C:\\Tools\\blood-repl.exe",
+      "args": ["--mcp"]
+    }
+  }
+}
+~~~
+
+The server reads newline-delimited JSON-RPC over stdio. Send `code` and an optional `timeout_ms` to the `js` tool. Use `console.log` or `nodeRepl.write` for output. The session keeps variables and closures until you call `js_reset` or a submission times out.
+
 
 ## Permissions
 
@@ -49,7 +83,7 @@ The compiler reads both bundled packages from this checkout. The build uses clan
 
 ## Compatibility
 
-Against Node.js 26.13.1, all 59 public modules load and 1,321 of 1,401 enumerable exports are present. Some features are partial. See [the compatibility notes and 80 missing exports](COMPATIBILITY.md) before using Node packages. Timers advance during submissions. Native extensions must use the supported Node-API surface. V8-bound add-ons cannot run.
+Blood REPL uses PsychoScript and native Blood modules. Version fields identify the compatibility target. Against Node.js 26.13.1, all 59 public modules load and 1,321 of 1,401 enumerable exports are present. Some features are partial. See [the compatibility notes and 80 missing exports](COMPATIBILITY.md) before using Node packages. Timers advance during submissions. Native extensions must use the supported Node-API surface. V8-bound add-ons cannot run.
 
 ## License
 
